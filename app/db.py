@@ -840,7 +840,10 @@ def delete_room_meta(name: str) -> bool:
 
 
 def list_rooms_meta() -> list[dict[str, Any]]:
-    """Return all rooms_meta rows with stored message counts."""
+    """Return all rooms_meta rows (including groups & Lobby) with stored message counts."""
+    groups = _run_query("SELECT name FROM conversations WHERE type = 'group' AND name != ''", fetch="all")
+    for g in groups:
+        ensure_room_meta(g["name"], "system")
     rows = _run_query(
         """
         SELECT r.name, r.topic, r.locked, r.read_only, r.max_users, r.created_by, r.created_at,
@@ -1545,8 +1548,8 @@ def update_user_profile(user_id: int, updates: dict[str, Any]) -> dict[str, Any]
             av_data = None
         else:
             s = str(raw_av)
-            if not s.startswith("data:image/jpeg;base64,") and not s.startswith("data:image/png;base64,"):
-                raise ValueError("Avatar must be a JPEG or PNG data URL.")
+            if not s.startswith("data:image/jpeg;base64,"):
+                raise ValueError("Avatar must be a JPEG data URL.")
             if len(s.encode("utf-8")) > 100 * 1024:
                 raise ValueError("Avatar image exceeds 100 KB limit.")
             av_data = s
@@ -3199,6 +3202,78 @@ def join_group_by_invite(code: str, user_id: int) -> tuple[dict[str, Any], bool]
         kind="system",
     )
     return get_group_details(gid, user_id) or {}, True
+
+
+def list_registered_users(q: str = "", online_user_ids: set[int] | None = None) -> list[dict[str, Any]]:
+    """List registered user accounts for the Admin Panel."""
+    online_set = online_user_ids or set()
+    clean_q = q.strip()
+    if clean_q:
+        like = f"%{clean_q}%"
+        rows = _run_query(
+            """
+            SELECT id, username, display_name, full_name, role, is_active, created_at, last_seen_at
+            FROM users
+            WHERE LOWER(username) LIKE LOWER(?) OR LOWER(display_name) LIKE LOWER(?)
+            ORDER BY id DESC
+            LIMIT 200
+            """,
+            (like, like),
+            fetch="all",
+        )
+    else:
+        rows = _run_query(
+            """
+            SELECT id, username, display_name, full_name, role, is_active, created_at, last_seen_at
+            FROM users
+            ORDER BY id DESC
+            LIMIT 200
+            """,
+            fetch="all",
+        )
+    out = []
+    for r in rows:
+        uid = int(r["id"])
+        out.append(
+            {
+                "id": uid,
+                "username": r["username"],
+                "display_name": r["display_name"],
+                "full_name": r["full_name"],
+                "role": r["role"],
+                "is_active": bool(r["is_active"]),
+                "is_banned": is_banned(r["username"]) or is_banned(f"uid:{uid}"),
+                "created_at": int(r["created_at"]),
+                "last_seen_at": int(r["last_seen_at"]),
+                "online": uid in online_set,
+            }
+        )
+    return out
+
+
+def admin_delete_user_account(user_id: int) -> dict[str, Any] | None:
+    """Admin-initiated soft-delete & anonymization of a user account."""
+    row = _run_query("SELECT * FROM users WHERE id = ?", (user_id,), fetch="one")
+    if row is None:
+        return None
+    old_username = row["username"]
+    anon_lower = f"deleted_{user_id}_{int(time.time())}"
+    _run_query(
+        """
+        UPDATE users
+        SET is_active = 0,
+            username = ?,
+            username_lower = ?,
+            display_name = 'Deleted user',
+            full_name = 'Deleted user',
+            about = '',
+            avatar_data = NULL
+        WHERE id = ?
+        """,
+        (anon_lower, anon_lower, user_id),
+    )
+    delete_all_sessions(user_id)
+    return {"id": user_id, "username": old_username}
 
 
 def create_report(message_id: int, reporter: str, reason: str) -> dict[str, Any]:
@@ -4048,8 +4123,8 @@ def update_user_profile(user_id: int, updates: dict[str, Any]) -> dict[str, Any]
             av_data = None
         else:
             s = str(raw_av)
-            if not s.startswith("data:image/jpeg;base64,") and not s.startswith("data:image/png;base64,"):
-                raise ValueError("Avatar must be a JPEG or PNG data URL.")
+            if not s.startswith("data:image/jpeg;base64,"):
+                raise ValueError("Avatar must be a JPEG data URL.")
             if len(s.encode("utf-8")) > 100 * 1024:
                 raise ValueError("Avatar image exceeds 100 KB limit.")
             av_data = s
@@ -5702,3 +5777,75 @@ def join_group_by_invite(code: str, user_id: int) -> tuple[dict[str, Any], bool]
         kind="system",
     )
     return get_group_details(gid, user_id) or {}, True
+
+
+def list_registered_users(q: str = "", online_user_ids: set[int] | None = None) -> list[dict[str, Any]]:
+    """List registered user accounts for the Admin Panel."""
+    online_set = online_user_ids or set()
+    clean_q = q.strip()
+    if clean_q:
+        like = f"%{clean_q}%"
+        rows = _run_query(
+            """
+            SELECT id, username, display_name, full_name, role, is_active, created_at, last_seen_at
+            FROM users
+            WHERE LOWER(username) LIKE LOWER(?) OR LOWER(display_name) LIKE LOWER(?)
+            ORDER BY id DESC
+            LIMIT 200
+            """,
+            (like, like),
+            fetch="all",
+        )
+    else:
+        rows = _run_query(
+            """
+            SELECT id, username, display_name, full_name, role, is_active, created_at, last_seen_at
+            FROM users
+            ORDER BY id DESC
+            LIMIT 200
+            """,
+            fetch="all",
+        )
+    out = []
+    for r in rows:
+        uid = int(r["id"])
+        out.append(
+            {
+                "id": uid,
+                "username": r["username"],
+                "display_name": r["display_name"],
+                "full_name": r["full_name"],
+                "role": r["role"],
+                "is_active": bool(r["is_active"]),
+                "is_banned": is_banned(r["username"]) or is_banned(f"uid:{uid}"),
+                "created_at": int(r["created_at"]),
+                "last_seen_at": int(r["last_seen_at"]),
+                "online": uid in online_set,
+            }
+        )
+    return out
+
+
+def admin_delete_user_account(user_id: int) -> dict[str, Any] | None:
+    """Admin-initiated soft-delete & anonymization of a user account."""
+    row = _run_query("SELECT * FROM users WHERE id = ?", (user_id,), fetch="one")
+    if row is None:
+        return None
+    old_username = row["username"]
+    anon_lower = f"deleted_{user_id}_{int(time.time())}"
+    _run_query(
+        """
+        UPDATE users
+        SET is_active = 0,
+            username = ?,
+            username_lower = ?,
+            display_name = 'Deleted user',
+            full_name = 'Deleted user',
+            about = '',
+            avatar_data = NULL
+        WHERE id = ?
+        """,
+        (anon_lower, anon_lower, user_id),
+    )
+    delete_all_sessions(user_id)
+    return {"id": user_id, "username": old_username}

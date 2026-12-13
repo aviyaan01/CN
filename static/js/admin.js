@@ -470,11 +470,83 @@ async function loadOverview() {
 // --- Users ---
 async function loadUsers() {
   try {
-    const resp = await apiFetch("/api/admin/users");
-    if (!resp.ok) return;
-    usersData = await resp.json();
-    renderUsers();
+    const [resp, regResp] = await Promise.all([
+      apiFetch("/api/admin/users"),
+      apiFetch(`/api/admin/registered-users?q=${encodeURIComponent((document.getElementById("reg-users-search")?.value || "").trim())}`),
+    ]);
+    if (resp.ok) {
+      usersData = await resp.json();
+      renderUsers();
+    }
+    if (regResp.ok) {
+      renderRegisteredUsers(await regResp.json());
+    }
   } catch {}
+}
+
+function renderRegisteredUsers(rows) {
+  const tbody = document.getElementById("reg-users-tbody");
+  const empty = document.getElementById("reg-users-empty");
+  if (!tbody) return;
+  tbody.replaceChildren();
+  if (!rows || rows.length === 0) {
+    showEmpty(empty, "No registered accounts found.");
+    return;
+  }
+  empty.hidden = true;
+  for (const u of rows) {
+    const tr = document.createElement("tr");
+    const status = !u.is_active ? "Deleted" : u.is_banned ? "Banned" : u.online ? "Online" : "Offline";
+    const statusCls = !u.is_active || u.is_banned ? "badge-danger" : u.online ? "badge-success" : "";
+    const tdStatus = document.createElement("td");
+    tdStatus.appendChild(el("span", `badge ${statusCls}`, status));
+
+    const tdAct = document.createElement("td");
+    const acts = el("div", "row-actions");
+    if (authRole === "admin" && u.is_active) {
+      const rstBtn = el("button", "btn btn-xs", "Reset Sessions");
+      rstBtn.onclick = async () => {
+        const r = await apiFetch(`/api/admin/users/${u.id}/reset-sessions`, { method: "POST" });
+        if (r.ok) { toast(`Reset sessions for @${u.username}`, "info"); loadUsers(); }
+      };
+      const banBtn = el("button", `btn btn-xs ${u.is_banned ? "" : "btn-danger"}`, u.is_banned ? "Unban" : "Ban");
+      banBtn.onclick = async () => {
+        if (u.is_banned) {
+          const r = await apiFetch(`/api/admin/ban/${encodeURIComponent(u.username)}`, { method: "DELETE" });
+          if (r.ok) { toast(`Unbanned @${u.username}`, "success"); loadUsers(); }
+        } else {
+          const r = await apiFetch("/api/admin/ban", { method: "POST", body: JSON.stringify({ nickname: u.username, reason: "Banned by admin" }) });
+          if (r.ok) { toast(`Banned @${u.username}`, "success"); loadUsers(); }
+        }
+      };
+      const delBtn = el("button", "btn btn-xs btn-danger", "Delete");
+      delBtn.onclick = async () => {
+        const ok = await confirmModal({
+          title: `Delete account @${u.username}?`,
+          body: "This anonymizes the user and revokes all sessions.",
+          confirmText: "Delete",
+          danger: true,
+        });
+        if (!ok) return;
+        const r = await apiFetch(`/api/admin/users/${u.id}/account`, { method: "DELETE" });
+        if (r.ok) { toast(`Deleted @${u.username}`, "info"); loadUsers(); }
+      };
+      acts.append(rstBtn, banBtn, delBtn);
+    }
+    tdAct.appendChild(acts);
+
+    tr.append(
+      el("td", "", String(u.id)),
+      el("td", "", `@${u.username}`),
+      el("td", "", u.display_name),
+      el("td", "", u.role),
+      tdStatus,
+      el("td", "", fmtTime(u.created_at)),
+      el("td", "", fmtTime(u.last_seen_at)),
+      tdAct
+    );
+    tbody.appendChild(tr);
+  }
 }
 
 function renderUsers() {
@@ -1292,6 +1364,11 @@ async function initApp() {
       usersQuery = e.target.value;
       renderUsers();
     }, 300);
+  };
+  let regTimer = null;
+  document.getElementById("reg-users-search").oninput = () => {
+    clearTimeout(regTimer);
+    regTimer = setTimeout(() => loadUsers(), 300);
   };
   document.getElementById("users-filter-chips").addEventListener("click", (e) => {
     const chip = e.target.closest(".chip");

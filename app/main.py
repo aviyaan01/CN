@@ -354,9 +354,23 @@ app = FastAPI(title="NetChat", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=FRONTEND_ORIGINS,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    connect_src = " ".join(["'self'", "ws:", "wss:", *FRONTEND_ORIGINS])
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        f"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        f"font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src {connect_src};",
+    )
+    return response
 
 
 def _is_ws_origin_allowed(websocket: WebSocket) -> bool:
@@ -675,8 +689,16 @@ def invites_resolve(
     code: str,
     ctx: dict[str, Any] = Depends(require_user),
 ) -> dict[str, Any]:
-    """Resolve an invite code to a public profile card."""
-    card = db.resolve_invite_code(code, ctx["user"]["id"])
+    """Resolve an invite code to a public profile card (rate limited 30/min)."""
+    uid = ctx["user"]["id"]
+    now = time.monotonic()
+    with _user_auth_lock:
+        hits = [t for t in _user_search_hits.get(uid, []) if now - t < 60]
+        if len(hits) >= 30:
+            raise HTTPException(status_code=429, detail="Invite lookup rate limit exceeded")
+        hits.append(now)
+        _user_search_hits[uid] = hits
+    card = db.resolve_invite_code(code, uid)
     if card is None:
         raise HTTPException(status_code=404, detail="Invite link is invalid or expired")
     return card
@@ -989,7 +1011,15 @@ def group_invites_preview(
     code: str,
     ctx: dict[str, Any] = Depends(require_user),
 ) -> dict[str, Any]:
-    """Preview group name and member count from an invite code."""
+    """Preview group name and member count from an invite code (rate limited 30/min)."""
+    uid = ctx["user"]["id"]
+    now = time.monotonic()
+    with _user_auth_lock:
+        hits = [t for t in _user_search_hits.get(uid, []) if now - t < 60]
+        if len(hits) >= 30:
+            raise HTTPException(status_code=429, detail="Invite lookup rate limit exceeded")
+        hits.append(now)
+        _user_search_hits[uid] = hits
     prev = db.get_group_by_invite(code)
     if prev is None:
         raise HTTPException(status_code=404, detail="Group invite link is invalid")
@@ -1410,10 +1440,14 @@ def admin_kick_user_v2(
     body: ReasonRequest | None = None,
     actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
 ) -> dict[str, Any]:
-    """Kick an online user with optional reason."""
+    """Kick an online user and close their active sessions."""
     nick = _validate_nick_param(nickname)
     reason = _validate_reason(body.reason if body else "")
-    if not hub.kick_by_nickname(nick, actor=actor["role"], reason=reason):
+    kicked = hub.kick_by_nickname(nick, actor=actor["role"], reason=reason)
+    u = db.get_user_by_username(nick)
+    if u is not None:
+        db.delete_all_sessions(u["id"])
+    elif not kicked:
         raise HTTPException(status_code=404, detail=f"User '{nick}' not found")
     db.add_audit(actor["role"], actor["role"], "kick", target=nick, detail=reason, ip=actor["ip"])
     return {"kicked": nick}
@@ -1481,11 +1515,16 @@ def admin_ban_user(
     body: BanRequest,
     actor: dict[str, Any] = Depends(require_role("admin")),
 ) -> dict[str, Any]:
-    """Ban a user permanently or for `minutes` (admin only)."""
+    """Ban a user permanently or for `minutes` (by username and user_id) and revoke sessions."""
     nick = _validate_nick_param(body.nickname)
     mins = _validate_minutes(body.minutes)
     reason = _validate_reason(body.reason)
     hub.ban_user(nick, reason=reason, minutes=mins, actor=actor["role"], actor_role=actor["role"], ip=actor["ip"])
+    u = db.get_user_by_username(nick)
+    if u is not None:
+        exp = (int(time.time()) + mins * 60) if mins is not None else None
+        db.add_ban(f"uid:{u['id']}", actor["role"], reason=reason, expires_at=exp, banned_by_role=actor["role"])
+        db.delete_all_sessions(u["id"])
     return {"banned": nick, "minutes": mins}
 
 
@@ -1497,8 +1536,49 @@ def admin_unban_user(
     """Remove a ban (admin only)."""
     nick = _validate_nick_param(nickname)
     removed = db.remove_ban(nick)
+    u = db.get_user_by_username(nick)
+    if u is not None:
+        db.remove_ban(f"uid:{u['id']}")
     db.add_audit(actor["role"], actor["role"], "unban", target=nick, ip=actor["ip"])
     return {"unbanned": nick, "removed": removed}
+
+
+@app.get("/api/admin/registered-users")
+def admin_registered_users(
+    q: str = Query(default=""),
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> list[dict[str, Any]]:
+    """List registered user accounts for the Admin Panel."""
+    return db.list_registered_users(q=q, online_user_ids=hub.online_user_ids())
+
+
+@app.post("/api/admin/users/{user_id}/reset-sessions")
+def admin_reset_user_sessions(
+    user_id: int,
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, bool]:
+    """Revoke all sessions and disconnect active sockets for user_id."""
+    u = db.get_user_by_id(user_id)
+    if u is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    db.delete_all_sessions(user_id)
+    hub.kick_by_nickname(u["username"], actor=actor["role"], reason="Sessions reset by admin")
+    db.add_audit(actor["role"], actor["role"], "reset_sessions", target=u["username"], ip=actor["ip"])
+    return {"ok": True}
+
+
+@app.delete("/api/admin/users/{user_id}/account")
+def admin_delete_account(
+    user_id: int,
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    """Admin-initiated soft-delete & anonymization of a user account."""
+    res = db.admin_delete_user_account(user_id)
+    if res is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    hub.kick_by_nickname(res["username"], actor=actor["role"], reason="Account deleted by admin")
+    db.add_audit(actor["role"], actor["role"], "delete_account", target=res["username"], ip=actor["ip"])
+    return {"deleted": user_id}
 
 
 @app.get("/api/admin/bans")
