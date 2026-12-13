@@ -133,6 +133,9 @@ def _receive_loop(
                                 msg["text"] = f"<decryption error: {exc}>"
                         if "crc" in msg and msg["crc"] != crc32_of(str(msg.get("text", ""))):
                             print("[WARNING] CRC32 checksum mismatch on received message!", flush=True)
+                    if mtype == "cmd" and msg.get("name") == "typing":
+                        print(f"[#{msg.get('target', 'general')}] {msg.get('user', '?')} is typing...", flush=True)
+                        continue
                     _print_message(msg)
                 except ProtocolError as exc:
                     print(f"\n[Protocol error] {exc}", flush=True)
@@ -260,6 +263,11 @@ def run_client(host: str, port: int, corrupt_chunk: int | None = None) -> None:
                 continue
 
             stripped = line.strip()
+            if stripped == "/typing":
+                wire = build("cmd", name="typing", target="general")
+                with send_lock:
+                    sock.sendall(wire.encode("utf-8"))
+                continue
             if stripped.startswith("/sendfile "):
                 _send_file(sock, send_lock, ack_state, stripped[10:], corrupt_chunk)
                 continue

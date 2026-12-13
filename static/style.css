@@ -1018,3 +1018,16 @@ input[type="password"] {
   flex-wrap: wrap;
   margin-top: 10px;
 }
+
+
+/* ===== Phase 7: Typing Indicator ===== */
+.typing-indicator {
+  font-size: 0.8rem;
+  color: var(--muted);
+  font-style: italic;
+  padding: 0 4px;
+}
+
+.typing-indicator[hidden] {
+  display: none;
+}

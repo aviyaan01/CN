@@ -19,6 +19,7 @@
   const onlineCountEl = document.getElementById("online-count");
 
   const messagesEl = document.getElementById("messages");
+  const typingIndicatorEl = document.getElementById("typing-indicator");
   const messageForm = document.getElementById("message-form");
   const messageInput = document.getElementById("message-input");
 
@@ -95,6 +96,8 @@
   let pendingAckResolve = null;
   let layerInfo = null;
   let lastPingSentAt = null;
+  let lastTypingSentAt = 0;
+  const activeTypers = new Map();
   const knownRooms = new Set(["general"]);
 
   function logProtocol(direction, obj) {
@@ -355,6 +358,33 @@
       "ws-badge " + (connected ? "ws-connected" : "ws-reconnecting");
   }
 
+  function renderTypingIndicator() {
+    if (activeTypers.size === 0) {
+      typingIndicatorEl.hidden = true;
+      typingIndicatorEl.textContent = "";
+      return;
+    }
+    const names = Array.from(activeTypers.keys());
+    typingIndicatorEl.textContent =
+      names.length === 1
+        ? `${names[0]} is typing...`
+        : `${names.join(", ")} are typing...`;
+    typingIndicatorEl.hidden = false;
+  }
+
+  function showUserTyping(user) {
+    if (!user || user === myNick) return;
+    if (activeTypers.has(user)) {
+      clearTimeout(activeTypers.get(user));
+    }
+    const timer = setTimeout(() => {
+      activeTypers.delete(user);
+      renderTypingIndicator();
+    }, 3000);
+    activeTypers.set(user, timer);
+    renderTypingIndicator();
+  }
+
   function formatTs(ts) {
     if (typeof ts === "number") {
       return new Date(ts * 1000).toLocaleTimeString();
@@ -539,6 +569,13 @@
       if (msg.ok && hasWebCrypto) {
         encToggleEl.disabled = false;
         encNoteEl.textContent = "AES-256-GCM key ready";
+      }
+      return;
+    }
+
+    if (msg.type === "cmd" && msg.name === "typing") {
+      if (!msg.target || msg.target === currentRoom) {
+        showUserTyping(msg.user);
       }
       return;
     }
@@ -764,6 +801,15 @@
         sendWs({ type: "chat", text: msg, crc });
       }
     }
+  });
+
+  messageInput.addEventListener("input", () => {
+    const now = Date.now();
+    if (now - lastTypingSentAt < 2000) return;
+    if (!messageInput.value.trim()) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    lastTypingSentAt = now;
+    sendWs({ type: "cmd", name: "typing", target: currentRoom });
   });
 
   encToggleEl.addEventListener("change", () => {

@@ -380,6 +380,19 @@ class ChatHub:
                 arg = str(message_dict.get("target") or message_dict.get("text") or "").strip()
                 if name == "encryption":
                     self._set_encryption(client, arg)
+                elif name == "typing":
+                    with self._lock:
+                        room = client.room
+                    self.broadcast(
+                        room,
+                        {
+                            "type": "cmd",
+                            "name": "typing",
+                            "target": room,
+                            "user": client.nickname,
+                        },
+                        exclude=client,
+                    )
                 else:
                     self._run_admin_command(client, name, arg)
             else:
