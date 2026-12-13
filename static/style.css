@@ -844,3 +844,20 @@ input[type="password"] {
     max-height: 220px;
   }
 }
+
+
+/* ===== Phase 6B-2: Demo Tools Bar ===== */
+.demo-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px dashed rgba(245, 158, 11, 0.45);
+}
+
+.demo-controls[hidden] {
+  display: none;
+}

@@ -72,7 +72,7 @@
     if (conns.length === 0) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
-      td.colSpan = 8;
+      td.colSpan = 9;
       td.className = "empty-cell";
       td.textContent = "No active connections";
       tr.appendChild(td);
@@ -116,6 +116,10 @@
           ? `${c.latency_ms} ms`
           : "—";
 
+      const tdViol = document.createElement("td");
+      tdViol.className = "mono";
+      tdViol.textContent = String(c.violations ?? 0);
+
       const tdAct = document.createElement("td");
       const kickBtn = document.createElement("button");
       kickBtn.type = "button";
@@ -131,6 +135,7 @@
       tr.appendChild(tdIn);
       tr.appendChild(tdOut);
       tr.appendChild(tdLat);
+      tr.appendChild(tdViol);
       tr.appendChild(tdAct);
       connTbodyEl.appendChild(tr);
     }

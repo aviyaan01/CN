@@ -25,6 +25,10 @@
   const encLockEl = document.getElementById("enc-lock");
   const encToggleEl = document.getElementById("enc-toggle");
   const encNoteEl = document.getElementById("enc-note");
+  const demoToggleEl = document.getElementById("demo-toggle");
+  const demoControlsEl = document.getElementById("demo-controls");
+  const demoCorruptBtn = document.getElementById("demo-corrupt-btn");
+  const demoSpamBtn = document.getElementById("demo-spam-btn");
   const chatLayoutEl = document.querySelector(".chat-layout");
   const protocolToggleBtn = document.getElementById("protocol-toggle");
   const protocolPanelEl = document.getElementById("protocol-panel");
@@ -34,6 +38,27 @@
   const hasWebCrypto = Boolean(window.crypto && window.crypto.subtle);
   const utf8Enc = new TextEncoder();
   const utf8Dec = new TextDecoder();
+
+  const CRC_TABLE = (() => {
+    const tbl = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) {
+        c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      }
+      tbl[i] = c >>> 0;
+    }
+    return tbl;
+  })();
+
+  function crc32(str) {
+    const bytes = utf8Enc.encode(str);
+    let crc = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) {
+      crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  }
 
   let ws = null;
   let myNick = "";
@@ -399,6 +424,12 @@
           displayText = "[decryption error]";
         }
       }
+      if (typeof msg.crc === "number" && msg.crc !== crc32(displayText)) {
+        appendMessageRow({
+          kind: "error",
+          text: `CRC32 mismatch on message from ${msg.from || "server"}`,
+        });
+      }
       if (msg.announcement === true) {
         appendMessageRow({
           kind: "chat",
@@ -492,12 +523,41 @@
     } else if (text === "/enc on" || text === "/enc off") {
       sendWs({ type: "cmd", name: "encryption", target: text.split(" ")[1] });
     } else if (encEnabled && aesKey && !text.startsWith("/")) {
+      const crc = crc32(text);
       const token = await encryptText(text);
-      sendWs({ type: "chat", text: token, enc: true });
+      sendWs({ type: "chat", text: token, enc: true, crc });
     } else {
-      sendWs({ type: "chat", text });
+      sendWs({ type: "chat", text, crc: crc32(text) });
     }
     messageInput.value = "";
+  });
+
+  demoToggleEl.addEventListener("change", () => {
+    demoControlsEl.hidden = !demoToggleEl.checked;
+  });
+
+  demoCorruptBtn.addEventListener("click", async () => {
+    const sample = "Demo corrupted message";
+    const badCrc = (crc32(sample) ^ 0xffffffff) >>> 0;
+    if (encEnabled && aesKey) {
+      const token = await encryptText(sample);
+      sendWs({ type: "chat", text: token, enc: true, crc: badCrc });
+    } else {
+      sendWs({ type: "chat", text: sample, crc: badCrc });
+    }
+  });
+
+  demoSpamBtn.addEventListener("click", async () => {
+    for (let i = 1; i <= 30; i++) {
+      const msg = `Spam test #${i}`;
+      const crc = crc32(msg);
+      if (encEnabled && aesKey) {
+        const token = await encryptText(msg);
+        sendWs({ type: "chat", text: token, enc: true, crc });
+      } else {
+        sendWs({ type: "chat", text: msg, crc });
+      }
+    }
   });
 
   encToggleEl.addEventListener("change", () => {

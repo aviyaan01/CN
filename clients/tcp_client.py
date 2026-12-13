@@ -19,7 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.crypto import aes_decrypt, aes_encrypt, rsa_encrypt_key
-from app.protocol import LineBuffer, ProtocolError, build, parse
+from app.protocol import LineBuffer, ProtocolError, build, crc32_of, parse
 
 
 def _configure_utf8_stdio() -> None:
@@ -120,6 +120,8 @@ def _receive_loop(
                                 msg["text"] = aes_decrypt(crypto_state["aes_key"], str(msg.get("text", "")))
                             except Exception as exc:
                                 msg["text"] = f"<decryption error: {exc}>"
+                        if "crc" in msg and msg["crc"] != crc32_of(str(msg.get("text", ""))):
+                            print("[WARNING] CRC32 checksum mismatch on received message!", flush=True)
                     _print_message(msg)
                 except ProtocolError as exc:
                     print(f"\n[Protocol error] {exc}", flush=True)
@@ -156,7 +158,8 @@ def run_client(host: str, port: int) -> None:
         )
         recv_thread.start()
 
-        print("Type messages, /enc on|off, or /help (Ctrl+C to quit):", flush=True)
+        print("Type messages, /enc on|off, /corrupt, or /help (Ctrl+C to quit):", flush=True)
+        corrupt_next = False
         while not stop_event.is_set():
             try:
                 line = input()
@@ -169,18 +172,29 @@ def run_client(host: str, port: int) -> None:
                 continue
 
             stripped = line.strip()
+            if stripped == "/corrupt":
+                corrupt_next = True
+                print("[demo] Next message will be sent with a corrupted CRC32 checksum.", flush=True)
+                continue
+
             if stripped in {"/enc on", "/enc off"}:
                 mode = stripped.split()[1]
                 wire = build("cmd", name="encryption", target=mode)
-            elif (
-                crypto_state["enc_on"]
-                and crypto_state["aes_key"] is not None
-                and not stripped.startswith("/")
-            ):
-                token = aes_encrypt(crypto_state["aes_key"], line)
-                wire = build("chat", text=token, enc=True)
             else:
-                wire = build("chat", text=line)
+                crc_val = crc32_of(line)
+                if corrupt_next:
+                    crc_val = crc_val ^ 0xFFFFFFFF
+                    corrupt_next = False
+
+                if (
+                    crypto_state["enc_on"]
+                    and crypto_state["aes_key"] is not None
+                    and not stripped.startswith("/")
+                ):
+                    token = aes_encrypt(crypto_state["aes_key"], line)
+                    wire = build("chat", text=token, enc=True, crc=crc_val)
+                else:
+                    wire = build("chat", text=line, crc=crc_val)
 
             # sendall() sends the JSON chat line over the TCP stream
             with send_lock:

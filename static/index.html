@@ -92,6 +92,16 @@
             <span>AES-GCM Encryption</span>
           </label>
           <span id="enc-note" class="hint-text">Waiting for key exchange...</span>
+          <label class="enc-toggle-label" title="Show networking demo buttons">
+            <input id="demo-toggle" type="checkbox" />
+            <span>Demo tools</span>
+          </label>
+        </div>
+
+        <div id="demo-controls" class="demo-controls" hidden>
+          <span class="hint-text">Demo tools:</span>
+          <button id="demo-corrupt-btn" type="button" class="btn-mini btn-warn">Send corrupt message</button>
+          <button id="demo-spam-btn" type="button" class="btn-mini btn-danger">Spam test (30 msgs)</button>
         </div>
 
         <form id="message-form" class="message-form">
