@@ -9,6 +9,7 @@ import threading
 from typing import Any
 
 from app.config import BACKLOG, HOST, TCP_PORT
+from app.db import init_db
 from app.events import log_event
 from app.hub import DEFAULT_ROOM, Client, hub
 from app.protocol import LineBuffer, ProtocolError, build, parse
@@ -44,11 +45,13 @@ class TcpClient(Client):
     def __init__(self, nickname: str, conn: socket.socket, addr: str) -> None:
         self._conn = conn
         self._send_lock = threading.Lock()
+        self._closed = False
         super().__init__(
             nickname=nickname,
             kind="tcp",
             addr=addr,
             send=self.send_message,
+            close=self.close_connection,
             room=DEFAULT_ROOM,
         )
 
@@ -60,6 +63,8 @@ class TcpClient(Client):
         payload = wire.encode("utf-8")
 
         with self._send_lock:
+            if self._closed:
+                return
             # sendall() guarantees the entire JSON line is written to the socket
             self._conn.sendall(payload)
 
@@ -71,6 +76,26 @@ class TcpClient(Client):
             raw=payload,
             text=wire.rstrip("\n"),
         )
+
+    def close_connection(self) -> None:
+        """Shutdown and close the TCP socket once, logging the close event."""
+        with self._send_lock:
+            if self._closed:
+                return
+            self._closed = True
+
+        try:
+            # shutdown() immediately wakes any blocking recv() on this socket
+            self._conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            # close() releases the OS socket descriptor and sends TCP FIN
+            self._conn.close()
+        except OSError:
+            pass
+
+        log_event("close", detail=f"nick={self.nickname}", addr=self.addr)
 
 
 def handle(conn: socket.socket, addr: tuple[str, int]) -> None:
@@ -87,13 +112,16 @@ def handle(conn: socket.socket, addr: tuple[str, int]) -> None:
                 # Empty bytes (b"") means the client closed the TCP connection (FIN)
                 break
 
+            is_sensitive = b'"password"' in data or b"/admin" in data
             log_event(
                 "recv",
                 detail=f"from={client.nickname}" if client else "handshake",
                 addr=addr_str,
                 nbytes=len(data),
-                raw=data,
-                text=data.decode("utf-8", errors="replace").rstrip("\r\n"),
+                raw=b"<redacted>" if is_sensitive else data,
+                text="<redacted auth>"
+                if is_sensitive
+                else data.decode("utf-8", errors="replace").rstrip("\r\n"),
             )
 
             try:
@@ -144,22 +172,19 @@ def handle(conn: socket.socket, addr: tuple[str, int]) -> None:
     finally:
         if client is not None:
             hub.remove_client(client)
-
-        try:
-            # close() releases the OS socket descriptor and sends TCP FIN
-            conn.close()
-        except OSError:
-            pass
-
-        log_event(
-            "close",
-            detail=f"nick={client.nickname}" if client else "",
-            addr=addr_str,
-        )
+            client.close()
+        else:
+            try:
+                # close() releases the OS socket descriptor and sends TCP FIN
+                conn.close()
+            except OSError:
+                pass
+            log_event("close", detail="", addr=addr_str)
 
 
 def start_server() -> None:
     """Create the listening TCP socket and spawn a daemon thread per client."""
+    init_db()
     # socket(AF_INET, SOCK_STREAM) creates an IPv4 TCP socket
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     log_event("socket", detail="AF_INET, SOCK_STREAM")

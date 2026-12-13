@@ -6,15 +6,20 @@ endpoints so the browser lifecycle panel can watch socket events in real time.
 
 import asyncio
 from contextlib import asynccontextmanager
+import hmac
 from pathlib import Path
+import secrets
 import threading
+import time
 from typing import Any
 
-from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
-from app.config import BACKLOG, HOST, TCP_PORT, WEB_PORT
+from app.config import ADMIN_PASSWORD, BACKLOG, HOST, TCP_PORT, WEB_PORT
+from app.db import init_db
 from app.events import get_events, subscribe, unsubscribe
 from app.hub import DEFAULT_ROOM, Client, hub
 from app.protocol import ProtocolError, build, parse
@@ -23,10 +28,48 @@ from app.tcp_server import start_server
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 
+# In-memory admin tokens for the /lifecycle panel: {token: expiry_timestamp}
+_TOKEN_TTL_SECONDS = 3600
+_admin_tokens: dict[str, float] = {}
+_tokens_lock = threading.Lock()
+
+
+class AdminLoginRequest(BaseModel):
+    password: str
+
+
+def _verify_admin_token(token: str | None) -> bool:
+    """Return True if the admin token exists and has not expired."""
+    if not token:
+        return False
+    now = time.time()
+    with _tokens_lock:
+        expiry = _admin_tokens.get(token)
+        if expiry is None:
+            return False
+        if expiry <= now:
+            del _admin_tokens[token]
+            return False
+        return True
+
+
+def _require_admin_header(authorization: str | None = Header(default=None)) -> None:
+    """FastAPI dependency that checks the Authorization header for a valid token."""
+    token = None
+    if authorization:
+        token = (
+            authorization[7:].strip()
+            if authorization.lower().startswith("bearer ")
+            else authorization.strip()
+        )
+    if not _verify_admin_token(token):
+        raise HTTPException(status_code=401, detail="Admin authentication required")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Start the threaded TCP server in the background when FastAPI boots."""
+    """Initialize SQLite and start the threaded TCP server when FastAPI boots."""
+    init_db()
     tcp_thread = threading.Thread(target=start_server, daemon=True, name="tcp-server")
     tcp_thread.start()
     yield
@@ -50,12 +93,24 @@ def lifecycle_page() -> FileResponse:
     return FileResponse(STATIC_DIR / "lifecycle.html")
 
 
-# TODO: Add admin protection for /api/server-info, /api/events, and /ws/events in Phase 4.
+@app.post("/api/admin/login")
+def admin_login(body: AdminLoginRequest) -> dict[str, Any]:
+    """Verify admin password and issue a temporary bearer token."""
+    if not hmac.compare_digest(
+        body.password.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8")
+    ):
+        raise HTTPException(status_code=401, detail="Invalid admin password")
+
+    token = secrets.token_urlsafe(32)
+    with _tokens_lock:
+        _admin_tokens[token] = time.time() + _TOKEN_TTL_SECONDS
+    return {"token": token, "expires_in": _TOKEN_TTL_SECONDS}
 
 
 @app.get("/api/server-info")
-def server_info() -> dict[str, Any]:
-    """Return TCP/Web server configuration and socket family metadata."""
+def server_info(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """Return TCP/Web server configuration and socket family metadata (admin only)."""
+    _require_admin_header(authorization)
     return {
         "host": HOST,
         "tcp_port": TCP_PORT,
@@ -67,14 +122,23 @@ def server_info() -> dict[str, Any]:
 
 
 @app.get("/api/events")
-def list_events(since: int = Query(default=0, ge=0)) -> list[dict[str, Any]]:
-    """Return socket lifecycle events with id greater than `since`."""
+def list_events(
+    since: int = Query(default=0, ge=0),
+    authorization: str | None = Header(default=None),
+) -> list[dict[str, Any]]:
+    """Return socket lifecycle events with id greater than `since` (admin only)."""
+    _require_admin_header(authorization)
     return get_events(since_id=since)
 
 
 @app.websocket("/ws/events")
 async def ws_events(websocket: WebSocket) -> None:
-    """Stream socket lifecycle events live to the browser over WebSocket."""
+    """Stream socket lifecycle events live to the browser over WebSocket (admin only)."""
+    token = websocket.query_params.get("token")
+    if not _verify_admin_token(token):
+        await websocket.close(code=1008)
+        return
+
     await websocket.accept()
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -134,6 +198,7 @@ class WebClient(Client):
             kind="web",
             addr=addr,
             send=self.send_message,
+            close=self.close_connection,
             room=DEFAULT_ROOM,
         )
 
@@ -147,6 +212,13 @@ class WebClient(Client):
         except RuntimeError:
             pass
 
+    def close_connection(self) -> None:
+        """Signal the writer task to drain queued messages and close the WebSocket."""
+        try:
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, None)
+        except RuntimeError:
+            pass
+
 
 async def _ws_writer(websocket: WebSocket, queue: asyncio.Queue[str | None]) -> None:
     """Drain queued JSON strings and send them over the WebSocket."""
@@ -154,6 +226,7 @@ async def _ws_writer(websocket: WebSocket, queue: asyncio.Queue[str | None]) -> 
         while True:
             payload = await queue.get()
             if payload is None:
+                await websocket.close()
                 break
             await websocket.send_text(payload)
     except (WebSocketDisconnect, RuntimeError):

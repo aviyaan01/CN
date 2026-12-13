@@ -5,11 +5,13 @@ independently of transport (TCP or WebSocket) using a threading.Lock.
 """
 
 from dataclasses import dataclass
+import hmac
 import threading
 import time
 from typing import Any, Callable
 
-from app.config import MAX_MESSAGE_LENGTH
+from app.config import ADMIN_PASSWORD, MAX_MESSAGE_LENGTH
+from app import db
 
 DEFAULT_ROOM = "general"
 
@@ -27,6 +29,7 @@ class Client:
     kind: str  # "tcp" or "web"
     addr: str
     send: Callable[[dict[str, Any]], None]
+    close: Callable[[], None] = lambda: None
     room: str = DEFAULT_ROOM
     is_admin: bool = False
 
@@ -60,6 +63,8 @@ class ChatHub:
         """Validate and register a client in its initial room, then announce."""
         if not _is_valid_name(client.nickname):
             raise ValueError("Nickname must be 1-20 characters with no spaces.")
+        if db.is_banned(client.nickname):
+            raise ValueError(f"Nickname '{client.nickname}' is banned.")
 
         with self._lock:
             if client.nickname in self._clients:
@@ -246,8 +251,17 @@ class ChatHub:
             )
             return
 
+        if msg_type == "auth":
+            self._handle_auth(client, str(message_dict.get("password", "")))
+            return
+
         if msg_type == "cmd":
-            self._handle_command(client, str(message_dict.get("text", "")).strip())
+            if isinstance(message_dict.get("name"), str):
+                name = message_dict["name"].strip().lower()
+                arg = str(message_dict.get("target") or message_dict.get("text") or "").strip()
+                self._run_admin_command(client, name, arg)
+            else:
+                self._handle_command(client, str(message_dict.get("text", "")).strip())
             return
 
         if msg_type == "join":
@@ -320,15 +334,181 @@ class ChatHub:
                     "type": "chat",
                     "from": "server",
                     "room": client.room,
-                    "text": "Commands: /msg <user> <text>, /join <room>, /rooms, /users, /help",
+                    "text": "Commands: /msg <user> <text>, /join <room>, /rooms, /users, /help, /admin <pw>, /kick <user>, /ban <user>, /unban <user>, /announce <text>, /bans",
                     "ts": int(time.time()),
+                },
+            )
+            return
+
+        if cmd == "/admin":
+            password = raw_cmd.split(maxsplit=1)[1] if len(parts) >= 2 else ""
+            self._handle_auth(client, password)
+            return
+
+        if cmd in {"/kick", "/ban", "/unban", "/announce", "/bans"}:
+            arg = raw_cmd.split(maxsplit=1)[1].strip() if len(parts) >= 2 else ""
+            self._run_admin_command(client, cmd[1:], arg)
+            return
+
+        self._send_safe(
+            client,
+            {"type": "error", "text": f"Unknown command {cmd!r}. Type /help."},
+        )
+
+    def _handle_auth(self, client: Client, password: str) -> None:
+        """Verify admin password in constant time; close connection on failure."""
+        if hmac.compare_digest(password.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8")):
+            with self._lock:
+                client.is_admin = True
+                room = client.room
+            self._send_safe(
+                client,
+                {
+                    "type": "chat",
+                    "from": "server",
+                    "room": room,
+                    "text": "Authenticated as admin.",
+                    "admin": True,
+                    "ts": int(time.time()),
+                },
+            )
+            return
+
+        self._send_safe(client, {"type": "error", "text": "Invalid admin password."})
+        self.remove_client(client)
+        client.close()
+
+    def _run_admin_command(self, client: Client, name: str, arg: str) -> None:
+        """Execute an admin-only moderation command after server-side permission check."""
+        if not client.is_admin:
+            self._send_safe(
+                client,
+                {"type": "error", "text": "Commands can only be executed by admin"},
+            )
+            return
+
+        now = int(time.time())
+
+        if name == "kick":
+            if not arg:
+                self._send_safe(client, {"type": "error", "text": "Usage: /kick <user>"})
+                return
+            with self._lock:
+                target = self._clients.get(arg)
+            if target is None:
+                self._send_safe(client, {"type": "error", "text": f"User '{arg}' not found."})
+                return
+            target_room = target.room
+            self._send_safe(target, {"type": "error", "text": "You were kicked by admin"})
+            self.remove_client(target)
+            target.close()
+            self.broadcast(
+                target_room,
+                {
+                    "type": "chat",
+                    "from": "server",
+                    "room": target_room,
+                    "text": f"{arg} was kicked by admin",
+                    "ts": now,
+                },
+            )
+            return
+
+        if name == "ban":
+            if not arg:
+                self._send_safe(client, {"type": "error", "text": "Usage: /ban <user>"})
+                return
+            with self._lock:
+                target = self._clients.get(arg)
+            last_addr = target.addr if target is not None else ""
+            db.add_ban(arg, banned_by=client.nickname, last_addr=last_addr)
+            if target is not None:
+                target_room = target.room
+                self._send_safe(target, {"type": "error", "text": "You were banned by admin"})
+                self.remove_client(target)
+                target.close()
+                self.broadcast(
+                    target_room,
+                    {
+                        "type": "chat",
+                        "from": "server",
+                        "room": target_room,
+                        "text": f"{arg} was banned by admin",
+                        "ts": now,
+                    },
+                )
+            else:
+                self._send_safe(
+                    client,
+                    {
+                        "type": "chat",
+                        "from": "server",
+                        "room": client.room,
+                        "text": f"{arg} has been banned.",
+                        "ts": now,
+                    },
+                )
+            return
+
+        if name == "unban":
+            if not arg:
+                self._send_safe(client, {"type": "error", "text": "Usage: /unban <user>"})
+                return
+            removed = db.remove_ban(arg)
+            msg_text = f"{arg} was unbanned." if removed else f"{arg} is not in the ban list."
+            self._send_safe(
+                client,
+                {
+                    "type": "chat",
+                    "from": "server",
+                    "room": client.room,
+                    "text": msg_text,
+                    "ts": now,
+                },
+            )
+            return
+
+        if name == "announce":
+            if not arg:
+                self._send_safe(client, {"type": "error", "text": "Usage: /announce <text>"})
+                return
+            with self._lock:
+                all_targets = list(self._clients.values())
+            banner = {
+                "type": "chat",
+                "from": "server",
+                "room": "all",
+                "text": arg,
+                "announcement": True,
+                "ts": now,
+            }
+            for target in all_targets:
+                self._send_safe(target, banner)
+            return
+
+        if name == "bans":
+            bans = db.list_bans()
+            if not bans:
+                summary = "No banned users."
+            else:
+                summary = "Banned: " + ", ".join(
+                    f"{b['nickname']} (by {b['banned_by']})" for b in bans
+                )
+            self._send_safe(
+                client,
+                {
+                    "type": "chat",
+                    "from": "server",
+                    "room": client.room,
+                    "text": summary,
+                    "ts": now,
                 },
             )
             return
 
         self._send_safe(
             client,
-            {"type": "error", "text": f"Unknown command {cmd!r}. Type /help."},
+            {"type": "error", "text": f"Unknown admin command {name!r}."},
         )
 
 
