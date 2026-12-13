@@ -172,32 +172,46 @@ To run the unauthenticated admin attack demo against a running server:
 python tests/fake_client.py
 ```
 
-## Deployment (Render / Railway + ngrok TCP Demo)
+## Deployment (Neon + Render + Vercel + ngrok TCP Demo)
 
-### 1. Cloud Web Deployment (Render or Railway)
+Vercel hosts **only** the static frontend (`static/`), Render runs the FastAPI backend (`--workers 1` for in-memory `ChatHub` + `/ws`), and Neon provides managed PostgreSQL (`bans` and `messages` tables).
 
-Use a single worker because `ChatHub` and active WebSocket/stats registries live in memory:
+### Step-by-Step Deployment Order
 
-```bash
-uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
-```
+1. **Create a Neon Postgres project**:
+   - Create a project on Neon and copy the **pooled** connection string with `?sslmode=require` (e.g. `postgresql://user:pass@ep-...-pooler.../neondb?sslmode=require`).
+2. **Deploy the Backend on Render** (using [render.yaml](file:///c:/Users/ASUS/Desktop/CN/render.yaml)):
+   - Create a new Web Service from your GitHub repo (`uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1`).
+   - Set `DATABASE_URL` (from Step 1) and `ADMIN_PASSWORD`.
+   - Note your Render URL (e.g. `https://netchat.onrender.com`).
+3. **Deploy the Static Frontend on Vercel** (using [vercel.json](file:///c:/Users/ASUS/Desktop/CN/vercel.json)):
+   - Import the repo on Vercel (it runs `node scripts/build-config.js` and serves `static/`).
+   - Set `BACKEND_URL` to your Render URL from Step 2 (e.g. `https://netchat.onrender.com`).
+   - Note your Vercel URL (e.g. `https://thisischat.vercel.app`).
+4. **Lock down CORS & WebSocket Origins on Render**:
+   - Set `FRONTEND_ORIGINS` on Render to your Vercel URL (`https://thisischat.vercel.app`) and redeploy Render.
 
-Set these environment variables in your host dashboard (never commit secrets):
+### Environment Variables
 
-- `ADMIN_PASSWORD` — strong admin password (required)
-- `ENABLE_TCP_SERVER=false` — cloud HTTP hosts only expose the web `$PORT`
-- `DB_PATH=netchat.db`
-- `KEYS_DIR=keys`
-
-`PORT` is injected by the platform and automatically overrides `WEB_PORT`. On first boot, the app auto-creates `keys/server_private.pem` if missing, and the browser automatically uses `wss://` over `https://` with `location.host`.
+| Service | Variable | Secret? | Value / Purpose |
+|---------|----------|---------|-----------------|
+| Render | `DATABASE_URL` | Yes | Neon pooled Postgres URL with `sslmode=require` |
+| Render | `ADMIN_PASSWORD` | Yes | Admin password for `/admin`, `/lifecycle`, `/dashboard` |
+| Render | `FRONTEND_ORIGINS` | No | Comma-separated Vercel URL(s), e.g. `https://thisischat.vercel.app` |
+| Render | `ENABLE_TCP_SERVER` | No | `false` (Render only exposes HTTP `$PORT`) |
+| Render | `ENABLE_NETWORK_TOOLS` | No | `false` (recommended in public cloud) |
+| Render | `ENABLE_LAB` | No | `false` (recommended in public cloud) |
+| Render | `PYTHON_VERSION` | No | `3.12.8` |
+| Vercel | `BACKEND_URL` | No | Your Render backend URL, e.g. `https://netchat.onrender.com` |
 
 > **Free Plan Warnings:**
-> - Free instances sleep after inactivity. **Wake the server 5 minutes before your demo** by opening `https://<your-app-url>/health` (returns `{"status":"ok"}`).
-> - Free-tier disks are ephemeral and wiped on redeploy, so SQLite (`bans` and `messages`) resets and a new RSA keypair is generated automatically.
+> - **Render sleeps after inactivity**: open `https://<your-render-url>/health` **5 minutes before your demo** (it should return `{"status":"ok","db":"ok"}`).
+> - **Neon free compute suspends when idle**: the first query after idle may take 1–2 seconds while Neon wakes up (`ConnectionPool.check_connection` + automatic retry handle this).
+> - **Ephemeral disk on Render**: `keys/server_private.pem` is auto-created on startup, and uploaded files in `uploads/` are wiped on redeploy.
 
-### 2. Raw TCP Demo Over the Internet (Laptop + ngrok)
+### Raw TCP Demo Over the Internet (Laptop + ngrok)
 
-1. Start the full server locally on your laptop (with `ENABLE_TCP_SERVER=true`):
+1. Start the full server locally on your laptop (with `ENABLE_TCP_SERVER=true` and `DATABASE_URL` empty for local SQLite, or set to Neon):
    ```powershell
    uvicorn app.main:app --host 0.0.0.0 --port 8000
    ```
