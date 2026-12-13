@@ -478,6 +478,18 @@ class ChatHub:
             self._handle_msg_send(client, message_dict)
             return
 
+        if msg_type == "msg_edit":
+            self._handle_msg_edit(client, message_dict)
+            return
+
+        if msg_type == "msg_delete":
+            self._handle_msg_delete(client, message_dict)
+            return
+
+        if msg_type == "msg_react":
+            self._handle_msg_react(client, message_dict)
+            return
+
         if msg_type == "receipt":
             self._handle_receipt(client, message_dict)
             return
@@ -1304,10 +1316,14 @@ class ChatHub:
             )
 
     def _format_msg_new(self, row: dict[str, Any]) -> dict[str, Any]:
+        cid = int(row["conversation_id"])
+        mid = int(row["id"])
+        is_del = row.get("deleted_at") is not None
+        r_id = row.get("reply_to_id")
         return {
             "type": "msg_new",
-            "id": int(row["id"]),
-            "conversation_id": int(row["conversation_id"]),
+            "id": mid,
+            "conversation_id": cid,
             "sender_id": int(row["sender_id"]),
             "sender_username": row.get("sender_username") or "system",
             "sender_display_name": row.get("sender_display_name") or row.get("sender_username") or "system",
@@ -1315,9 +1331,13 @@ class ChatHub:
             "sender_avatar_data": row.get("sender_avatar_data"),
             "client_msg_id": row["client_msg_id"],
             "kind": row.get("kind") or "text",
-            "text": row["text"],
-            "reply_to_id": row.get("reply_to_id"),
+            "text": "This message was deleted" if is_del else row["text"],
+            "deleted": is_del,
+            "reply_to_id": r_id,
+            "reply_preview": db.get_reply_preview(r_id, cid) if r_id else None,
+            "reactions": db.get_message_reactions(mid),
             "ts": int(row["ts"]),
+            "edited_at": row.get("edited_at"),
         }
 
     def deliver_offline_messages(self, client: Client) -> None:
@@ -1469,9 +1489,13 @@ class ChatHub:
             kind = "text"
         reply_to = msg.get("reply_to") if isinstance(msg.get("reply_to"), int) else None
 
-        saved, is_dup = db.save_conv_message(
-            conv_id, uid, client_msg_id, text, kind=kind, reply_to_id=reply_to
-        )
+        try:
+            saved, is_dup = db.save_conv_message(
+                conv_id, uid, client_msg_id, text, kind=kind, reply_to_id=reply_to
+            )
+        except ValueError as exc:
+            self._send_safe(client, {"type": "error", "text": str(exc)})
+            return
         member_ids = db.get_conversation_member_ids(conv_id)
         sender_rr = db.get_user_settings(uid)["read_receipts"]
 
@@ -1550,6 +1574,144 @@ class ChatHub:
         for m_uid in db.get_conversation_member_ids(conv_id):
             if m_uid != client.user_id:
                 self.send_to_user(m_uid, ev)
+
+    def _handle_msg_edit(self, client: Client, msg: dict[str, Any]) -> None:
+        """Edit an existing text message within edit_window_minutes."""
+        if client.user_id is None:
+            return
+        msg_id = msg.get("id")
+        if not isinstance(msg_id, int):
+            self._send_safe(client, {"type": "error", "text": "Invalid message id."})
+            return
+
+        settings = db.get_runtime_settings()
+        if not client.bucket.allow(
+            rate=settings["rate_limit_per_sec"],
+            capacity=settings["rate_burst"],
+        ):
+            netstats.add_violation(client)
+            self._send_safe(client, {"type": "error", "text": "Rate limit exceeded, slow down"})
+            return
+
+        text = str(msg.get("text") or "").strip()
+        if not text:
+            self._send_safe(client, {"type": "error", "text": "Edited message cannot be empty."})
+            return
+        max_len = int(settings["max_message_length"])
+        if len(text) > max_len:
+            self._send_safe(client, {"type": "error", "text": f"Message too long (max {max_len} chars)."})
+            return
+
+        mute = db.get_mute(client.nickname)
+        if mute is not None:
+            rem = max(1, mute["until_ts"] - int(time.time()))
+            self._send_safe(client, {"type": "error", "text": f"You are muted for {rem}s."})
+            return
+
+        if settings["global_read_only"] and not client.is_admin:
+            self._send_safe(client, {"type": "error", "text": "Server is currently in global read-only mode."})
+            return
+
+        allowed, text = self._apply_word_filter(client, text)
+        if not allowed:
+            return
+
+        try:
+            res = db.edit_conv_message(
+                msg_id,
+                client.user_id,
+                text,
+                int(settings["edit_window_minutes"]),
+            )
+        except ValueError as exc:
+            self._send_safe(client, {"type": "error", "text": str(exc)})
+            return
+
+        ev = {
+            "type": "msg_edited",
+            "id": res["id"],
+            "conversation_id": res["conversation_id"],
+            "text": res["text"],
+            "edited_at": res["edited_at"],
+        }
+        for m_uid in db.get_conversation_member_ids(res["conversation_id"]):
+            self.send_to_user(m_uid, ev)
+
+    def _handle_msg_delete(self, client: Client, msg: dict[str, Any]) -> None:
+        """Delete a message for self ('me') or for everyone ('all')."""
+        if client.user_id is None:
+            return
+        msg_id = msg.get("id")
+        scope = str(msg.get("scope") or "me")
+        if not isinstance(msg_id, int) or scope not in {"me", "all"}:
+            self._send_safe(client, {"type": "error", "text": "Invalid delete request."})
+            return
+
+        if scope == "me":
+            try:
+                conv_id = db.hide_message_for_user(msg_id, client.user_id)
+            except ValueError as exc:
+                self._send_safe(client, {"type": "error", "text": str(exc)})
+                return
+            self.send_to_user(
+                client.user_id,
+                {"type": "msg_deleted", "id": msg_id, "conversation_id": conv_id, "scope": "me"},
+            )
+            return
+
+        settings = db.get_runtime_settings()
+        try:
+            conv_id = db.delete_message_for_everyone(
+                msg_id,
+                client.user_id,
+                client.nickname,
+                client.is_admin,
+                int(settings["delete_for_everyone_window_minutes"]),
+            )
+        except ValueError as exc:
+            self._send_safe(client, {"type": "error", "text": str(exc)})
+            return
+
+        if client.is_admin:
+            db.add_audit(
+                client.admin_role or "admin",
+                client.nickname,
+                "message_delete",
+                target=str(msg_id),
+                detail=f"conv:{conv_id}",
+                ip=client.addr,
+            )
+        ev = {"type": "msg_deleted", "id": msg_id, "conversation_id": conv_id, "scope": "all"}
+        for m_uid in db.get_conversation_member_ids(conv_id):
+            self.send_to_user(m_uid, ev)
+
+    def _handle_msg_react(self, client: Client, msg: dict[str, Any]) -> None:
+        """Toggle or replace a reaction emoji on a message."""
+        if client.user_id is None:
+            return
+        msg_id = msg.get("id")
+        emoji = str(msg.get("emoji") or "")
+        if not isinstance(msg_id, int):
+            self._send_safe(client, {"type": "error", "text": "Invalid message id."})
+            return
+        try:
+            conv_id, counts = db.toggle_message_reaction(msg_id, client.user_id, emoji)
+        except ValueError as exc:
+            self._send_safe(client, {"type": "error", "text": str(exc)})
+            return
+
+        for m_uid in db.get_conversation_member_ids(conv_id):
+            mine = db.get_message_reactions(msg_id, viewer_id=m_uid)["mine"]
+            self.send_to_user(
+                m_uid,
+                {
+                    "type": "reaction_update",
+                    "id": msg_id,
+                    "conversation_id": conv_id,
+                    "counts": counts,
+                    "mine": mine,
+                },
+            )
 
     def disconnect_all(self, reason: str = "Disconnected by admin") -> int:
         """Disconnect every currently connected chat client."""

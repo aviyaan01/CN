@@ -696,6 +696,18 @@ def conversations_update_prefs(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@app.get("/api/messages/{msg_id}/info")
+def message_delivery_info(
+    msg_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Return sent, delivered, and read timestamps for a message (sender only)."""
+    info = db.get_message_delivery_info(msg_id, ctx["user"]["id"])
+    if info is None:
+        raise HTTPException(status_code=404, detail="Message not found")
+    return info
+
+
 
 @app.get("/api/nettools/interfaces")
 def nettools_interfaces(authorization: str | None = Header(default=None)) -> dict[str, Any]:
