@@ -6,6 +6,7 @@
   const joinError = document.getElementById("join-error");
 
   const roomTitle = document.getElementById("room-title");
+  const adminBadge = document.getElementById("admin-badge");
   const meLabel = document.getElementById("me-label");
   const wsStatusEl = document.getElementById("chat-ws-status");
   const sidebarToggle = document.getElementById("sidebar-toggle");
@@ -25,6 +26,8 @@
   let myNick = "";
   let currentRoom = "general";
   let joined = false;
+  let isAdmin = false;
+  let lastUsers = [];
   const knownRooms = new Set(["general"]);
 
   function setStatus(text, connected) {
@@ -62,10 +65,13 @@
   }
 
   function renderUsers(users) {
+    lastUsers = users;
     onlineCountEl.textContent = String(users.length);
     userListEl.replaceChildren();
     for (const user of users) {
       const li = document.createElement("li");
+      li.className = "user-row";
+
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "sidebar-item";
@@ -76,11 +82,37 @@
         chatSidebar.classList.remove("open");
       });
       li.appendChild(btn);
+
+      if (isAdmin && user !== myNick) {
+        const kickBtn = document.createElement("button");
+        kickBtn.type = "button";
+        kickBtn.className = "btn-mini btn-warn";
+        kickBtn.textContent = "Kick";
+        kickBtn.addEventListener("click", () => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "cmd", name: "kick", target: user }));
+          }
+        });
+
+        const banBtn = document.createElement("button");
+        banBtn.type = "button";
+        banBtn.className = "btn-mini btn-danger";
+        banBtn.textContent = "Ban";
+        banBtn.addEventListener("click", () => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "cmd", name: "ban", target: user }));
+          }
+        });
+
+        li.appendChild(kickBtn);
+        li.appendChild(banBtn);
+      }
+
       userListEl.appendChild(li);
     }
   }
 
-  function appendMessageRow({ kind, sender, text, ts, isPrivate }) {
+  function appendMessageRow({ kind, sender, text, ts, isPrivate, isAnnouncement }) {
     const row = document.createElement("div");
     if (kind === "system") {
       row.className = "msg-row msg-system";
@@ -88,6 +120,16 @@
     } else if (kind === "error") {
       row.className = "msg-row msg-error";
       row.textContent = text;
+    } else if (isAnnouncement) {
+      row.className = "msg-row msg-announcement";
+      const label = document.createElement("div");
+      label.className = "msg-meta";
+      label.textContent = `ANNOUNCEMENT (${formatTs(ts)})`;
+      const body = document.createElement("div");
+      body.className = "msg-text";
+      body.textContent = text;
+      row.appendChild(label);
+      row.appendChild(body);
     } else {
       const isOwn = sender === myNick;
       row.className =
@@ -181,6 +223,20 @@
     }
 
     if (msg.type === "chat") {
+      if (msg.admin === true) {
+        isAdmin = true;
+        adminBadge.hidden = false;
+        renderUsers(lastUsers);
+      }
+      if (msg.announcement === true) {
+        appendMessageRow({
+          kind: "chat",
+          text: msg.text || "",
+          ts: msg.ts,
+          isAnnouncement: true,
+        });
+        return;
+      }
       const sender = msg.from || "?";
       const label = msg.private && msg.to && sender === myNick
         ? `${sender} -> ${msg.to}`
@@ -251,7 +307,11 @@
     e.preventDefault();
     const text = messageInput.value.trim();
     if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify({ type: "chat", text }));
+    if (text.startsWith("/admin ")) {
+      ws.send(JSON.stringify({ type: "auth", password: text.slice(7) }));
+    } else {
+      ws.send(JSON.stringify({ type: "chat", text }));
+    }
     messageInput.value = "";
   });
 

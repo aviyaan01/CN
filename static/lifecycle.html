@@ -7,7 +7,26 @@
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
-  <div class="page">
+  <!-- Admin login gate for /lifecycle -->
+  <div id="lifecycle-login" class="join-screen" hidden>
+    <div class="card join-card">
+      <h2>Admin Login</h2>
+      <p class="subtitle">Enter admin password to view live socket events</p>
+      <form id="lifecycle-login-form" class="join-form">
+        <input
+          id="lifecycle-password"
+          type="password"
+          placeholder="Admin password"
+          autocomplete="current-password"
+          required
+        />
+        <button type="submit" class="btn btn-primary">Unlock Lifecycle Panel</button>
+      </form>
+      <p id="lifecycle-login-error" class="error-text" hidden></p>
+    </div>
+  </div>
+
+  <div id="lifecycle-dashboard" class="page" hidden>
     <header class="topbar">
       <div>
         <h1>NetChat Socket Lifecycle Panel</h1>

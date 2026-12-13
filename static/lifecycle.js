@@ -17,6 +17,13 @@
   let ws = null;
   const utf8Encoder = new TextEncoder();
 
+  const TOKEN_KEY = "netchat_admin_token";
+  const loginGateEl = document.getElementById("lifecycle-login");
+  const dashboardEl = document.getElementById("lifecycle-dashboard");
+  const loginFormEl = document.getElementById("lifecycle-login-form");
+  const passwordInputEl = document.getElementById("lifecycle-password");
+  const loginErrorEl = document.getElementById("lifecycle-login-error");
+
   const wsStatusEl = document.getElementById("ws-status");
   const tbodyEl = document.getElementById("event-tbody");
   const pauseBtn = document.getElementById("pause-btn");
@@ -170,23 +177,47 @@
     }
   }
 
-  async function loadServerInfo() {
+  function showLogin(errMsg) {
+    sessionStorage.removeItem(TOKEN_KEY);
+    dashboardEl.hidden = true;
+    loginGateEl.hidden = false;
+    if (errMsg) {
+      loginErrorEl.textContent = errMsg;
+      loginErrorEl.hidden = false;
+    } else {
+      loginErrorEl.hidden = true;
+    }
+  }
+
+  async function loadServerInfo(token) {
     try {
-      const res = await fetch("/api/server-info");
-      if (!res.ok) return;
+      const res = await fetch("/api/server-info", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.status === 401) {
+        showLogin("Session expired. Please log in again.");
+        return false;
+      }
+      if (!res.ok) return false;
       const info = await res.json();
       document.getElementById("info-family").textContent = info.address_family;
       document.getElementById("info-type").textContent = info.socket_type;
       document.getElementById("info-bind").textContent = `${info.host}:${info.tcp_port}`;
       document.getElementById("info-backlog").textContent = String(info.backlog);
+      return true;
     } catch {
-      // Retry silently on next reload if server is still booting
+      return false;
     }
   }
 
   function connectWebSocket() {
+    const token = sessionStorage.getItem(TOKEN_KEY);
+    if (!token) {
+      showLogin();
+      return;
+    }
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const url = `${protocol}//${window.location.host}/ws/events`;
+    const url = `${protocol}//${window.location.host}/ws/events?token=${encodeURIComponent(token)}`;
     ws = new WebSocket(url);
 
     ws.addEventListener("open", () => {
@@ -202,8 +233,12 @@
       }
     });
 
-    ws.addEventListener("close", () => {
+    ws.addEventListener("close", (ev) => {
       setWsStatus(false);
+      if (ev.code === 1008) {
+        showLogin("Admin authentication required.");
+        return;
+      }
       setTimeout(connectWebSocket, 1500);
     });
 
@@ -212,12 +247,46 @@
     });
   }
 
+  async function startPanel() {
+    const token = sessionStorage.getItem(TOKEN_KEY);
+    if (!token) {
+      showLogin();
+      return;
+    }
+    const ok = await loadServerInfo(token);
+    if (!ok) return;
+    loginGateEl.hidden = true;
+    dashboardEl.hidden = false;
+    connectWebSocket();
+  }
+
+  loginFormEl.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    loginErrorEl.hidden = true;
+    try {
+      const res = await fetch("/api/admin/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: passwordInputEl.value }),
+      });
+      if (!res.ok) {
+        showLogin("Invalid admin password.");
+        return;
+      }
+      const data = await res.json();
+      sessionStorage.setItem(TOKEN_KEY, data.token);
+      passwordInputEl.value = "";
+      startPanel();
+    } catch {
+      showLogin("Could not reach server.");
+    }
+  });
+
   pauseBtn.addEventListener("click", () => {
     isPaused = !isPaused;
     pauseBtn.textContent = isPaused ? "Resume" : "Pause";
     pauseBtn.classList.toggle("paused", isPaused);
   });
 
-  loadServerInfo();
-  connectWebSocket();
+  startPanel();
 })();
