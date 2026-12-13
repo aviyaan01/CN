@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NetChat</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body class="chat-body">
+  <!-- Join Screen -->
+  <main id="join-screen" class="join-screen">
+    <div class="card join-card">
+      <h1>NetChat</h1>
+      <p class="subtitle">Real-time WebSocket + TCP Chat</p>
+      <form id="join-form" class="join-form">
+        <label for="nickname-input" class="info-label">Nickname (1-20 chars, no spaces)</label>
+        <input
+          id="nickname-input"
+          type="text"
+          maxlength="20"
+          placeholder="e.g. Rahim"
+          autocomplete="off"
+          required
+        />
+        <button id="join-btn" type="submit" class="btn btn-primary">Join Chat</button>
+      </form>
+      <p id="join-error" class="error-text" hidden></p>
+      <div class="join-footer">
+        <a href="/lifecycle" class="link-muted">Open Socket Lifecycle Panel &rarr;</a>
+      </div>
+    </div>
+  </main>
+
+  <!-- Chat Screen -->
+  <div id="chat-screen" class="chat-shell" hidden>
+    <header class="chat-header">
+      <div class="chat-header-left">
+        <button id="sidebar-toggle" type="button" class="btn mobile-only">Menu</button>
+        <div>
+          <h1 id="room-title">#general</h1>
+          <span id="me-label" class="subtitle"></span>
+        </div>
+      </div>
+      <div class="chat-header-right">
+        <a href="/lifecycle" class="link-muted">Lifecycle</a>
+        <span id="chat-ws-status" class="ws-badge ws-reconnecting">Connecting...</span>
+      </div>
+    </header>
+
+    <div class="chat-layout">
+      <!-- Sidebar: Rooms + Online Users -->
+      <aside id="chat-sidebar" class="card chat-sidebar">
+        <div class="sidebar-section">
+          <h2 class="section-title">Rooms</h2>
+          <form id="room-form" class="room-form">
+            <input
+              id="room-input"
+              type="text"
+              maxlength="20"
+              placeholder="Join or create room"
+              autocomplete="off"
+            />
+            <button type="submit" class="btn">Go</button>
+          </form>
+          <ul id="room-list" class="sidebar-list"></ul>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="section-header">
+            <h2 class="section-title">Online Users</h2>
+            <span id="online-count" class="pill">0</span>
+          </div>
+          <p class="hint-text">Click a user to send a private /msg</p>
+          <ul id="user-list" class="sidebar-list"></ul>
+        </div>
+      </aside>
+
+      <!-- Main chat area -->
+      <section class="card chat-main">
+        <div id="messages" class="messages" aria-live="polite"></div>
+
+        <form id="message-form" class="message-form">
+          <input
+            id="message-input"
+            type="text"
+            placeholder="Type a message or /help (Bangla & emoji supported)..."
+            autocomplete="off"
+          />
+          <button type="submit" class="btn btn-primary">Send</button>
+        </form>
+      </section>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
