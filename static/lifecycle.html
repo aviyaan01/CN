@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NetChat — Socket Lifecycle Panel</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div>
+        <h1>NetChat Socket Lifecycle Panel</h1>
+        <p class="subtitle">Live TCP socket calls &amp; UTF-8 byte stream inspector</p>
+      </div>
+      <div id="ws-status" class="ws-badge ws-reconnecting">Reconnecting...</div>
+    </header>
+
+    <!-- Server info header card -->
+    <section class="card server-info-card">
+      <div class="info-item">
+        <span class="info-label">Address Family</span>
+        <strong id="info-family">—</strong>
+      </div>
+      <div class="info-item">
+        <span class="info-label">Socket Type</span>
+        <strong id="info-type">—</strong>
+      </div>
+      <div class="info-item">
+        <span class="info-label">Bind Address</span>
+        <strong id="info-bind">—</strong>
+      </div>
+      <div class="info-item">
+        <span class="info-label">Listen Backlog</span>
+        <strong id="info-backlog">—</strong>
+      </div>
+    </section>
+
+    <!-- 7-step socket lifecycle tracker -->
+    <section class="card">
+      <h2 class="section-title">TCP Socket Lifecycle</h2>
+      <div class="step-tracker">
+        <div class="step-box" data-step="socket">
+          <span class="step-name">socket()</span>
+          <span class="step-count" id="count-socket">0</span>
+        </div>
+        <div class="step-arrow">&rarr;</div>
+        <div class="step-box" data-step="bind">
+          <span class="step-name">bind()</span>
+          <span class="step-count" id="count-bind">0</span>
+        </div>
+        <div class="step-arrow">&rarr;</div>
+        <div class="step-box" data-step="listen">
+          <span class="step-name">listen()</span>
+          <span class="step-count" id="count-listen">0</span>
+        </div>
+        <div class="step-arrow">&rarr;</div>
+        <div class="step-box" data-step="accept">
+          <span class="step-name">accept()</span>
+          <span class="step-count" id="count-accept">0</span>
+        </div>
+        <div class="step-arrow">&rarr;</div>
+        <div class="step-box" data-step="recv">
+          <span class="step-name">recv()</span>
+          <span class="step-count" id="count-recv">0</span>
+        </div>
+        <div class="step-arrow">&rarr;</div>
+        <div class="step-box" data-step="send">
+          <span class="step-name">send()</span>
+          <span class="step-count" id="count-send">0</span>
+        </div>
+        <div class="step-arrow">&rarr;</div>
+        <div class="step-box" data-step="close">
+          <span class="step-name">close()</span>
+          <span class="step-count" id="count-close">0</span>
+        </div>
+      </div>
+    </section>
+
+    <div class="main-grid">
+      <!-- Live event log table -->
+      <section class="card log-card">
+        <div class="section-header">
+          <h2 class="section-title">Live Socket Event Log</h2>
+          <div class="controls">
+            <button id="pause-btn" type="button" class="btn">Pause</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Step</th>
+                <th>Client IP:Port</th>
+                <th>Bytes</th>
+                <th>Raw Bytes</th>
+                <th>Decoded UTF-8 Text</th>
+              </tr>
+            </thead>
+            <tbody id="event-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Connected clients panel -->
+      <aside class="card clients-card">
+        <div class="section-header">
+          <h2 class="section-title">Connected Clients</h2>
+          <span id="clients-count" class="pill">0</span>
+        </div>
+        <ul id="clients-list" class="clients-list">
+          <li class="empty-state">No active TCP clients</li>
+        </ul>
+      </aside>
+    </div>
+  </div>
+
+  <script src="/static/lifecycle.js"></script>
+</body>
+</html>
