@@ -5,10 +5,14 @@ endpoints so the browser lifecycle panel can watch socket events in real time.
 """
 
 import asyncio
+import base64
+from collections import deque
 from contextlib import asynccontextmanager
+import hashlib
 import hmac
 from pathlib import Path
 import secrets
+import socket
 import threading
 import time
 from typing import Any
@@ -43,6 +47,47 @@ STATIC_DIR = BASE_DIR / "static"
 _TOKEN_TTL_SECONDS = 3600
 _admin_tokens: dict[str, float] = {}
 _tokens_lock = threading.Lock()
+
+# Recent WebSocket upgrade handshakes (max 20, never stores cookies/auth)
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_ALLOWED_WS_HEADERS = (
+    "host",
+    "origin",
+    "upgrade",
+    "connection",
+    "sec-websocket-key",
+    "sec-websocket-version",
+    "user-agent",
+)
+_ws_upgrades: deque[dict[str, Any]] = deque(maxlen=20)
+_ws_upgrades_lock = threading.Lock()
+
+
+def _record_ws_upgrade(websocket: WebSocket, addr_str: str) -> None:
+    """Record sanitized WebSocket upgrade headers and Sec-WebSocket-Accept."""
+    hdrs: dict[str, str] = {}
+    for name in _ALLOWED_WS_HEADERS:
+        val = websocket.headers.get(name)
+        if val is not None:
+            hdrs[name] = val
+
+    key = hdrs.get("sec-websocket-key", "")
+    accept_val = ""
+    if key:
+        digest = hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
+        accept_val = base64.b64encode(digest).decode("ascii")
+
+    record = {
+        "ts": time.time(),
+        "client_addr": addr_str,
+        "path": "/ws",
+        "status": "101 Switching Protocols",
+        "headers": hdrs,
+        "sec_websocket_key": key,
+        "sec_websocket_accept": accept_val,
+    }
+    with _ws_upgrades_lock:
+        _ws_upgrades.append(record)
 
 
 class AdminLoginRequest(BaseModel):
@@ -151,6 +196,51 @@ def nettools_ports(authorization: str | None = Header(default=None)) -> dict[str
     return nettools.get_listening_ports()
 
 
+@app.get("/api/lab/handshake")
+def lab_handshake(
+    runs: int = Query(default=5, ge=1, le=20),
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Measure real TCP 3-way handshake times against this server's own TCP port."""
+    _require_admin_header(authorization)
+    results: list[dict[str, Any]] = []
+    for idx in range(1, runs + 1):
+        t0 = time.perf_counter()
+        sock = socket.create_connection(("127.0.0.1", TCP_PORT), timeout=2.0)
+        t1 = time.perf_counter()
+        local_port = sock.getsockname()[1]
+        peer = sock.getpeername()
+        remote_addr = f"{peer[0]}:{peer[1]}"
+        t2 = time.perf_counter()
+        sock.close()
+        t3 = time.perf_counter()
+        results.append(
+            {
+                "run": idx,
+                "local_port": local_port,
+                "remote_addr": remote_addr,
+                "connect_ms": round((t1 - t0) * 1000.0, 3),
+                "close_ms": round((t3 - t2) * 1000.0, 3),
+            }
+        )
+
+    times = [r["connect_ms"] for r in results]
+    return {
+        "runs": results,
+        "min_ms": min(times),
+        "avg_ms": round(sum(times) / len(times), 3),
+        "max_ms": max(times),
+    }
+
+
+@app.get("/api/lab/ws-upgrades")
+def lab_ws_upgrades(authorization: str | None = Header(default=None)) -> list[dict[str, Any]]:
+    """Return recent /ws HTTP->WebSocket upgrade headers (admin only)."""
+    _require_admin_header(authorization)
+    with _ws_upgrades_lock:
+        return list(reversed(_ws_upgrades))
+
+
 @app.websocket("/ws/nettools")
 async def ws_nettools(websocket: WebSocket) -> None:
     """Stream whitelisted network tool output lines to an authenticated admin."""
@@ -181,6 +271,9 @@ async def ws_nettools(websocket: WebSocket) -> None:
     try:
         while True:
             req = await websocket.receive_json()
+            if req.get("type") == "ping":
+                await queue.put({"type": "pong", "id": req.get("id")})
+                continue
             tool = str(req.get("tool", ""))
             host = req.get("host")
 
@@ -443,6 +536,7 @@ async def ws_chat(websocket: WebSocket) -> None:
     client_host = websocket.client.host if websocket.client else "unknown"
     client_port = websocket.client.port if websocket.client else 0
     addr_str = f"{client_host}:{client_port}"
+    _record_ws_upgrade(websocket, addr_str)
     client: WebClient | None = None
 
     try:

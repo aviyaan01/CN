@@ -106,6 +106,7 @@ def handle(conn: socket.socket, addr: tuple[str, int]) -> None:
     addr_str = _format_addr(addr)
     line_buf = LineBuffer()
     client: TcpClient | None = None
+    received_any = False
 
     try:
         while True:
@@ -114,6 +115,7 @@ def handle(conn: socket.socket, addr: tuple[str, int]) -> None:
             if not data:
                 # Empty bytes (b"") means the client closed the TCP connection (FIN)
                 break
+            received_any = True
 
             is_sensitive = b'"password"' in data or b"/admin" in data
             log_event(
@@ -189,7 +191,8 @@ def handle(conn: socket.socket, addr: tuple[str, int]) -> None:
                 conn.close()
             except OSError:
                 pass
-            log_event("close", detail="", addr=addr_str)
+            detail = "[LAB probe]" if (not received_any and addr[0] == "127.0.0.1") else ""
+            log_event("close", detail=detail, addr=addr_str)
 
 
 def start_server() -> None:
