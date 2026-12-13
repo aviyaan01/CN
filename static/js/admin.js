@@ -62,6 +62,7 @@ const SETTINGS_GROUPS = [
       { key: "heartbeat_timeout", label: "Heartbeat timeout (sec)", type: "number", min: 10, max: 120, help: "Disconnect idle clients after N seconds (10-120)." },
       { key: "edit_window_minutes", label: "Edit window (minutes)", type: "number", min: 1, max: 2880, help: "Minutes after sending a message can be edited (1-2880)." },
       { key: "delete_for_everyone_window_minutes", label: "Delete for everyone window (min)", type: "number", min: 1, max: 2880, help: "Minutes after sending a user can delete for everyone (1-2880)." },
+      { key: "max_group_members", label: "Max group members", type: "number", min: 2, max: 500, help: "Maximum members allowed per group (2-500)." },
     ],
   },
 ];

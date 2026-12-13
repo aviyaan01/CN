@@ -632,6 +632,39 @@
   text-align: left;
 }
 
+.wizard-progress {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent, #22d3ee);
+  margin-bottom: 10px;
+}
+
+.selected-chips {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.group-msg-outer {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  max-width: 78%;
+  align-self: flex-start;
+}
+
+.group-msg-outer .avatar-circle.sm {
+  width: 28px;
+  height: 28px;
+  font-size: 11px;
+  margin-top: 2px;
+}
+
+.group-msg-outer .avatar-spacer {
+  width: 28px;
+  flex-shrink: 0;
+}
+
 /* Settings & Profile */
 .settings-scroll {
   flex: 1;

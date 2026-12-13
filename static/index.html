@@ -143,7 +143,7 @@
             <button type="button" class="pop-menu-item" data-newact="contact">Add contact</button>
             <button type="button" class="pop-menu-item" data-newact="myqr">My invite and QR</button>
             <button type="button" class="pop-menu-item" data-newact="scan">Scan or paste invite</button>
-            <button type="button" class="pop-menu-item" disabled>Create group (soon)</button>
+            <button type="button" class="pop-menu-item" data-newact="group">Create group</button>
           </div>
         </div>
       </div>
@@ -455,6 +455,61 @@
         <button id="cinfo-close" type="button" class="btn btn-ghost">Close</button>
       </div>
       <div id="cinfo-body" class="stack-sm"></div>
+    </div>
+  </div>
+
+  <!-- Create Group 3-Step Wizard Modal -->
+  <div id="create-group-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="cg-title">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <h2 id="cg-title" class="section-title" style="margin:0;">Create Group</h2>
+        <button id="cg-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <div id="cg-progress" class="wizard-progress">Step 1 of 3 — Choose Members</div>
+      <div id="cg-step-1" class="stack-sm">
+        <input id="cg-member-search" type="search" placeholder="Filter contacts..." />
+        <div id="cg-selected-chips" class="selected-chips"></div>
+        <div id="cg-member-list" class="stack-xs" style="max-height:200px;overflow-y:auto;"></div>
+        <button id="cg-next-1" type="button" class="btn btn-primary">Next</button>
+      </div>
+      <div id="cg-step-2" class="stack-sm" hidden>
+        <input id="cg-name" type="text" maxlength="40" placeholder="Group name (1-40 chars)" required />
+        <input id="cg-desc" type="text" maxlength="200" placeholder="Description (optional)" />
+        <div id="cg-color-picker" class="color-picker"></div>
+        <div style="display:flex;justify-content:space-between;gap:8px;">
+          <button id="cg-back-2" type="button" class="btn">Back</button>
+          <button id="cg-next-2" type="button" class="btn btn-primary">Next</button>
+        </div>
+      </div>
+      <div id="cg-step-3" class="stack-sm" hidden>
+        <div id="cg-review" class="card" style="padding:12px;"></div>
+        <div style="display:flex;justify-content:space-between;gap:8px;">
+          <button id="cg-back-3" type="button" class="btn">Back</button>
+          <button id="cg-create-btn" type="button" class="btn btn-primary">Create Group</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Group Info Modal -->
+  <div id="group-info-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="ginfo-title" style="max-width:480px;max-height:86dvh;overflow-y:auto;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 id="ginfo-title" class="section-title" style="margin:0;">Group Info</h2>
+        <button id="ginfo-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <div id="ginfo-body" class="stack-sm"></div>
+    </div>
+  </div>
+
+  <!-- Join Group Preview Modal -->
+  <div id="group-join-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="gjoin-title">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 id="gjoin-title" class="section-title" style="margin:0;">Join Group</h2>
+        <button id="gjoin-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <div id="gjoin-body" class="stack-sm" style="align-items:center;text-align:center;"></div>
     </div>
   </div>
 

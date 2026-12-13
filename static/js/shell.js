@@ -54,6 +54,9 @@ let activeRail = "chats";
 let scanStream = null;
 let scanRaf = null;
 let pendingInviteCode = sessionStorage.getItem("netchat_pending_invite") || "";
+let pendingGroupCode = sessionStorage.getItem("netchat_pending_group") || "";
+const SENDER_COLORS = ["#818cf8", "#f472b6", "#34d399", "#fbbf24", "#a78bfa", "#22d3ee", "#fb923c", "#a3e635"];
+function senderColor(uid) { return SENDER_COLORS[Math.abs(Number(uid || 0)) % SENDER_COLORS.length]; }
 
 let soundEnabled = false;
 let notifEnabled = false;
@@ -503,11 +506,19 @@ function updateConvHeader() {
     sub.textContent = c.description || "Group conversation";
   }
   const blocked = Boolean(c.type === "dm" && c.other_user && c.other_user.is_blocked_by_me);
+  const announceLocked = Boolean(c.type === "group" && c.announce_only && c.my_role !== "admin");
   const blkBanner = document.getElementById("conv-blocked-banner");
   const compWrap = document.getElementById("conv-composer-wrap");
   if (blkBanner && compWrap) {
     blkBanner.hidden = !blocked;
     compWrap.hidden = blocked;
+  }
+  const inp = document.getElementById("conv-input");
+  const sbtn = document.getElementById("conv-send-btn");
+  if (inp && sbtn) {
+    inp.disabled = announceLocked;
+    sbtn.disabled = announceLocked;
+    inp.placeholder = announceLocked ? "Only group admins can send messages" : "Type a message...";
   }
 }
 
@@ -551,14 +562,25 @@ function renderMessages(convId, preserveScroll = false) {
       box.appendChild(ud);
     }
 
+    if (m.kind === "system") {
+      lastSender = null;
+      const sysRow = document.createElement("div");
+      sysRow.className = "msg-bubble-row sys";
+      sysRow.textContent = m.text;
+      box.appendChild(sysRow);
+      continue;
+    }
+
     const own = currentUser && m.sender_id === currentUser.id;
+    const isGroup = conv && conv.type === "group";
+    const isStreakStart = !own && lastSender !== m.sender_id;
     const row = document.createElement("div");
     row.className = `msg-bubble-row ${own ? "own" : ""}`;
     if (m.id) row.dataset.msgId = String(m.id);
 
-    if (!own && lastSender !== m.sender_id) {
+    if (isStreakStart && isGroup) {
       const who = document.createElement("div");
-      who.style.cssText = "font-size:11px;font-weight:700;color:var(--accent);margin-bottom:2px;";
+      who.style.cssText = `font-size:11px;font-weight:700;color:${senderColor(m.sender_id)};margin-bottom:2px;`;
       who.textContent = m.sender_display_label || m.sender_display_name || m.sender_username || "user";
       row.appendChild(who);
     }
@@ -1088,6 +1110,22 @@ function connectChatWs() {
       refreshConversations();
       return;
     }
+    if (msg.type === "conversation_updated" || msg.type === "member_added") {
+      refreshConversations();
+      return;
+    }
+    if (msg.type === "member_removed") {
+      if (currentUser && msg.user_id === currentUser.id) {
+        if (activeConvId === msg.conversation_id) {
+          activeConvId = null;
+          showDetailPane("empty");
+          toast("You are no longer a member of that group.", "info");
+        }
+        convMessages.delete(msg.conversation_id);
+      }
+      refreshConversations();
+      return;
+    }
     if (msg.type === "error") {
       toast(msg.text || "Error", "error");
     }
@@ -1247,6 +1285,11 @@ function enterAppShell() {
     pendingInviteCode = "";
     sessionStorage.removeItem("netchat_pending_invite");
     resolveAndPreviewInvite(code);
+  } else if (pendingGroupCode) {
+    const gcode = pendingGroupCode;
+    pendingGroupCode = "";
+    sessionStorage.removeItem("netchat_pending_group");
+    resolveAndPreviewGroupInvite(gcode);
   } else if (window.location.hash === "#profile") {
     openSettingsView("profile");
   } else if (window.location.hash === "#settings") {
@@ -1764,6 +1807,8 @@ function initShellHandlers() {
       openMyInviteModal();
     } else if (act === "scan") {
       openScanModal();
+    } else if (act === "group") {
+      openCreateGroupWizard();
     }
   });
   document.getElementById("new-dm-close").onclick = () => { dmModal.hidden = true; };
@@ -1826,8 +1871,13 @@ function initShellHandlers() {
   document.getElementById("cinfo-close").onclick = () => { document.getElementById("contact-info-modal").hidden = true; };
   document.getElementById("conv-header-info-btn").onclick = () => {
     const c = conversations.find((x) => x.id === activeConvId);
-    if (c && c.type === "dm") openContactInfoModal(c);
+    if (!c) return;
+    if (c.type === "dm") openContactInfoModal(c);
+    else if (c.type === "group") openGroupInfoModal(c.id);
   };
+  document.getElementById("cg-close").onclick = () => { document.getElementById("create-group-modal").hidden = true; };
+  document.getElementById("ginfo-close").onclick = () => { document.getElementById("group-info-modal").hidden = true; };
+  document.getElementById("gjoin-close").onclick = () => { document.getElementById("group-join-modal").hidden = true; };
   document.getElementById("conv-unblock-btn").onclick = async () => {
     const c = conversations.find((x) => x.id === activeConvId);
     if (c && c.other_user) {
@@ -2054,6 +2104,306 @@ function initShellHandlers() {
   };
 }
 
+function openCreateGroupWizard() {
+  const modal = document.getElementById("create-group-modal");
+  const s1 = document.getElementById("cg-step-1");
+  const s2 = document.getElementById("cg-step-2");
+  const s3 = document.getElementById("cg-step-3");
+  const prog = document.getElementById("cg-progress");
+  const selectedIds = new Set();
+  let chosenColor = 0;
+
+  const setStep = (n) => {
+    s1.hidden = n !== 1;
+    s2.hidden = n !== 2;
+    s3.hidden = n !== 3;
+    const labels = ["", "Step 1 of 3 — Choose Members", "Step 2 of 3 — Name & Style", "Step 3 of 3 — Review & Create"];
+    prog.textContent = labels[n];
+  };
+
+  function renderChipsAndMembers() {
+    const chips = document.getElementById("cg-selected-chips");
+    chips.replaceChildren();
+    for (const uid of selectedIds) {
+      const ct = contactsList.find((x) => x.user_id === uid);
+      if (!ct) continue;
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "chip active";
+      chip.textContent = `${ct.display_label} ✕`;
+      chip.onclick = () => { selectedIds.delete(uid); renderChipsAndMembers(); };
+      chips.appendChild(chip);
+    }
+
+    const q = document.getElementById("cg-member-search").value.trim().toLowerCase();
+    const list = document.getElementById("cg-member-list");
+    list.replaceChildren();
+    for (const ct of contactsList) {
+      if (q && !`${ct.display_label} ${ct.username}`.toLowerCase().includes(q)) continue;
+      const row = document.createElement("label");
+      row.className = "chat-list-row";
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.checked = selectedIds.has(ct.user_id);
+      chk.onchange = () => {
+        if (chk.checked) selectedIds.add(ct.user_id);
+        else selectedIds.delete(ct.user_id);
+        renderChipsAndMembers();
+      };
+      const av = document.createElement("span");
+      av.className = "avatar-circle";
+      applyAvatarEl(av, ct);
+      const nm = document.createElement("span");
+      nm.textContent = `${ct.display_label} (@${ct.username})`;
+      row.append(chk, av, nm);
+      list.appendChild(row);
+    }
+  }
+
+  const cp = document.getElementById("cg-color-picker");
+  function renderCgColors() {
+    cp.replaceChildren();
+    AVATAR_GRADIENTS.forEach((grad, idx) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = `color-swatch ${chosenColor === idx ? "selected" : ""}`;
+      b.style.backgroundImage = grad;
+      b.onclick = () => { chosenColor = idx; renderCgColors(); };
+      cp.appendChild(b);
+    });
+  }
+
+  document.getElementById("cg-member-search").value = "";
+  document.getElementById("cg-name").value = "";
+  document.getElementById("cg-desc").value = "";
+  document.getElementById("cg-member-search").oninput = renderChipsAndMembers;
+  document.getElementById("cg-next-1").onclick = () => setStep(2);
+  document.getElementById("cg-back-2").onclick = () => setStep(1);
+  document.getElementById("cg-next-2").onclick = () => {
+    const nm = document.getElementById("cg-name").value.trim();
+    if (!nm) { toast("Enter a group name", "error"); return; }
+    const rev = document.getElementById("cg-review");
+    rev.replaceChildren();
+    const h = document.createElement("strong");
+    h.textContent = nm;
+    const d = document.createElement("div");
+    d.className = "muted";
+    d.textContent = document.getElementById("cg-desc").value.trim() || "No description";
+    const mc = document.createElement("div");
+    mc.style.marginTop = "6px";
+    mc.textContent = `Members: ${selectedIds.size + 1} (including you)`;
+    rev.append(h, d, mc);
+    setStep(3);
+  };
+  document.getElementById("cg-back-3").onclick = () => setStep(2);
+  document.getElementById("cg-create-btn").onclick = async () => {
+    const r = await apiFetch("/api/groups", {
+      method: "POST",
+      body: JSON.stringify({
+        name: document.getElementById("cg-name").value.trim(),
+        description: document.getElementById("cg-desc").value.trim(),
+        member_ids: Array.from(selectedIds),
+        avatar_color: chosenColor,
+      }),
+    });
+    if (r.ok) {
+      const res = await r.json();
+      modal.hidden = true;
+      if (res.skipped && res.skipped.length) {
+        toast(`Skipped ${res.skipped.length} user(s) due to privacy/blocks.`, "warning");
+      }
+      await refreshConversations();
+      openConversation(res.group.id);
+    } else {
+      const err = await r.json().catch(() => ({}));
+      toast(err.detail || "Could not create group", "error");
+    }
+  };
+
+  renderChipsAndMembers();
+  renderCgColors();
+  setStep(1);
+  modal.hidden = false;
+}
+
+async function openGroupInfoModal(groupId) {
+  const modal = document.getElementById("group-info-modal");
+  const body = document.getElementById("ginfo-body");
+  body.replaceChildren();
+  modal.hidden = false;
+
+  const r = await apiFetch(`/api/groups/${groupId}`);
+  if (!r.ok) { toast("Could not load group info", "error"); modal.hidden = true; return; }
+  const g = await r.json();
+  const isAdmin = g.my_role === "admin";
+  const canEdit = isAdmin || !g.admins_edit_only;
+
+  const av = document.createElement("div");
+  av.className = "avatar-circle lg";
+  av.style.margin = "0 auto";
+  applyAvatarEl(av, g);
+  body.appendChild(av);
+
+  if (canEdit) {
+    const nameInp = document.createElement("input");
+    nameInp.type = "text"; nameInp.maxLength = 40; nameInp.value = g.name;
+    const descInp = document.createElement("input");
+    descInp.type = "text"; descInp.maxLength = 200; descInp.value = g.description || ""; descInp.placeholder = "Description";
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button"; saveBtn.className = "btn btn-primary"; saveBtn.textContent = "Save Info";
+    saveBtn.onclick = async () => {
+      const pr = await apiFetch(`/api/groups/${groupId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name: nameInp.value.trim(), description: descInp.value.trim() }),
+      });
+      if (pr.ok) { toast("Group updated", "success"); openGroupInfoModal(groupId); refreshConversations(); }
+    };
+    body.append(nameInp, descInp, saveBtn);
+  } else {
+    const t = document.createElement("h3"); t.style.textAlign = "center"; t.textContent = g.name;
+    const d = document.createElement("p"); d.className = "muted"; d.style.textAlign = "center"; d.textContent = g.description || "";
+    body.append(t, d);
+  }
+
+  if (isAdmin) {
+    const annLbl = document.createElement("label"); annLbl.className = "checkbox-row";
+    const annChk = document.createElement("input"); annChk.type = "checkbox"; annChk.checked = Boolean(g.announce_only);
+    annChk.onchange = async () => {
+      await apiFetch(`/api/groups/${groupId}`, { method: "PATCH", body: JSON.stringify({ announce_only: annChk.checked }) });
+      refreshConversations();
+    };
+    annLbl.append(annChk, document.createTextNode("Only admins can send messages"));
+
+    const edLbl = document.createElement("label"); edLbl.className = "checkbox-row";
+    const edChk = document.createElement("input"); edChk.type = "checkbox"; edChk.checked = Boolean(g.admins_edit_only);
+    edChk.onchange = async () => {
+      await apiFetch(`/api/groups/${groupId}`, { method: "PATCH", body: JSON.stringify({ admins_edit_only: edChk.checked }) });
+    };
+    edLbl.append(edChk, document.createTextNode("Only admins can edit group info"));
+    body.append(annLbl, edLbl);
+  }
+
+  // Invite link + QR
+  const invRow = document.createElement("div"); invRow.className = "pw-row";
+  const invUrl = `${window.location.origin}/#/join/${g.invite_code}`;
+  const invInp = document.createElement("input"); invInp.type = "text"; invInp.readOnly = true; invInp.value = invUrl;
+  const invCopy = document.createElement("button"); invCopy.type = "button"; invCopy.className = "btn"; invCopy.textContent = "Copy";
+  invCopy.onclick = () => { navigator.clipboard?.writeText(invUrl); toast("Group invite copied", "info"); };
+  const invQr = document.createElement("button"); invQr.type = "button"; invQr.className = "btn"; invQr.textContent = "QR";
+  invQr.onclick = () => {
+    document.getElementById("my-invite-link").value = invUrl;
+    drawQrToCanvas(invUrl);
+    document.getElementById("my-qr-regen").hidden = true;
+    document.getElementById("my-invite-modal").hidden = false;
+  };
+  invRow.append(invInp, invCopy, invQr);
+  body.appendChild(invRow);
+
+  // Add members (for admins)
+  if (isAdmin && contactsList.length > 0) {
+    const existingIds = new Set(g.members.map((m) => m.user_id));
+    const addable = contactsList.filter((ct) => !existingIds.has(ct.user_id));
+    if (addable.length > 0) {
+      const addRow = document.createElement("div"); addRow.className = "pw-row";
+      const sel = document.createElement("select");
+      for (const ct of addable) {
+        const o = document.createElement("option");
+        o.value = String(ct.user_id);
+        o.textContent = `${ct.display_label} (@${ct.username})`;
+        sel.appendChild(o);
+      }
+      const addB = document.createElement("button"); addB.type = "button"; addB.className = "btn btn-primary"; addB.textContent = "Add";
+      addB.onclick = async () => {
+        const ar = await apiFetch(`/api/groups/${groupId}/members`, {
+          method: "POST",
+          body: JSON.stringify({ user_ids: [Number(sel.value)] }),
+        });
+        if (ar.ok) { toast("Member added", "success"); openGroupInfoModal(groupId); }
+      };
+      addRow.append(sel, addB);
+      body.appendChild(addRow);
+    }
+  }
+
+  // Member list
+  const mh = document.createElement("strong"); mh.textContent = `Members (${g.members.length})`;
+  body.appendChild(mh);
+  for (const m of g.members) {
+    const mr = document.createElement("div"); mr.className = "session-row";
+    const left = document.createElement("div");
+    left.textContent = `${m.display_label} (@${m.username})${m.online ? " ●" : ""}`;
+    mr.appendChild(left);
+    const right = document.createElement("div"); right.style.cssText = "display:flex;gap:6px;align-items:center;";
+    if (m.role === "admin") {
+      const b = document.createElement("span"); b.className = "badge badge-primary"; b.textContent = "Admin";
+      right.appendChild(b);
+    }
+    if (isAdmin && currentUser && m.user_id !== currentUser.id) {
+      const roleBtn = document.createElement("button");
+      roleBtn.type = "button"; roleBtn.className = "btn";
+      roleBtn.textContent = m.role === "admin" ? "Demote" : "Make admin";
+      roleBtn.onclick = async () => {
+        const ep = m.role === "admin" ? "demote" : "promote";
+        const rr = await apiFetch(`/api/groups/${groupId}/${ep}`, { method: "POST", body: JSON.stringify({ user_id: m.user_id }) });
+        if (rr.ok) openGroupInfoModal(groupId);
+      };
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button"; rmBtn.className = "btn btn-danger"; rmBtn.textContent = "Remove";
+      rmBtn.onclick = async () => {
+        if (!confirm(`Remove ${m.display_label}?`)) return;
+        const dr = await apiFetch(`/api/groups/${groupId}/members/${m.user_id}`, { method: "DELETE" });
+        if (dr.ok) openGroupInfoModal(groupId);
+      };
+      right.append(roleBtn, rmBtn);
+    }
+    mr.appendChild(right);
+    body.appendChild(mr);
+  }
+
+  const leaveBtn = document.createElement("button");
+  leaveBtn.type = "button"; leaveBtn.className = "btn btn-danger"; leaveBtn.textContent = "Leave Group";
+  leaveBtn.onclick = async () => {
+    if (!confirm(`Leave ${g.name}?`)) return;
+    const lr = await apiFetch(`/api/groups/${groupId}/members/${currentUser.id}`, { method: "DELETE" });
+    if (lr.ok) {
+      modal.hidden = true;
+      activeConvId = null;
+      showDetailPane("empty");
+      refreshConversations();
+    }
+  };
+  body.appendChild(leaveBtn);
+}
+
+async function resolveAndPreviewGroupInvite(code) {
+  const r = await apiFetch(`/api/group-invites/${encodeURIComponent(code)}`);
+  if (!r.ok) { toast("Group invite link is invalid.", "error"); return; }
+  const prev = await r.json();
+  const modal = document.getElementById("group-join-modal");
+  const body = document.getElementById("gjoin-body");
+  body.replaceChildren();
+
+  const av = document.createElement("div"); av.className = "avatar-circle lg"; applyAvatarEl(av, prev);
+  const nm = document.createElement("h3"); nm.style.margin = "4px 0 0"; nm.textContent = prev.name;
+  const ds = document.createElement("p"); ds.className = "muted"; ds.textContent = prev.description || "";
+  const mc = document.createElement("div"); mc.className = "badge"; mc.textContent = `${prev.member_count} members`;
+  const joinBtn = document.createElement("button"); joinBtn.type = "button"; joinBtn.className = "btn btn-primary"; joinBtn.textContent = "Join Group";
+  joinBtn.onclick = async () => {
+    const jr = await apiFetch(`/api/group-invites/${encodeURIComponent(code)}/join`, { method: "POST" });
+    if (jr.ok) {
+      const grp = await jr.json();
+      modal.hidden = true;
+      await refreshConversations();
+      openConversation(grp.id);
+    } else {
+      const err = await jr.json().catch(() => ({}));
+      toast(err.detail || "Could not join group", "error");
+    }
+  };
+  body.append(av, nm, ds, mc, joinBtn);
+  modal.hidden = false;
+}
+
 async function boot() {
   initTheme();
   syncThemeButtons();
@@ -2064,6 +2414,11 @@ async function boot() {
   if (invMatch) {
     pendingInviteCode = invMatch[1];
     sessionStorage.setItem("netchat_pending_invite", pendingInviteCode);
+  }
+  const joinMatch = window.location.hash.match(/#\/?join\/([A-Za-z0-9_-]+)/);
+  if (joinMatch) {
+    pendingGroupCode = joinMatch[1];
+    sessionStorage.setItem("netchat_pending_group", pendingGroupCode);
   }
   if (window.location.hash === "#signup") switchAuthTab("signup");
   else switchAuthTab("login");
