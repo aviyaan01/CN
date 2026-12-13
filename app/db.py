@@ -108,6 +108,8 @@ def _run_query(
                     res = [dict(r) for r in cur.fetchall()]
                 elif fetch == "rowcount":
                     res = cur.rowcount
+                elif fetch == "lastrowid":
+                    res = cur.lastrowid
                 else:
                     res = None
                 conn.commit()
@@ -200,7 +202,32 @@ def init_db() -> None:
     _ensure_column("bans", "reason", "TEXT NOT NULL DEFAULT ''")
     _ensure_column("bans", "expires_at", int_type)
     _ensure_column("bans", "banned_by_role", "TEXT NOT NULL DEFAULT 'admin'")
+    _ensure_column("messages", "deleted", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column("messages", "deleted_by", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column("messages", "deleted_at", int_type)
     _run_query("CREATE INDEX IF NOT EXISTS idx_messages_room_id ON messages (room, id)")
+
+    _run_query(
+        f"""
+        CREATE TABLE IF NOT EXISTS rooms_meta (
+            name TEXT PRIMARY KEY,
+            topic TEXT NOT NULL DEFAULT '',
+            locked INTEGER NOT NULL DEFAULT 0,
+            read_only INTEGER NOT NULL DEFAULT 0,
+            max_users INTEGER NOT NULL DEFAULT 0,
+            created_by TEXT NOT NULL DEFAULT 'system',
+            created_at {int_type} NOT NULL DEFAULT 0
+        )
+        """
+    )
+    _run_query(
+        """
+        INSERT INTO rooms_meta (name, topic, locked, read_only, max_users, created_by, created_at)
+        VALUES (?, ?, 0, 0, 0, 'system', ?)
+        ON CONFLICT(name) DO NOTHING
+        """,
+        ("general", "Main lobby", int(time.time())),
+    )
 
     if _use_postgres():
         _run_query(
@@ -371,21 +398,30 @@ def list_mutes() -> list[dict[str, Any]]:
     )
 
 
-def save_message(ts: int, room: str, sender: str, text: str) -> None:
-    """Persist one room chat message verbatim (UTF-8)."""
-    _run_query(
+def save_message(ts: int, room: str, sender: str, text: str) -> int:
+    """Persist one room chat message verbatim (UTF-8) and return its id."""
+    if _use_postgres():
+        row = _run_query(
+            "INSERT INTO messages (ts, room, sender, text) VALUES (?, ?, ?, ?) RETURNING id",
+            (ts, room, sender, text),
+            fetch="one",
+        )
+        return int(row["id"])
+    row_id = _run_query(
         "INSERT INTO messages (ts, room, sender, text) VALUES (?, ?, ?, ?)",
         (ts, room, sender, text),
+        fetch="lastrowid",
     )
+    return int(row_id or 0)
 
 
 def get_history(room: str, limit: int = 50) -> list[dict[str, Any]]:
-    """Return up to `limit` most recent messages for `room`, oldest first."""
+    """Return up to `limit` most recent non-deleted messages for `room`, oldest first."""
     rows = _run_query(
         """
         SELECT id, ts, room, sender, text
         FROM messages
-        WHERE room = ?
+        WHERE room = ? AND deleted = 0
         ORDER BY id DESC
         LIMIT ?
         """,
@@ -393,6 +429,158 @@ def get_history(room: str, limit: int = 50) -> list[dict[str, Any]]:
         fetch="all",
     )
     return list(reversed(rows))
+
+
+def get_room_meta(name: str) -> dict[str, Any] | None:
+    """Return metadata for a room or None if not registered."""
+    row = _run_query(
+        "SELECT name, topic, locked, read_only, max_users, created_by, created_at FROM rooms_meta WHERE name = ?",
+        (name,),
+        fetch="one",
+    )
+    if row is None:
+        return None
+    row["locked"] = bool(row["locked"])
+    row["read_only"] = bool(row["read_only"])
+    return row
+
+
+def ensure_room_meta(name: str, created_by: str = "system") -> dict[str, Any]:
+    """Create a default rooms_meta row if missing and return it."""
+    _run_query(
+        """
+        INSERT INTO rooms_meta (name, topic, locked, read_only, max_users, created_by, created_at)
+        VALUES (?, '', 0, 0, 0, ?, ?)
+        ON CONFLICT(name) DO NOTHING
+        """,
+        (name, created_by, int(time.time())),
+    )
+    return get_room_meta(name) or {
+        "name": name,
+        "topic": "",
+        "locked": False,
+        "read_only": False,
+        "max_users": 0,
+    }
+
+
+def update_room_meta(
+    name: str,
+    *,
+    topic: str | None = None,
+    locked: bool | None = None,
+    read_only: bool | None = None,
+    max_users: int | None = None,
+) -> dict[str, Any] | None:
+    """Update room metadata fields and return the updated record."""
+    cur = get_room_meta(name)
+    if cur is None:
+        return None
+    new_topic = cur["topic"] if topic is None else topic[:200]
+    new_locked = int(cur["locked"] if locked is None else locked)
+    new_ro = int(cur["read_only"] if read_only is None else read_only)
+    new_max = cur["max_users"] if max_users is None else max(0, max_users)
+    _run_query(
+        """
+        UPDATE rooms_meta
+        SET topic = ?, locked = ?, read_only = ?, max_users = ?
+        WHERE name = ?
+        """,
+        (new_topic, new_locked, new_ro, new_max, name),
+    )
+    return get_room_meta(name)
+
+
+def delete_room_meta(name: str) -> bool:
+    """Delete a room's metadata row."""
+    cnt = _run_query("DELETE FROM rooms_meta WHERE name = ?", (name,), fetch="rowcount")
+    return bool(cnt and cnt > 0)
+
+
+def list_rooms_meta() -> list[dict[str, Any]]:
+    """Return all rooms_meta rows with stored message counts."""
+    rows = _run_query(
+        """
+        SELECT r.name, r.topic, r.locked, r.read_only, r.max_users, r.created_by, r.created_at,
+               (SELECT COUNT(*) FROM messages m WHERE m.room = r.name AND m.deleted = 0) AS message_count
+        FROM rooms_meta r
+        ORDER BY r.name ASC
+        """,
+        fetch="all",
+    )
+    for r in rows:
+        r["locked"] = bool(r["locked"])
+        r["read_only"] = bool(r["read_only"])
+    return rows
+
+
+def clear_room_messages(room: str) -> int:
+    """Delete stored message history for a specific room."""
+    cnt = _run_query("DELETE FROM messages WHERE room = ?", (room,), fetch="rowcount")
+    return int(cnt or 0)
+
+
+def soft_delete_message(msg_id: int, deleted_by: str) -> dict[str, Any] | None:
+    """Soft-delete a message by id and return {id, room} if found."""
+    row = _run_query("SELECT id, room FROM messages WHERE id = ?", (msg_id,), fetch="one")
+    if row is None:
+        return None
+    _run_query(
+        "UPDATE messages SET deleted = 1, deleted_by = ?, deleted_at = ? WHERE id = ?",
+        (deleted_by, int(time.time()), msg_id),
+    )
+    return row
+
+
+def list_messages(
+    room: str = "",
+    sender: str = "",
+    q: str = "",
+    date_from: int | None = None,
+    date_to: int | None = None,
+    page: int = 1,
+    page_size: int = 50,
+) -> dict[str, Any]:
+    """Return paginated messages with parameterized search filters."""
+    page = max(1, page)
+    page_size = max(1, min(100, page_size))
+    clauses = ["1=1"]
+    params: list[Any] = []
+
+    if room.strip():
+        clauses.append("room = ?")
+        params.append(room.strip())
+    if sender.strip():
+        clauses.append("LOWER(sender) LIKE LOWER(?)")
+        params.append(f"%{sender.strip()}%")
+    if q.strip():
+        clauses.append("LOWER(text) LIKE LOWER(?)")
+        params.append(f"%{q.strip()}%")
+    if date_from is not None:
+        clauses.append("ts >= ?")
+        params.append(date_from)
+    if date_to is not None:
+        clauses.append("ts <= ?")
+        params.append(date_to)
+
+    where_sql = " AND ".join(clauses)
+    cnt_row = _run_query(f"SELECT COUNT(*) AS cnt FROM messages WHERE {where_sql}", tuple(params), fetch="one")
+    total = int(cnt_row["cnt"]) if cnt_row else 0
+    offset = (page - 1) * page_size
+    items = _run_query(
+        f"""
+        SELECT id, ts, room, sender, text, deleted, deleted_by, deleted_at
+        FROM messages
+        WHERE {where_sql}
+        ORDER BY id DESC
+        LIMIT ? OFFSET ?
+        """,
+        tuple(params + [page_size, offset]),
+        fetch="all",
+    )
+    for it in items:
+        it["deleted"] = bool(it["deleted"])
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
 def add_audit(
