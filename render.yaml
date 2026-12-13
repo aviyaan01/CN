@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: netchat
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    envVars:
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ENABLE_TCP_SERVER
+        value: "false"
+      - key: DB_PATH
+        value: netchat.db
+      - key: KEYS_DIR
+        value: keys

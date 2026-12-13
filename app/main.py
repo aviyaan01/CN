@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from app import netstats
-from app.config import ADMIN_PASSWORD, BACKLOG, HOST, TCP_PORT, WEB_PORT
+from app.config import ADMIN_PASSWORD, BACKLOG, ENABLE_TCP_SERVER, HOST, TCP_PORT, WEB_PORT
 from app.crypto import load_or_create_server_key
 from app.db import init_db
 from app.events import get_app_logs, get_events, log_app, subscribe, unsubscribe
@@ -71,12 +71,13 @@ def _require_admin_header(authorization: str | None = Header(default=None)) -> N
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialize SQLite, RSA keys, heartbeat, and the threaded TCP server on boot."""
+    """Initialize SQLite, RSA keys, heartbeat, and optional TCP server on boot."""
     init_db()
     load_or_create_server_key()
     hub.start_heartbeat()
-    tcp_thread = threading.Thread(target=start_server, daemon=True, name="tcp-server")
-    tcp_thread.start()
+    if ENABLE_TCP_SERVER:
+        tcp_thread = threading.Thread(target=start_server, daemon=True, name="tcp-server")
+        tcp_thread.start()
     yield
 
 
@@ -84,6 +85,12 @@ app = FastAPI(title="NetChat", lifespan=lifespan)
 
 # Serve static assets (CSS, JS, HTML) from /static
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    """Health check endpoint for Render/Railway and uptime pings."""
+    return {"status": "ok"}
 
 
 @app.get("/")

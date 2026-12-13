@@ -22,12 +22,21 @@ def _get_int(name: str, default: int) -> int:
         raise ValueError(f"Environment variable {name} must be an integer, got {raw!r}") from exc
 
 
+def _get_bool(name: str, default: bool) -> bool:
+    """Read a boolean environment variable with a fallback default."""
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 # Network binding and socket settings
 HOST: str = os.getenv("HOST", "0.0.0.0")
 # Cloud platforms often inject PORT; if present, it overrides WEB_PORT
 WEB_PORT: int = _get_int("PORT", _get_int("WEB_PORT", 8000))
 TCP_PORT: int = _get_int("TCP_PORT", 55555)
 BACKLOG: int = _get_int("BACKLOG", 5)
+ENABLE_TCP_SERVER: bool = _get_bool("ENABLE_TCP_SERVER", True)
 
 # Admin authentication secret (never hardcode a fallback)
 ADMIN_PASSWORD: str = os.getenv("ADMIN_PASSWORD", "").strip()
@@ -45,5 +54,6 @@ RATE_LIMIT_PER_SEC: int = _get_int("RATE_LIMIT_PER_SEC", 5)
 RATE_BURST: int = _get_int("RATE_BURST", 10)
 FILE_CHUNK_SIZE: int = _get_int("FILE_CHUNK_SIZE", 8192)
 
-# SQLite database path
+# SQLite database path and RSA key directory
 DB_PATH: str = os.getenv("DB_PATH", "netchat.db")
+KEYS_DIR: str = os.getenv("KEYS_DIR", "keys")

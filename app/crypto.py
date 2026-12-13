@@ -14,7 +14,14 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-KEYS_DIR = Path(__file__).resolve().parent.parent / "keys"
+from app.config import KEYS_DIR as CONFIG_KEYS_DIR
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+KEYS_DIR = (
+    Path(CONFIG_KEYS_DIR)
+    if Path(CONFIG_KEYS_DIR).is_absolute()
+    else BASE_DIR / CONFIG_KEYS_DIR
+)
 PRIVATE_KEY_PATH = KEYS_DIR / "server_private.pem"
 
 _key_lock = threading.Lock()
