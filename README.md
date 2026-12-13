@@ -1,67 +1,176 @@
 # NetChat
 
-A real-time chat application connecting browser WebSocket clients (FastAPI) and raw TCP terminal clients to one shared ChatHub to demonstrate core computer networking concepts.
+A real-time chat application connecting browser WebSocket clients (FastAPI, port `8000`) and raw Python TCP terminal clients (`socket` + `threading`, port `55555`) to one shared `ChatHub` to visibly demonstrate core computer networking concepts.
 
-## Setup
+## Screenshots
 
-### 1. Create a virtual environment
+- `[Screenshot placeholder: Browser Chat UI with Encryption, Layer Map & Protocol Viewer]`
+- `[Screenshot placeholder: Socket Lifecycle Panel (/lifecycle)]`
+- `[Screenshot placeholder: Admin Network Dashboard (/dashboard)]`
+- `[Screenshot placeholder: Terminal TCP Client (Bangla UTF-8 + /sendfile)]`
+
+## Features
+
+- **Dual-transport ChatHub**: Browser WebSocket clients (`:8000`) and raw TCP terminal clients (`:55555`) chat in the same rooms via a `threading.Lock`-protected `ChatHub`.
+- **Socket Lifecycle Panel (`/lifecycle`)**: Admin-authenticated live view of `socket()`, `bind()`, `listen()`, `accept()`, `recv()`, `send()`, and `close()` calls, including UTF-8 multi-byte character counts (`N characters = M bytes`).
+- **JSON Line Protocol & Framing**: Newline-delimited JSON with `LineBuffer` reassembly so split multi-byte Bangla UTF-8 characters are never corrupted across `recv()` calls.
+- **Rooms, Private Messages & History**: SQLite-backed room history (last 50 messages on join) and `/msg`, `/join`, `/rooms`, `/users`, `/help`.
+- **Admin Moderation**: Constant-time `hmac.compare_digest` admin auth, server-side permission checks for `/kick`, `/ban`, `/unban`, `/announce`, `/bans`, and SQLite `bans` persistence.
+- **Heartbeat & Network Dashboard (`/dashboard`)**: Background `ping`/`pong` RTT latency measurement, automatic timeout reaping, per-connection byte/violation counters, and live server logs.
+- **RSA-OAEP + AES-256-GCM Encryption**: Per-client RSA-2048 key exchange and toggleable AES-GCM encryption, with a live Protocol Viewer side panel.
+- **CRC32 Error Detection & Token Bucket Rate Limiting**: Checksum verification on chat messages, token-bucket flow control, and built-in demo tools (`/corrupt`, browser corrupt & spam test).
+- **Chunked File Transfer**: Base64 chunked uploads with per-chunk CRC32 ACKs, retries, byte-rate limiting, whole-file SHA-256 verification, and `/files/{id}` downloads.
+- **TCP/IP Layer Map & Architecture (`/architecture`)**: Interactive 4-layer packet trace panel, typing indicator, dark/light theme, and WebSocket auto-reconnect with exponential backoff.
+
+## Architecture
+
+```text
++---------------------------+        +---------------------------+
+|   Browser Client (:8000)  |        |  Terminal Client (:55555) |
+|  WebSocket + WebCrypto    |        |  Raw TCP socket + threads |
++-------------+-------------+        +-------------+-------------+
+              |                                    |
+     asyncio.Queue                          LineBuffer + send_lock
+              |                                    |
+              +-----------------+------------------+
+                                |
+                                v
+               +---------------------------------+
+               |   Shared ChatHub (threading.Lock)|
+               |  Rooms / Auth / Crypto / Limits |
+               +--------+---------------+--------+
+                        |               |
+                        v               v
+             +----------------+  +---------------------+
+             | SQLite (db.py) |  | /lifecycle          |
+             | bans, messages |  | /dashboard          |
+             +----------------+  +---------------------+
+```
+
+## Folder Structure
+
+```text
+netchat/
+  app/
+    main.py          # FastAPI app, WebSocket /ws, /lifecycle, /dashboard, /files/{id}, /health
+    hub.py           # Shared thread-safe ChatHub, rooms, commands, heartbeat, encryption routing
+    tcp_server.py    # Raw AF_INET SOCK_STREAM TCP server with daemon threads & event logging
+    protocol.py      # JSON line build/parse, LineBuffer framing, CRC32 helper
+    crypto.py        # RSA-2048 OAEP key exchange & AES-256-GCM helpers
+    filetransfer.py  # Chunked upload staging, CRC32 ACKs, SHA-256 verification
+    ratelimit.py     # TokenBucket rate limiter
+    db.py            # Thread-safe SQLite bans and messages persistence
+    config.py        # .env loader and typed configuration constants
+    netstats.py      # Per-connection byte, latency, and violation registry
+    events.py        # Socket lifecycle event ring buffer and application log
+  static/
+    index.html       # Browser chat UI
+    lifecycle.html   # Socket lifecycle panel
+    dashboard.html   # Admin network dashboard
+    architecture.html# System architecture diagram
+    app.js, lifecycle.js, dashboard.js, style.css
+  clients/
+    tcp_client.py    # Raw TCP terminal client
+  tests/             # Pytest unit/integration tests and fake_client.py
+  uploads/           # Uploaded files (gitignored)
+  keys/              # RSA private key (gitignored, auto-created on first run)
+  docs/wireshark/    # Wireshark captures/notes
+  .env.example, requirements.txt, requirements-dev.txt, Procfile, render.yaml, Dockerfile
+```
+
+## How to Run
+
+### 1. Create a virtual environment and install dependencies
 
 Windows (PowerShell):
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
 ```
 
 macOS / Linux:
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-```
-
-### 2. Install requirements
-
-```bash
 pip install -r requirements.txt
 ```
 
-### 3. Configure environment variables
+### 2. Configure `.env`
 
-Copy `.env.example` to `.env` and update `ADMIN_PASSWORD` (and any other settings you want to customize):
-
-Windows (PowerShell):
 ```powershell
 Copy-Item .env.example .env
 ```
+Edit `.env` and set a strong `ADMIN_PASSWORD`.
 
-macOS / Linux:
-```bash
-cp .env.example .env
+### 3. Start the server
+
+```powershell
+uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-## Features
+### 4. Open clients
 
-- **Dual-transport ChatHub**: Browser WebSocket clients (`:8000`) and raw Python TCP terminal clients (`:55555`) chat in the same rooms via a `threading.Lock`-protected `ChatHub`.
-- **Socket Lifecycle Panel (`/lifecycle`)**: Admin-authenticated live view of `socket()`, `bind()`, `listen()`, `accept()`, `recv()`, `send()`, and `close()` calls, including UTF-8 multi-byte Bangla character counts.
-- **JSON Line Protocol & Framing**: Newline-delimited JSON with `LineBuffer` reassembly so split multi-byte UTF-8 characters are never corrupted.
-- **Rooms, Private Messages & History**: SQLite-backed room history (last 50 messages on join) and `/msg`, `/join`, `/rooms`, `/users`, `/help`.
-- **Admin Moderation**: Constant-time admin auth, server-side permission checks for `/kick`, `/ban`, `/unban`, `/announce`, and SQLite `bans` persistence.
-- **Heartbeat & Network Dashboard (`/dashboard`)**: Background ping/pong latency measurement, automatic timeout reaping, per-connection byte/violation counters, and live server logs.
-- **RSA-OAEP + AES-256-GCM Encryption**: Per-client key exchange and toggleable end-to-server AES-GCM encryption, with a live Protocol Viewer.
-- **CRC32 Error Detection & Token Bucket Rate Limiting**: Checksum verification on messages, token-bucket flow control, and built-in demo tools (`/corrupt`, spam test).
-- **Chunked File Transfer**: Base64 chunked uploads with per-chunk CRC32 ACKs, retries, byte-rate limiting, whole-file SHA-256 verification, and `/files/{id}` downloads.
-- **TCP/IP Layer Map & Architecture (`/architecture`)**: Interactive 4-layer packet trace panel, typing indicator, dark/light theme, and WebSocket auto-reconnect with exponential backoff.
+- Browser Chat: `http://127.0.0.1:8000/`
+- Socket Lifecycle Panel: `http://127.0.0.1:8000/lifecycle`
+- Admin Network Dashboard: `http://127.0.0.1:8000/dashboard`
+- Architecture Diagram: `http://127.0.0.1:8000/architecture`
+- Terminal Client:
+  ```powershell
+  python clients/tcp_client.py
+  ```
 
-## How to run
+## Message Protocol
 
-1. Start the FastAPI + TCP server:
-   ```powershell
-   uvicorn app.main:app --host 0.0.0.0 --port 8000
-   ```
-2. Open the browser UI at `http://127.0.0.1:8000/` (plus `/lifecycle`, `/dashboard`, and `/architecture`).
-3. Connect terminal clients:
-   ```powershell
-   python clients/tcp_client.py
-   ```
+Every message is a single-line JSON object terminated with `"\n"` and encoded in UTF-8:
+
+| Type | Direction | Purpose |
+|------|-----------|---------|
+| `hello` | Server &rarr; Client | Sends server RSA-2048 public key PEM after join |
+| `key` | Client &harr; Server | Client sends RSA-OAEP encrypted 32-byte AES key |
+| `join` | Client &harr; Server | Initial nickname registration or room switch |
+| `leave` | Client &harr; Server | Room/server departure notification |
+| `chat` | Bidirectional | Room or private chat message (supports `enc`, `crc`, `history`) |
+| `auth` | Client &rarr; Server | Admin password authentication |
+| `cmd` | Bidirectional | Moderation (`kick`, `ban`, `unban`, `announce`, `bans`), `encryption`, `typing` |
+| `file_start` | Client &rarr; Server | Starts a chunked file upload (`name`, `size`, `chunk_size`) |
+| `file_chunk` | Client &rarr; Server | Sends base64 chunk with `seq` and raw-byte `crc` |
+| `file_ack` | Server &rarr; Client | Per-chunk ACK (`ok: true/false`) |
+| `file_end` | Client &rarr; Server | Completes upload with whole-file `sha256` |
+| `error` | Server &rarr; Client | Protocol, auth, permission, CRC, or rate-limit error |
+| `users` | Server &rarr; Client | Current room user list |
+| `ping` | Bidirectional | Heartbeat probe with `id` and `ts` |
+| `pong` | Bidirectional | Heartbeat reply for RTT latency measurement |
+
+## Networking Concepts Map
+
+| Concept | Where It Is Demonstrated |
+|---------|--------------------------|
+| TCP sockets (`socket`, `bind`, `listen`, `accept`, `recv`, `sendall`, `close`) | `app/tcp_server.py`, `clients/tcp_client.py`, `/lifecycle` |
+| `AF_INET`, `SOCK_STREAM`, `SO_REUSEADDR`, `BACKLOG` | `app/tcp_server.py`, `GET /api/server-info`, `/lifecycle` |
+| UTF-8 multi-byte encoding (Bangla & emoji) | `app/protocol.py`, `/lifecycle` (`N characters = M bytes`) |
+| Stream framing (`LineBuffer` on `\n`) | `app/protocol.py`, `tests/test_protocol.py`, `tests/test_tcp_integration.py` |
+| OS Threads vs `asyncio` bridging | `app/tcp_server.py` (threads) + `app/main.py` (`loop.call_soon_threadsafe` + `asyncio.Queue`) |
+| Heartbeat & timeout reaping | `app/hub.py` (`start_heartbeat`), `app/netstats.py`, `/dashboard` |
+| Error detection (CRC32 & SHA-256) | `app/protocol.py`, `app/filetransfer.py`, `/corrupt`, Demo tools |
+| Hybrid encryption (RSA-OAEP + AES-256-GCM) | `app/crypto.py`, `static/app.js` (WebCrypto), Protocol Viewer |
+| Flow control (Token Bucket) | `app/ratelimit.py`, `app/filetransfer.py` (byte rate), `/dashboard` (`Violations`) |
+| Server-side authorization | `app/hub.py`, `tests/fake_client.py`, `/api/admin/login` |
+
+## Running Tests
+
+Install dev dependencies and run `pytest`:
+
+```powershell
+pip install -r requirements-dev.txt
+pytest -v
+```
+
+To run the unauthenticated admin attack demo against a running server:
+
+```powershell
+python tests/fake_client.py
+```
 
 ## Deployment (Render / Railway + ngrok TCP Demo)
 
@@ -83,12 +192,10 @@ Set these environment variables in your host dashboard (never commit secrets):
 `PORT` is injected by the platform and automatically overrides `WEB_PORT`. On first boot, the app auto-creates `keys/server_private.pem` if missing, and the browser automatically uses `wss://` over `https://` with `location.host`.
 
 > **Free Plan Warnings:**
-> - Free instances sleep after inactivity. **Wake the server 5 minutes before your demo** by opening `https://<your-app-url>/health` (should return `{"status":"ok"}`).
+> - Free instances sleep after inactivity. **Wake the server 5 minutes before your demo** by opening `https://<your-app-url>/health` (returns `{"status":"ok"}`).
 > - Free-tier disks are ephemeral and wiped on redeploy, so SQLite (`bans` and `messages`) resets and a new RSA keypair is generated automatically.
 
 ### 2. Raw TCP Demo Over the Internet (Laptop + ngrok)
-
-To demonstrate the raw TCP socket server (`:55555`) alongside the browser UI across networks:
 
 1. Start the full server locally on your laptop (with `ENABLE_TCP_SERVER=true`):
    ```powershell
@@ -98,7 +205,12 @@ To demonstrate the raw TCP socket server (`:55555`) alongside the browser UI acr
    ```powershell
    ngrok tcp 55555
    ```
-3. Note the forwarding address ngrok prints (for example `0.tcp.ap.ngrok.io:12345`), then connect from any terminal client:
+3. Connect from any terminal client using the forwarding host and port printed by ngrok:
    ```powershell
-   python clients/tcp_client.py 0.tcp.ap.ngrok.io 12345
+   python clients/tcp_client.py <ngrok-host> <ngrok-port>
    ```
+
+## Known Limitations
+
+- `listen(BACKLOG)` is configured from `.env` (`BACKLOG=5`), but queue saturation is not demonstrated live because `accept()` immediately hands connections to daemon threads and localhost connections do not fill the SYN/accept backlog.
+- WebSocket sockets are managed internally by `uvicorn` / Starlette, so the `/lifecycle` panel displays raw TCP server socket calls (`socket`, `bind`, `listen`, `accept`, `recv`, `send`, `close`) only.
