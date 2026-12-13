@@ -228,6 +228,7 @@ Vercel hosts **only** the static frontend (`static/`), Render runs the FastAPI b
 
 - `listen(BACKLOG)` is configured from `.env` (`BACKLOG=5`), but queue saturation is not demonstrated live because `accept()` immediately hands connections to daemon threads and localhost connections do not fill the SYN/accept backlog.
 - WebSocket sockets are managed internally by `uvicorn` / Starlette, so the `/lifecycle` panel displays raw TCP server socket calls (`socket`, `bind`, `listen`, `accept`, `recv`, `send`, `close`) only.
+- **Database Migration Note (Phase 14B):** The legacy room-based `messages` table was replaced by the conversation-scoped `messages` table (`conversations`, `conversation_members`, `messages`, `message_receipts`). On startup, `init_db()` automatically drops any legacy `messages` table lacking `conversation_id` and creates the new schema + default `Lobby` group.
 
 ## Admin Panel
 

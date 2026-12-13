@@ -171,17 +171,25 @@
       <div id="conv-view" class="conv-view" hidden>
         <header class="conv-header">
           <button id="conv-back-btn" type="button" class="btn-icon mobile-only touch-target" aria-label="Back to list">←</button>
+          <span id="conv-avatar" class="avatar-circle"></span>
           <div class="conv-header-info">
-            <h2 id="conv-title" class="conv-title">#general</h2>
-            <span id="conv-subtitle" class="muted" style="font-size:12px;">Real-time room</span>
+            <h2 id="conv-title" class="conv-title">Lobby</h2>
+            <span id="conv-subtitle" class="muted" style="font-size:12px;">online</span>
           </div>
-          <span id="conv-users-pill" class="badge">0 online</span>
+          <span id="conv-users-pill" class="badge" hidden>0 members</span>
         </header>
         <div id="conv-messages" class="conv-messages" aria-live="polite"></div>
-        <form id="conv-form" class="conv-composer">
-          <input id="conv-input" type="text" maxlength="500" placeholder="Type a message..." autocomplete="off" />
-          <button id="conv-send-btn" type="submit" class="btn btn-primary touch-target">Send</button>
-        </form>
+        <button id="scroll-latest-btn" type="button" class="btn btn-primary scroll-latest-btn" hidden>Latest</button>
+        <div class="conv-composer-wrap">
+          <div id="conv-emoji-popup" class="emoji-popup" hidden></div>
+          <form id="conv-form" class="conv-composer">
+            <button id="conv-emoji-btn" type="button" class="btn-icon touch-target" aria-label="Emoji picker">😊</button>
+            <button id="conv-attach-btn" type="button" class="btn-icon touch-target" aria-label="Attach file">📎</button>
+            <input id="conv-file-input" type="file" hidden />
+            <textarea id="conv-input" rows="1" maxlength="2000" placeholder="Type a message..." autocomplete="off"></textarea>
+            <button id="conv-send-btn" type="submit" class="btn btn-primary touch-target">Send</button>
+          </form>
+        </div>
       </div>
 
       <!-- Profile & Settings View -->
@@ -263,6 +271,8 @@
               </div>
               <label class="checkbox-row"><input id="priv-read-receipts" type="checkbox" /><span>Read receipts</span></label>
               <label class="checkbox-row"><input id="priv-discoverable" type="checkbox" /><span>Discoverable by username</span></label>
+              <label class="checkbox-row"><input id="set-sound-toggle" type="checkbox" /><span>Message notification sound</span></label>
+              <label class="checkbox-row"><input id="set-notif-toggle" type="checkbox" /><span>Desktop notifications (when tab hidden)</span></label>
               <button type="submit" class="btn btn-primary touch-target">Save Privacy</button>
             </form>
           </div>
@@ -299,6 +309,28 @@
         </div>
       </div>
     </main>
+  </div>
+
+  <!-- Context Menu for Chat List -->
+  <div id="chat-ctx-menu" class="pop-menu ctx-menu" hidden>
+    <button type="button" class="pop-menu-item" data-ctx="pin">Pin / Unpin</button>
+    <button type="button" class="pop-menu-item" data-ctx="mute8h">Mute 8 hours</button>
+    <button type="button" class="pop-menu-item" data-ctx="mute1w">Mute 1 week</button>
+    <button type="button" class="pop-menu-item" data-ctx="muteForever">Mute always / Unmute</button>
+    <button type="button" class="pop-menu-item" data-ctx="archive">Archive / Unarchive</button>
+    <button type="button" class="pop-menu-item" data-ctx="read">Mark as read</button>
+  </div>
+
+  <!-- New DM Modal -->
+  <div id="new-dm-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="new-dm-title">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 id="new-dm-title" class="section-title" style="margin:0;">Start a Direct Message</h2>
+        <button id="new-dm-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <input id="new-dm-search" type="search" placeholder="Search username or name..." />
+      <div id="new-dm-results" class="stack-xs" style="margin-top:10px;max-height:260px;overflow-y:auto;"></div>
+    </div>
   </div>
 
   <script src="/static/config.js"></script>
