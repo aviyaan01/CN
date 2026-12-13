@@ -761,3 +761,86 @@ input[type="password"] {
   color: var(--muted);
   font-size: 0.76rem;
 }
+
+
+/* ===== Phase 6B-1: Encryption Bar & Protocol Viewer ===== */
+.chat-layout.with-protocol {
+  grid-template-columns: 240px 1fr 320px;
+}
+
+.enc-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.enc-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.enc-lock {
+  font-size: 1rem;
+}
+
+.protocol-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.protocol-panel[hidden] {
+  display: none;
+}
+
+.protocol-log {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.76rem;
+}
+
+.proto-entry {
+  border-left: 3px solid var(--border);
+  padding: 4px 6px;
+  background: rgba(15, 23, 42, 0.7);
+  border-radius: 4px;
+  word-break: break-all;
+}
+
+.proto-out {
+  border-left-color: #38bdf8;
+}
+
+.proto-in {
+  border-left-color: #22c55e;
+}
+
+.proto-dir {
+  font-weight: 700;
+  margin-right: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+@media (max-width: 1024px) {
+  .chat-layout.with-protocol {
+    grid-template-columns: 240px 1fr;
+  }
+  .protocol-panel {
+    grid-column: 1 / -1;
+    max-height: 220px;
+  }
+}

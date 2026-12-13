@@ -46,6 +46,7 @@
         </div>
       </div>
       <div class="chat-header-right">
+        <button id="protocol-toggle" type="button" class="btn">Protocol Viewer</button>
         <a href="/lifecycle" class="link-muted">Lifecycle</a>
         <a href="/dashboard" class="link-muted">Dashboard</a>
         <span id="chat-ws-status" class="ws-badge ws-reconnecting">Connecting...</span>
@@ -84,6 +85,15 @@
       <section class="card chat-main">
         <div id="messages" class="messages" aria-live="polite"></div>
 
+        <div class="enc-bar">
+          <label class="enc-toggle-label" title="Toggle AES-256-GCM encryption">
+            <span id="enc-lock" class="enc-lock">🔓</span>
+            <input id="enc-toggle" type="checkbox" disabled />
+            <span>AES-GCM Encryption</span>
+          </label>
+          <span id="enc-note" class="hint-text">Waiting for key exchange...</span>
+        </div>
+
         <form id="message-form" class="message-form">
           <input
             id="message-input"
@@ -94,6 +104,15 @@
           <button type="submit" class="btn btn-primary">Send</button>
         </form>
       </section>
+
+      <!-- Protocol viewer side panel -->
+      <aside id="protocol-panel" class="card protocol-panel" hidden>
+        <div class="section-header">
+          <h2 class="section-title">Protocol Viewer</h2>
+          <button id="protocol-clear" type="button" class="btn-mini">Clear</button>
+        </div>
+        <div id="protocol-log" class="protocol-log"></div>
+      </aside>
     </div>
   </div>
 

@@ -22,6 +22,19 @@
   const messageForm = document.getElementById("message-form");
   const messageInput = document.getElementById("message-input");
 
+  const encLockEl = document.getElementById("enc-lock");
+  const encToggleEl = document.getElementById("enc-toggle");
+  const encNoteEl = document.getElementById("enc-note");
+  const chatLayoutEl = document.querySelector(".chat-layout");
+  const protocolToggleBtn = document.getElementById("protocol-toggle");
+  const protocolPanelEl = document.getElementById("protocol-panel");
+  const protocolLogEl = document.getElementById("protocol-log");
+  const protocolClearBtn = document.getElementById("protocol-clear");
+
+  const hasWebCrypto = Boolean(window.crypto && window.crypto.subtle);
+  const utf8Enc = new TextEncoder();
+  const utf8Dec = new TextDecoder();
+
   let ws = null;
   let myNick = "";
   let currentRoom = "general";
@@ -29,7 +42,126 @@
   let isAdmin = false;
   let lastUsers = [];
   let inHistoryBatch = false;
+  let aesKey = null;
+  let encEnabled = false;
   const knownRooms = new Set(["general"]);
+
+  function logProtocol(direction, obj) {
+    const row = document.createElement("div");
+    row.className = "proto-entry " + (direction === "OUT" ? "proto-out" : "proto-in");
+
+    const dirSpan = document.createElement("span");
+    dirSpan.className = "proto-dir";
+    dirSpan.textContent = direction;
+
+    const jsonSpan = document.createElement("span");
+    jsonSpan.className = "mono";
+    jsonSpan.textContent = typeof obj === "string" ? obj : JSON.stringify(obj);
+
+    row.appendChild(dirSpan);
+    row.appendChild(jsonSpan);
+    protocolLogEl.appendChild(row);
+    while (protocolLogEl.children.length > 100) {
+      protocolLogEl.removeChild(protocolLogEl.firstChild);
+    }
+    protocolLogEl.scrollTop = protocolLogEl.scrollHeight;
+  }
+
+  function sendWs(obj) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const raw = JSON.stringify(obj);
+    logProtocol("OUT", raw);
+    ws.send(raw);
+  }
+
+  function b64ToBytes(b64) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return bytes;
+  }
+
+  function bytesToB64(bytes) {
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    return btoa(bin);
+  }
+
+  function pemToSpkiBuffer(pem) {
+    const clean = pem
+      .replace("-----BEGIN PUBLIC KEY-----", "")
+      .replace("-----END PUBLIC KEY-----", "")
+      .replace(/\s+/g, "");
+    return b64ToBytes(clean).buffer;
+  }
+
+  async function handleHelloKeyExchange(pubkeyPem) {
+    if (!hasWebCrypto) {
+      encToggleEl.disabled = true;
+      encNoteEl.textContent = "Encryption needs HTTPS or localhost";
+      return;
+    }
+    try {
+      const rsaPub = await crypto.subtle.importKey(
+        "spki",
+        pemToSpkiBuffer(pubkeyPem),
+        { name: "RSA-OAEP", hash: "SHA-256" },
+        false,
+        ["encrypt"]
+      );
+      aesKey = await crypto.subtle.generateKey(
+        { name: "AES-GCM", length: 256 },
+        true,
+        ["encrypt", "decrypt"]
+      );
+      const rawAes = await crypto.subtle.exportKey("raw", aesKey);
+      const wrapped = await crypto.subtle.encrypt(
+        { name: "RSA-OAEP" },
+        rsaPub,
+        rawAes
+      );
+      sendWs({ type: "key", enc_key: bytesToB64(new Uint8Array(wrapped)) });
+    } catch {
+      encToggleEl.disabled = true;
+      encNoteEl.textContent = "Key exchange failed";
+    }
+  }
+
+  async function encryptText(plaintext) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv },
+      aesKey,
+      utf8Enc.encode(plaintext)
+    );
+    const ctBytes = new Uint8Array(ct);
+    const combined = new Uint8Array(iv.length + ctBytes.length);
+    combined.set(iv, 0);
+    combined.set(ctBytes, iv.length);
+    return bytesToB64(combined);
+  }
+
+  async function decryptText(tokenB64) {
+    const combined = b64ToBytes(tokenB64);
+    const iv = combined.slice(0, 12);
+    const ct = combined.slice(12);
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv },
+      aesKey,
+      ct
+    );
+    return utf8Dec.decode(plainBuf);
+  }
+
+  function updateEncUi(on) {
+    encEnabled = on;
+    encToggleEl.checked = on;
+    encLockEl.textContent = on ? "🔒" : "🔓";
+  }
 
   function setStatus(text, connected) {
     wsStatusEl.textContent = text;
@@ -176,14 +308,25 @@
     const clean = roomName.trim();
     if (!clean || !ws || ws.readyState !== WebSocket.OPEN) return;
     knownRooms.add(clean);
-    ws.send(JSON.stringify({ type: "join", room: clean }));
+    sendWs({ type: "join", room: clean });
     chatSidebar.classList.remove("open");
   }
 
-  function handleServerMessage(msg) {
+  async function handleServerMessage(msg) {
     if (msg.type === "ping") {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "pong", id: msg.id }));
+      sendWs({ type: "pong", id: msg.id });
+      return;
+    }
+
+    if (msg.type === "hello" && typeof msg.pubkey === "string") {
+      await handleHelloKeyExchange(msg.pubkey);
+      return;
+    }
+
+    if (msg.type === "key") {
+      if (msg.ok && hasWebCrypto) {
+        encToggleEl.disabled = false;
+        encNoteEl.textContent = "AES-256-GCM key ready";
       }
       return;
     }
@@ -245,10 +388,21 @@
         adminBadge.hidden = false;
         renderUsers(lastUsers);
       }
+      if (typeof msg.encryption === "boolean") {
+        updateEncUi(msg.encryption);
+      }
+      let displayText = msg.text || "";
+      if (msg.enc === true && aesKey) {
+        try {
+          displayText = await decryptText(displayText);
+        } catch {
+          displayText = "[decryption error]";
+        }
+      }
       if (msg.announcement === true) {
         appendMessageRow({
           kind: "chat",
-          text: msg.text || "",
+          text: displayText,
           ts: msg.ts,
           isAnnouncement: true,
         });
@@ -267,8 +421,8 @@
         : sender;
       appendMessageRow({
         kind: "chat",
-        sender: label,
-        text: msg.text || "",
+        sender: msg.enc ? `🔒 ${label}` : label,
+        text: displayText,
         ts: msg.ts,
         isPrivate: Boolean(msg.private),
         isHistory,
@@ -291,10 +445,11 @@
 
     ws.addEventListener("open", () => {
       setStatus("Connected", true);
-      ws.send(JSON.stringify({ type: "join", user: myNick }));
+      sendWs({ type: "join", user: myNick });
     });
 
     ws.addEventListener("message", (ev) => {
+      logProtocol("IN", ev.data);
       try {
         const msg = JSON.parse(ev.data);
         handleServerMessage(msg);
@@ -328,17 +483,42 @@
     connectAndJoin(nick);
   });
 
-  messageForm.addEventListener("submit", (e) => {
+  messageForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     const text = messageInput.value.trim();
     if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
     if (text.startsWith("/admin ")) {
-      ws.send(JSON.stringify({ type: "auth", password: text.slice(7) }));
+      sendWs({ type: "auth", password: text.slice(7) });
+    } else if (text === "/enc on" || text === "/enc off") {
+      sendWs({ type: "cmd", name: "encryption", target: text.split(" ")[1] });
+    } else if (encEnabled && aesKey && !text.startsWith("/")) {
+      const token = await encryptText(text);
+      sendWs({ type: "chat", text: token, enc: true });
     } else {
-      ws.send(JSON.stringify({ type: "chat", text }));
+      sendWs({ type: "chat", text });
     }
     messageInput.value = "";
   });
+
+  encToggleEl.addEventListener("change", () => {
+    const mode = encToggleEl.checked ? "on" : "off";
+    sendWs({ type: "cmd", name: "encryption", target: mode });
+  });
+
+  protocolToggleBtn.addEventListener("click", () => {
+    const show = protocolPanelEl.hidden;
+    protocolPanelEl.hidden = !show;
+    chatLayoutEl.classList.toggle("with-protocol", show);
+  });
+
+  protocolClearBtn.addEventListener("click", () => {
+    protocolLogEl.replaceChildren();
+  });
+
+  if (!hasWebCrypto) {
+    encToggleEl.disabled = true;
+    encNoteEl.textContent = "Encryption needs HTTPS or localhost";
+  }
 
   roomForm.addEventListener("submit", (e) => {
     e.preventDefault();
