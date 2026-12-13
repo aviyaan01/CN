@@ -60,6 +60,8 @@ const SETTINGS_GROUPS = [
     items: [
       { key: "welcome_message", label: "Welcome message", type: "text", max: 200, help: "Shown to every user upon joining (max 200 chars)." },
       { key: "heartbeat_timeout", label: "Heartbeat timeout (sec)", type: "number", min: 10, max: 120, help: "Disconnect idle clients after N seconds (10-120)." },
+      { key: "edit_window_minutes", label: "Edit window (minutes)", type: "number", min: 1, max: 2880, help: "Minutes after sending a message can be edited (1-2880)." },
+      { key: "delete_for_everyone_window_minutes", label: "Delete for everyone window (min)", type: "number", min: 1, max: 2880, help: "Minutes after sending a user can delete for everyone (1-2880)." },
     ],
   },
 ];

@@ -181,6 +181,20 @@
         <div id="conv-messages" class="conv-messages" aria-live="polite"></div>
         <button id="scroll-latest-btn" type="button" class="btn btn-primary scroll-latest-btn" hidden>Latest</button>
         <div class="conv-composer-wrap">
+          <div id="reply-bar" class="composer-banner" hidden>
+            <div class="composer-banner-info">
+              <strong id="reply-bar-sender"></strong>
+              <span id="reply-bar-text" class="muted"></span>
+            </div>
+            <button id="reply-bar-close" type="button" class="btn btn-ghost" aria-label="Cancel reply">✕</button>
+          </div>
+          <div id="edit-bar" class="composer-banner" hidden>
+            <div class="composer-banner-info">
+              <strong>Editing message</strong>
+              <span id="edit-bar-text" class="muted"></span>
+            </div>
+            <button id="edit-bar-close" type="button" class="btn btn-ghost" aria-label="Cancel edit">✕</button>
+          </div>
           <div id="conv-emoji-popup" class="emoji-popup" hidden></div>
           <form id="conv-form" class="conv-composer">
             <button id="conv-emoji-btn" type="button" class="btn-icon touch-target" aria-label="Emoji picker">😊</button>
@@ -330,6 +344,40 @@
       </div>
       <input id="new-dm-search" type="search" placeholder="Search username or name..." />
       <div id="new-dm-results" class="stack-xs" style="margin-top:10px;max-height:260px;overflow-y:auto;"></div>
+    </div>
+  </div>
+
+  <!-- Message Action Menu -->
+  <div id="msg-ctx-menu" class="pop-menu ctx-menu" hidden>
+    <div id="msg-react-bar" class="reaction-picker-row"></div>
+    <button type="button" class="pop-menu-item" data-mact="reply">Reply</button>
+    <button type="button" class="pop-menu-item" data-mact="copy">Copy</button>
+    <button type="button" class="pop-menu-item" data-mact="info">Message info</button>
+    <button type="button" class="pop-menu-item" data-mact="edit">Edit</button>
+    <button type="button" class="pop-menu-item danger" data-mact="delete">Delete</button>
+    <button type="button" class="pop-menu-item danger" data-mact="report">Report</button>
+  </div>
+
+  <!-- Delete Message Modal -->
+  <div id="delete-msg-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="del-msg-title">
+      <h2 id="del-msg-title" class="section-title">Delete message?</h2>
+      <div class="stack-sm" style="margin-top:12px;">
+        <button id="del-for-me-btn" type="button" class="btn">Delete for me</button>
+        <button id="del-for-all-btn" type="button" class="btn btn-danger">Delete for everyone</button>
+        <button id="del-cancel-btn" type="button" class="btn btn-ghost">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Message Info Modal -->
+  <div id="msg-info-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="msg-info-title">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 id="msg-info-title" class="section-title" style="margin:0;">Message Info</h2>
+        <button id="msg-info-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <div id="msg-info-body" class="stack-sm"></div>
     </div>
   </div>
 

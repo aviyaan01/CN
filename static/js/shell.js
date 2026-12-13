@@ -37,6 +37,11 @@ let outbox = new Map(); // client_msg_id -> msg obj
 let typingState = new Map(); // convId -> timer
 let lastTypingSentAt = 0;
 let ctxTargetConv = null;
+let replyToMsg = null;
+let editingMsg = null;
+let msgMenuTarget = null;
+let deleteTargetMsg = null;
+const ALLOWED_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 
 let usernameAvailable = false;
 let displayEditedManually = false;
@@ -537,6 +542,7 @@ function renderMessages(convId, preserveScroll = false) {
     const own = currentUser && m.sender_id === currentUser.id;
     const row = document.createElement("div");
     row.className = `msg-bubble-row ${own ? "own" : ""}`;
+    if (m.id) row.dataset.msgId = String(m.id);
 
     if (!own && lastSender !== m.sender_id) {
       const who = document.createElement("div");
@@ -546,25 +552,108 @@ function renderMessages(convId, preserveScroll = false) {
     }
     lastSender = m.sender_id;
 
-    const body = document.createElement("div");
-    body.textContent = m.text;
-    row.appendChild(body);
+    if (m.deleted) {
+      const body = document.createElement("div");
+      body.className = "msg-deleted-text";
+      body.textContent = "🚫 This message was deleted";
+      row.appendChild(body);
+    } else {
+      if (m.id) {
+        const chev = document.createElement("button");
+        chev.type = "button";
+        chev.className = "msg-chevron";
+        chev.setAttribute("aria-label", "Message actions");
+        chev.textContent = "▾";
+        chev.onclick = (e) => {
+          e.stopPropagation();
+          const rect = chev.getBoundingClientRect();
+          openMsgActionMenu(rect.left - 120, rect.bottom + 4, m);
+        };
+        row.appendChild(chev);
+
+        // Long-press & swipe-right-to-reply on touch
+        let lpTimer = null;
+        let touchX0 = 0;
+        row.addEventListener("touchstart", (e) => {
+          touchX0 = e.touches[0].clientX;
+          lpTimer = setTimeout(() => {
+            openMsgActionMenu(e.touches[0].clientX, e.touches[0].clientY, m);
+          }, 500);
+        }, { passive: true });
+        row.addEventListener("touchmove", (e) => {
+          if (Math.abs(e.touches[0].clientX - touchX0) > 12) clearTimeout(lpTimer);
+        }, { passive: true });
+        row.addEventListener("touchend", (e) => {
+          clearTimeout(lpTimer);
+          const dx = e.changedTouches[0].clientX - touchX0;
+          if (dx > 60) setReplyTarget(m);
+        }, { passive: true });
+      }
+
+      if (m.reply_preview) {
+        const qBox = document.createElement("div");
+        qBox.className = "reply-quote-box";
+        const qs = document.createElement("span");
+        qs.className = "reply-quote-sender";
+        qs.textContent = m.reply_preview.sender || "user";
+        const qt = document.createElement("span");
+        qt.className = "reply-quote-snippet";
+        qt.textContent = m.reply_preview.deleted ? "This message was deleted" : m.reply_preview.text;
+        qBox.append(qs, qt);
+        qBox.onclick = () => {
+          const orig = box.querySelector(`[data-msg-id="${m.reply_preview.id}"]`);
+          if (orig) {
+            orig.scrollIntoView({ behavior: "smooth", block: "center" });
+            orig.classList.add("msg-highlight");
+            setTimeout(() => orig.classList.remove("msg-highlight"), 1500);
+          }
+        };
+        row.appendChild(qBox);
+      }
+
+      const body = document.createElement("div");
+      body.textContent = m.text;
+      row.appendChild(body);
+    }
 
     const foot = document.createElement("div");
     foot.className = "bubble-footer";
+    if (m.edited_at && !m.deleted) {
+      const ed = document.createElement("span");
+      ed.textContent = "edited";
+      foot.appendChild(ed);
+    }
     const tSpan = document.createElement("span");
     tSpan.textContent = new Date((m.ts || Date.now() / 1000) * 1000).toLocaleTimeString([], {
       hour: "2-digit",
       minute: "2-digit",
     });
     foot.appendChild(tSpan);
-    if (own) {
+    if (own && !m.deleted) {
       const st = m.tick || "pending";
       foot.appendChild(
         makeTickSvg(st, st === "failed" ? () => sendOptimisticMessage(convId, m.text, m.client_msg_id) : null)
       );
     }
     row.appendChild(foot);
+
+    if (!m.deleted && m.reactions && m.reactions.counts && Object.keys(m.reactions.counts).length > 0) {
+      const rRow = document.createElement("div");
+      rRow.className = "reactions-row";
+      for (const [emoji, cnt] of Object.entries(m.reactions.counts)) {
+        const pill = document.createElement("button");
+        pill.type = "button";
+        pill.className = `reaction-pill ${m.reactions.mine === emoji ? "mine" : ""}`;
+        pill.textContent = `${emoji} ${cnt}`;
+        pill.onclick = () => {
+          if (ws && ws.readyState === WebSocket.OPEN && m.id) {
+            ws.send(JSON.stringify({ type: "msg_react", id: m.id, emoji }));
+          }
+        };
+        rRow.appendChild(pill);
+      }
+      row.appendChild(rRow);
+    }
     box.appendChild(row);
   }
 
@@ -654,8 +743,134 @@ async function markConversationRead(convId, upToId) {
   } catch {}
 }
 
+function setReplyTarget(msg) {
+  cancelEditMode();
+  replyToMsg = msg;
+  document.getElementById("reply-bar-sender").textContent = `Replying to ${msg.sender_display_name || msg.sender_username || "user"}`;
+  document.getElementById("reply-bar-text").textContent = msg.text.slice(0, 100);
+  document.getElementById("reply-bar").hidden = false;
+  document.getElementById("conv-input").focus();
+}
+
+function clearReplyTarget() {
+  replyToMsg = null;
+  document.getElementById("reply-bar").hidden = true;
+}
+
+function startEditMode(msg) {
+  clearReplyTarget();
+  editingMsg = msg;
+  document.getElementById("edit-bar-text").textContent = msg.text;
+  document.getElementById("edit-bar").hidden = false;
+  const inp = document.getElementById("conv-input");
+  inp.value = msg.text;
+  autoResizeTextarea(inp);
+  inp.focus();
+}
+
+function cancelEditMode() {
+  if (!editingMsg) return;
+  editingMsg = null;
+  document.getElementById("edit-bar").hidden = true;
+  const inp = document.getElementById("conv-input");
+  inp.value = "";
+  autoResizeTextarea(inp);
+}
+
+function openMsgActionMenu(x, y, msg) {
+  msgMenuTarget = msg;
+  const menu = document.getElementById("msg-ctx-menu");
+  const reactBar = document.getElementById("msg-react-bar");
+  reactBar.replaceChildren();
+  for (const em of ALLOWED_REACTIONS) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "emoji-btn";
+    b.textContent = em;
+    b.onclick = () => {
+      menu.hidden = true;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "msg_react", id: msg.id, emoji: em }));
+      }
+    };
+    reactBar.appendChild(b);
+  }
+
+  const own = currentUser && msg.sender_id === currentUser.id;
+  const infoBtn = menu.querySelector('[data-mact="info"]');
+  const editBtn = menu.querySelector('[data-mact="edit"]');
+  const reportBtn = menu.querySelector('[data-mact="report"]');
+  infoBtn.hidden = !own;
+  reportBtn.hidden = own;
+  editBtn.hidden = !own || msg.kind !== "text";
+  const expired = (Date.now() / 1000 - msg.ts) > 15 * 60;
+  editBtn.disabled = expired;
+  editBtn.title = expired ? "Edit time is over" : "";
+
+  menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - 210))}px`;
+  menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - 280))}px`;
+  menu.hidden = false;
+}
+
+function openDeleteModal(msg) {
+  deleteTargetMsg = msg;
+  const own = currentUser && msg.sender_id === currentUser.id;
+  const isAdminOrMod = currentUser && (currentUser.role === "admin" || currentUser.role === "moderator");
+  const withinWin = (Date.now() / 1000 - msg.ts) <= 60 * 60;
+  document.getElementById("del-for-all-btn").hidden = !(isAdminOrMod || (own && withinWin));
+  document.getElementById("delete-msg-modal").hidden = false;
+}
+
+async function openMessageInfo(msg) {
+  const modal = document.getElementById("msg-info-modal");
+  const body = document.getElementById("msg-info-body");
+  body.replaceChildren();
+  const loading = document.createElement("div");
+  loading.className = "muted";
+  loading.textContent = "Loading...";
+  body.appendChild(loading);
+  modal.hidden = false;
+
+  const resp = await apiFetch(`/api/messages/${msg.id}/info`);
+  body.replaceChildren();
+  if (!resp.ok) {
+    const err = document.createElement("div");
+    err.className = "error-text";
+    err.textContent = "Could not load message info.";
+    body.appendChild(err);
+    return;
+  }
+  const info = await resp.json();
+  const fmt = (ts) => (ts ? new Date(ts * 1000).toLocaleString() : "Pending");
+  const addLine = (lbl, val) => {
+    const r = document.createElement("div");
+    r.className = "session-row";
+    const s = document.createElement("strong");
+    s.textContent = lbl;
+    const v = document.createElement("span");
+    v.textContent = val;
+    r.append(s, v);
+    body.appendChild(r);
+  };
+  addLine("Sent", fmt(info.sent_at));
+  if (info.type === "dm") {
+    addLine("Delivered", fmt(info.delivered_at));
+    addLine("Read", fmt(info.read_at));
+  } else {
+    for (const m of info.members || []) {
+      addLine(m.display_name || m.username, `D: ${fmt(m.delivered_at)} · R: ${fmt(m.read_at)}`);
+    }
+  }
+}
+
 function sendOptimisticMessage(convId, text, existingCmid = null) {
   const cmid = existingCmid || `w-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const replyId = replyToMsg ? replyToMsg.id : null;
+  const replyPrev = replyToMsg
+    ? { id: replyToMsg.id, sender: replyToMsg.sender_display_name || replyToMsg.sender_username, text: replyToMsg.text.slice(0, 100), deleted: false }
+    : null;
+  clearReplyTarget();
+
   const msgObj = {
     id: null,
     conversation_id: convId,
@@ -663,7 +878,10 @@ function sendOptimisticMessage(convId, text, existingCmid = null) {
     sender_username: currentUser.username,
     sender_display_name: currentUser.display_name,
     client_msg_id: cmid,
+    kind: "text",
     text,
+    reply_to_id: replyId,
+    reply_preview: replyPrev,
     ts: Math.floor(Date.now() / 1000),
     tick: "pending",
   };
@@ -675,11 +893,11 @@ function sendOptimisticMessage(convId, text, existingCmid = null) {
     const found = list.find((m) => m.client_msg_id === cmid);
     if (found) found.tick = "pending";
   }
-  outbox.set(cmid, { convId, text });
+  outbox.set(cmid, { convId, text, reply_to: replyId });
   if (activeConvId === convId) renderMessages(convId);
 
   if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: "msg_send", conversation_id: convId, client_msg_id: cmid, text }));
+    ws.send(JSON.stringify({ type: "msg_send", conversation_id: convId, client_msg_id: cmid, text, reply_to: replyId }));
   } else {
     const item = list.find((m) => m.client_msg_id === cmid);
     if (item) item.tick = "failed";
@@ -695,6 +913,7 @@ function flushOutbox() {
       conversation_id: entry.convId,
       client_msg_id: cmid,
       text: entry.text,
+      reply_to: entry.reply_to || null,
     }));
   }
 }
@@ -803,6 +1022,42 @@ function connectChatWs() {
         typingState.delete(msg.conversation_id);
       }
       if (activeConvId === msg.conversation_id) updateConvHeader();
+      return;
+    }
+    if (msg.type === "msg_edited") {
+      const list = convMessages.get(msg.conversation_id) || [];
+      const target = list.find((m) => m.id === msg.id);
+      if (target) {
+        target.text = msg.text;
+        target.edited_at = msg.edited_at;
+        if (activeConvId === msg.conversation_id) renderMessages(msg.conversation_id);
+      }
+      refreshConversations();
+      return;
+    }
+    if (msg.type === "msg_deleted") {
+      const list = convMessages.get(msg.conversation_id) || [];
+      if (msg.scope === "me") {
+        convMessages.set(msg.conversation_id, list.filter((m) => m.id !== msg.id));
+      } else {
+        const target = list.find((m) => m.id === msg.id);
+        if (target) {
+          target.deleted = true;
+          target.text = "This message was deleted";
+          target.reactions = { counts: {}, mine: null };
+        }
+      }
+      if (activeConvId === msg.conversation_id) renderMessages(msg.conversation_id);
+      refreshConversations();
+      return;
+    }
+    if (msg.type === "reaction_update") {
+      const list = convMessages.get(msg.conversation_id) || [];
+      const target = list.find((m) => m.id === msg.id);
+      if (target) {
+        target.reactions = { counts: msg.counts || {}, mine: msg.mine || null };
+        if (activeConvId === msg.conversation_id) renderMessages(msg.conversation_id);
+      }
       return;
     }
     if (msg.type === "error") {
@@ -1103,6 +1358,11 @@ function initShellHandlers() {
     }
   };
   convInput.onkeydown = (e) => {
+    if (e.key === "Escape") {
+      cancelEditMode();
+      clearReplyTarget();
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       document.getElementById("conv-form").requestSubmit();
@@ -1113,10 +1373,75 @@ function initShellHandlers() {
     if (activeConvId === null) return;
     const txt = convInput.value.trim();
     if (!txt) return;
+    if (editingMsg) {
+      const eid = editingMsg.id;
+      cancelEditMode();
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "msg_edit", id: eid, text: txt }));
+      }
+      return;
+    }
     convInput.value = "";
     autoResizeTextarea(convInput);
     try { localStorage.removeItem(DRAFT_PREFIX + activeConvId); } catch {}
     sendOptimisticMessage(activeConvId, txt);
+  };
+
+  document.getElementById("reply-bar-close").onclick = clearReplyTarget;
+  document.getElementById("edit-bar-close").onclick = cancelEditMode;
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      document.getElementById("msg-ctx-menu").hidden = true;
+      document.getElementById("delete-msg-modal").hidden = true;
+      document.getElementById("msg-info-modal").hidden = true;
+    }
+  });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("#msg-ctx-menu") && !e.target.closest(".msg-chevron")) {
+      document.getElementById("msg-ctx-menu").hidden = true;
+    }
+  });
+
+  document.getElementById("msg-ctx-menu").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-mact]");
+    if (!btn || !msgMenuTarget || btn.disabled) return;
+    const msg = msgMenuTarget;
+    document.getElementById("msg-ctx-menu").hidden = true;
+    const act = btn.dataset.mact;
+    if (act === "reply") setReplyTarget(msg);
+    else if (act === "copy") {
+      navigator.clipboard?.writeText(msg.text || "");
+      toast("Message copied", "info");
+    } else if (act === "info") openMessageInfo(msg);
+    else if (act === "edit") startEditMode(msg);
+    else if (act === "delete") openDeleteModal(msg);
+    else if (act === "report") {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "cmd", name: "report", target: String(msg.id), text: "reported" }));
+        toast("Report submitted", "info");
+      }
+    }
+  });
+
+  document.getElementById("del-cancel-btn").onclick = () => {
+    document.getElementById("delete-msg-modal").hidden = true;
+  };
+  document.getElementById("del-for-me-btn").onclick = () => {
+    document.getElementById("delete-msg-modal").hidden = true;
+    if (deleteTargetMsg && ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "msg_delete", id: deleteTargetMsg.id, scope: "me" }));
+    }
+  };
+  document.getElementById("del-for-all-btn").onclick = () => {
+    document.getElementById("delete-msg-modal").hidden = true;
+    if (deleteTargetMsg && ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "msg_delete", id: deleteTargetMsg.id, scope: "all" }));
+      toast("Message deleted for everyone", "info");
+    }
+  };
+  document.getElementById("msg-info-close").onclick = () => {
+    document.getElementById("msg-info-modal").hidden = true;
   };
 
   // Emoji picker
