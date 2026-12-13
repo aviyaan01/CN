@@ -3,102 +3,123 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NetChat — Admin Network Dashboard</title>
-  <link rel="stylesheet" href="/static/style.css" />
+  <title>NetChat — Admin Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;600&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/theme.css" />
+  <link rel="stylesheet" href="/static/css/base.css" />
+  <link rel="stylesheet" href="/static/css/components.css" />
+  <link rel="stylesheet" href="/static/css/dashboard.css" />
 </head>
 <body>
-  <!-- Admin login gate -->
-  <div id="dash-login" class="join-screen" hidden>
-    <div class="card join-card">
-      <h2>Admin Dashboard Login</h2>
-      <p class="subtitle">Enter admin password to view live network stats</p>
-      <form id="dash-login-form" class="join-form">
-        <input
-          id="dash-password"
-          type="password"
-          placeholder="Admin password"
-          autocomplete="current-password"
-          required
-        />
+  <div id="dash-login" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <h2 class="section-title">Admin Login — Network Dashboard</h2>
+      <p class="muted" style="margin:0;">Enter admin password to view live throughput and logs.</p>
+      <form id="dash-login-form" style="display:flex;flex-direction:column;gap:10px;">
+        <input id="dash-password" type="password" class="presenter-mask" placeholder="Admin password" autocomplete="current-password" required />
         <button type="submit" class="btn btn-primary">Unlock Dashboard</button>
       </form>
       <p id="dash-login-error" class="error-text" hidden></p>
-      <div class="nav-links">
-        <a href="/" class="link-muted">Chat</a>
-        <a href="/lifecycle" class="link-muted">Lifecycle</a>
-        <a href="/dashboard" class="link-muted">Dashboard</a>
-        <a href="/architecture" class="link-muted">Architecture</a>
-        <a href="/network-lab" class="link-muted">Network Lab</a>
-      </div>
     </div>
   </div>
 
-  <div id="dash-main" class="page" hidden>
-    <header class="topbar">
-      <div>
-        <h1>NetChat Network Dashboard</h1>
-        <p class="subtitle">Live per-connection throughput, latency &amp; server logs</p>
+  <div id="dash-main" class="app-shell" hidden>
+    <aside class="nav-rail" aria-label="Main navigation">
+      <div class="brand-mark">
+        <span class="brand-logo" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        </span>
+        <span>NetChat</span>
       </div>
-      <div class="nav-links">
-        <a href="/" class="link-muted">Chat</a>
-        <a href="/lifecycle" class="link-muted">Lifecycle</a>
-        <a href="/dashboard" class="link-muted">Dashboard</a>
-        <a href="/architecture" class="link-muted">Architecture</a>
-        <a href="/network-lab" class="link-muted">Network Lab</a>
-        <span id="dash-ws-status" class="ws-badge ws-reconnecting">Connecting...</span>
+      <nav class="nav-list">
+        <a href="/" class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>Chat</span></a>
+        <a href="/lifecycle" class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg><span>Lifecycle</span></a>
+        <a href="/dashboard" class="nav-item active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg><span>Dashboard</span></a>
+        <a href="/network-lab" class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg><span>Network Lab</span></a>
+        <a href="/architecture" class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg><span>Architecture</span></a>
+      </nav>
+      <div class="nav-footer">
+        <button id="cmd-palette-btn" type="button" class="btn">Command (Ctrl+K)</button>
       </div>
-    </header>
+    </aside>
 
-    <!-- Top summary cards -->
-    <section class="card server-info-card">
-      <div class="info-item">
-        <span class="info-label">Connected Clients</span>
-        <strong id="stat-clients">0</strong>
-      </div>
-      <div class="info-item">
-        <span class="info-label">Total Bytes (In / Out)</span>
-        <strong id="stat-bytes">0 / 0</strong>
-      </div>
-      <div class="info-item">
-        <span class="info-label">Server Uptime</span>
-        <strong id="stat-uptime">00:00:00</strong>
-      </div>
-      <div class="info-item">
-        <span class="info-label">Total Connections Ever</span>
-        <strong id="stat-total-conns">0</strong>
-      </div>
-    </section>
+    <div class="shell-main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 class="page-title">Admin Network Dashboard</h1>
+        </div>
+        <div class="topbar-right">
+          <div id="dash-ws-pill" class="status-pill"><span class="status-dot"></span><span id="dash-ws-status">Connecting...</span></div>
+          <button id="presenter-toggle" type="button" class="btn">Presenter</button>
+          <button id="theme-toggle" type="button" class="btn">Light</button>
+        </div>
+      </header>
 
-    <!-- Active connections table -->
-    <section class="card">
-      <h2 class="section-title">Active Connections</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Nickname</th>
-              <th>Type</th>
-              <th>IP:Port</th>
-              <th>Connected For</th>
-              <th>Bytes In</th>
-              <th>Bytes Out</th>
-              <th>Latency (ms)</th>
-              <th>Violations</th>
-              <th>Action</th>
-            </tr>
-          </thead>
-          <tbody id="conn-tbody"></tbody>
-        </table>
-      </div>
-    </section>
+      <main class="page-content">
+        <!-- KPI Sparkline Cards -->
+        <section class="kpi-grid">
+          <div class="card kpi-card">
+            <div class="kpi-top"><span class="muted">Connected Clients</span><svg id="spark-clients" width="64" height="24" viewBox="0 0 64 24"></svg></div>
+            <strong id="stat-clients" class="kpi-value mono">0</strong>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-top"><span class="muted">Total Bytes (In / Out)</span><svg id="spark-bytes" width="64" height="24" viewBox="0 0 64 24"></svg></div>
+            <strong id="stat-bytes" class="kpi-value mono">0 / 0</strong>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-top"><span class="muted">Server Uptime</span><span class="pill">Live</span></div>
+            <strong id="stat-uptime" class="kpi-value mono">00:00:00</strong>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-top"><span class="muted">Rate Limit Hits</span><svg id="spark-viol" width="64" height="24" viewBox="0 0 64 24"></svg></div>
+            <strong id="stat-violations" class="kpi-value mono">0</strong>
+          </div>
+        </section>
 
-    <!-- Server application log panel -->
-    <section class="card">
-      <h2 class="section-title">Server Log</h2>
-      <div id="server-log" class="server-log"></div>
-    </section>
+        <!-- Sortable Connections Table -->
+        <section class="card">
+          <div class="section-header">
+            <h2 class="section-title">Active Connections</h2>
+            <span class="muted" style="font-size:12px;">Click column headers to sort</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th class="sortable-th" data-sort="nickname">Nickname</th>
+                  <th class="sortable-th" data-sort="kind">Type</th>
+                  <th>IP:Port</th>
+                  <th class="sortable-th" data-sort="connected_for">Connected For</th>
+                  <th class="sortable-th" data-sort="bytes_in">Bytes In</th>
+                  <th class="sortable-th" data-sort="bytes_out">Bytes Out</th>
+                  <th class="sortable-th" data-sort="latency_ms">Latency</th>
+                  <th class="sortable-th" data-sort="violations">Violations</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="conn-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Server Application Log -->
+        <section class="card">
+          <div class="section-header">
+            <h2 class="section-title">Server Log</h2>
+            <select id="log-level-filter" style="width:150px;">
+              <option value="ALL">All Levels</option>
+              <option value="INFO">INFO</option>
+              <option value="WARN">WARN / WARNING</option>
+            </select>
+          </div>
+          <div id="server-log" class="server-log"></div>
+        </section>
+      </main>
+    </div>
   </div>
 
-  <script src="/static/dashboard.js"></script>
+  <script type="module" src="/static/dashboard.js"></script>
 </body>
 </html>

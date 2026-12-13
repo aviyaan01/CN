@@ -1,0 +1,75 @@
+/* Admin Network Dashboard styles */
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.kpi-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.kpi-value {
+  font-size: var(--text-xl);
+  font-weight: 700;
+}
+
+.lat-chip {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+.lat-good { background: rgba(52, 211, 153, 0.2); color: var(--success); }
+.lat-warn { background: rgba(251, 191, 36, 0.2); color: var(--warning); }
+.lat-bad  { background: rgba(248, 113, 113, 0.2); color: var(--danger); }
+
+.sortable-th {
+  cursor: pointer;
+  user-select: none;
+}
+
+.sortable-th:hover {
+  color: var(--text);
+}
+
+.server-log {
+  max-height: 300px;
+  overflow-y: auto;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: var(--text-xs);
+}
+
+.log-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.log-level {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+}
+
+.log-info    { background: rgba(56, 189, 248, 0.2); color: var(--accent); }
+.log-warning,
+.log-warn    { background: rgba(251, 191, 36, 0.2); color: var(--warning); }
+.log-error   { background: rgba(248, 113, 113, 0.2); color: var(--danger); }

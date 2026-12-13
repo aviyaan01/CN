@@ -3,145 +3,134 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NetChat — Socket Lifecycle Panel</title>
-  <link rel="stylesheet" href="/static/style.css" />
+  <title>NetChat — Socket Lifecycle</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;600&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/theme.css" />
+  <link rel="stylesheet" href="/static/css/base.css" />
+  <link rel="stylesheet" href="/static/css/components.css" />
+  <link rel="stylesheet" href="/static/css/lifecycle.css" />
 </head>
 <body>
-  <!-- Admin login gate for /lifecycle -->
-  <div id="lifecycle-login" class="join-screen" hidden>
-    <div class="card join-card">
-      <h2>Admin Login</h2>
-      <p class="subtitle">Enter admin password to view live socket events</p>
-      <form id="lifecycle-login-form" class="join-form">
-        <input
-          id="lifecycle-password"
-          type="password"
-          placeholder="Admin password"
-          autocomplete="current-password"
-          required
-        />
+  <div id="lifecycle-login" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <h2 class="section-title">Admin Login — Socket Lifecycle</h2>
+      <p class="muted" style="margin:0;">Enter admin password to inspect live TCP socket events.</p>
+      <form id="lifecycle-login-form" style="display:flex;flex-direction:column;gap:10px;">
+        <input id="lifecycle-password" type="password" class="presenter-mask" placeholder="Admin password" autocomplete="current-password" required />
         <button type="submit" class="btn btn-primary">Unlock Lifecycle Panel</button>
       </form>
       <p id="lifecycle-login-error" class="error-text" hidden></p>
     </div>
   </div>
 
-  <div id="lifecycle-dashboard" class="page" hidden>
-    <header class="topbar">
-      <div>
-        <h1>NetChat Socket Lifecycle Panel</h1>
-        <p class="subtitle">Live TCP socket calls &amp; UTF-8 byte stream inspector</p>
+  <div id="lifecycle-dashboard" class="app-shell" hidden>
+    <aside class="nav-rail" aria-label="Main navigation">
+      <div class="brand-mark">
+        <span class="brand-logo" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        </span>
+        <span>NetChat</span>
       </div>
-      <div class="nav-links">
-        <a href="/" class="link-muted">Chat</a>
-        <a href="/lifecycle" class="link-muted">Lifecycle</a>
-        <a href="/dashboard" class="link-muted">Dashboard</a>
-        <a href="/architecture" class="link-muted">Architecture</a>
-        <a href="/network-lab" class="link-muted">Network Lab</a>
-        <span id="ws-status" class="ws-badge ws-reconnecting">Reconnecting...</span>
+      <nav class="nav-list">
+        <a href="/" class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>Chat</span></a>
+        <a href="/lifecycle" class="nav-item active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg><span>Lifecycle</span></a>
+        <a href="/dashboard" class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg><span>Dashboard</span></a>
+        <a href="/network-lab" class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg><span>Network Lab</span></a>
+        <a href="/architecture" class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg><span>Architecture</span></a>
+      </nav>
+      <div class="nav-footer">
+        <button id="cmd-palette-btn" type="button" class="btn">Command (Ctrl+K)</button>
       </div>
-    </header>
+    </aside>
 
-    <!-- Server info header card -->
-    <section class="card server-info-card">
-      <div class="info-item">
-        <span class="info-label">Address Family</span>
-        <strong id="info-family">—</strong>
-      </div>
-      <div class="info-item">
-        <span class="info-label">Socket Type</span>
-        <strong id="info-type">—</strong>
-      </div>
-      <div class="info-item">
-        <span class="info-label">Bind Address</span>
-        <strong id="info-bind">—</strong>
-      </div>
-      <div class="info-item">
-        <span class="info-label">Listen Backlog</span>
-        <strong id="info-backlog">—</strong>
-      </div>
-    </section>
+    <div class="shell-main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 class="page-title">Socket Lifecycle Pipeline</h1>
+        </div>
+        <div class="topbar-right">
+          <div id="ws-pill" class="status-pill"><span class="status-dot"></span><span id="ws-status">Connecting...</span></div>
+          <button id="presenter-toggle" type="button" class="btn">Presenter</button>
+          <button id="theme-toggle" type="button" class="btn">Light</button>
+        </div>
+      </header>
 
-    <!-- 7-step socket lifecycle tracker -->
-    <section class="card">
-      <h2 class="section-title">TCP Socket Lifecycle</h2>
-      <div class="step-tracker">
-        <div class="step-box" data-step="socket">
-          <span class="step-name">socket()</span>
-          <span class="step-count" id="count-socket">0</span>
-        </div>
-        <div class="step-arrow">&rarr;</div>
-        <div class="step-box" data-step="bind">
-          <span class="step-name">bind()</span>
-          <span class="step-count" id="count-bind">0</span>
-        </div>
-        <div class="step-arrow">&rarr;</div>
-        <div class="step-box" data-step="listen">
-          <span class="step-name">listen()</span>
-          <span class="step-count" id="count-listen">0</span>
-        </div>
-        <div class="step-arrow">&rarr;</div>
-        <div class="step-box" data-step="accept">
-          <span class="step-name">accept()</span>
-          <span class="step-count" id="count-accept">0</span>
-        </div>
-        <div class="step-arrow">&rarr;</div>
-        <div class="step-box" data-step="recv">
-          <span class="step-name">recv()</span>
-          <span class="step-count" id="count-recv">0</span>
-        </div>
-        <div class="step-arrow">&rarr;</div>
-        <div class="step-box" data-step="send">
-          <span class="step-name">send()</span>
-          <span class="step-count" id="count-send">0</span>
-        </div>
-        <div class="step-arrow">&rarr;</div>
-        <div class="step-box" data-step="close">
-          <span class="step-name">close()</span>
-          <span class="step-count" id="count-close">0</span>
-        </div>
-      </div>
-    </section>
-
-    <div class="main-grid">
-      <!-- Live event log table -->
-      <section class="card log-card">
-        <div class="section-header">
-          <h2 class="section-title">Live Socket Event Log</h2>
-          <div class="controls">
-            <button id="pause-btn" type="button" class="btn">Pause</button>
+      <main class="page-content">
+        <!-- 7-node horizontal pipeline -->
+        <section class="card">
+          <div class="section-header">
+            <h2 class="section-title">TCP Socket Lifecycle</h2>
+            <span class="muted" style="font-size:12px;">Live events animate across the pipeline</span>
           </div>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Step</th>
-                <th>Client IP:Port</th>
-                <th>Bytes</th>
-                <th>Raw Bytes</th>
-                <th>Decoded UTF-8 Text</th>
-              </tr>
-            </thead>
-            <tbody id="event-tbody"></tbody>
-          </table>
-        </div>
-      </section>
+          <div class="pipeline-wrap">
+            <div class="pipeline-line"></div>
+            <div id="pipeline-dot" class="pipeline-dot"></div>
+            <div class="pipe-node" data-step="socket"><span class="step-badge step-socket">socket()</span><strong id="count-socket" class="mono">0</strong></div>
+            <div class="pipe-node" data-step="bind"><span class="step-badge step-bind">bind()</span><strong id="count-bind" class="mono">0</strong></div>
+            <div class="pipe-node" data-step="listen"><span class="step-badge step-listen">listen()</span><strong id="count-listen" class="mono">0</strong></div>
+            <div class="pipe-node" data-step="accept"><span class="step-badge step-accept">accept()</span><strong id="count-accept" class="mono">0</strong></div>
+            <div class="pipe-node" data-step="recv"><span class="step-badge step-recv">recv()</span><strong id="count-recv" class="mono">0</strong></div>
+            <div class="pipe-node" data-step="send"><span class="step-badge step-send">send()</span><strong id="count-send" class="mono">0</strong></div>
+            <div class="pipe-node" data-step="close"><span class="step-badge step-close">close()</span><strong id="count-close" class="mono">0</strong></div>
+          </div>
+        </section>
 
-      <!-- Connected clients panel -->
-      <aside class="card clients-card">
-        <div class="section-header">
-          <h2 class="section-title">Connected Clients</h2>
-          <span id="clients-count" class="pill">0</span>
+        <!-- Server Info -->
+        <section class="info-grid">
+          <div class="info-tile"><span class="muted" style="font-size:12px;">Address Family</span><strong id="info-family" class="mono">—</strong></div>
+          <div class="info-tile"><span class="muted" style="font-size:12px;">Socket Type</span><strong id="info-type" class="mono">—</strong></div>
+          <div class="info-tile"><span class="muted" style="font-size:12px;">Bind Address</span><strong id="info-bind" class="mono">—</strong></div>
+          <div class="info-tile"><span class="muted" style="font-size:12px;">Listen Backlog</span><strong id="info-backlog" class="mono">—</strong></div>
+        </section>
+
+        <div class="lifecycle-grid">
+          <!-- Live event table -->
+          <section class="card">
+            <div class="section-header">
+              <h2 class="section-title">Live Socket Event Log</h2>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <input id="log-search" type="search" placeholder="Search text or IP..." style="width:180px;" />
+                <button id="pause-btn" type="button" class="btn">Pause</button>
+                <button id="export-csv-btn" type="button" class="btn">Export CSV</button>
+              </div>
+            </div>
+            <div id="step-chips" class="filter-chips" style="margin-bottom:10px;">
+              <button type="button" class="chip-btn active" data-filter="all">All</button>
+              <button type="button" class="chip-btn" data-filter="socket">socket</button>
+              <button type="button" class="chip-btn" data-filter="bind">bind</button>
+              <button type="button" class="chip-btn" data-filter="listen">listen</button>
+              <button type="button" class="chip-btn" data-filter="accept">accept</button>
+              <button type="button" class="chip-btn" data-filter="recv">recv</button>
+              <button type="button" class="chip-btn" data-filter="send">send</button>
+              <button type="button" class="chip-btn" data-filter="close">close</button>
+            </div>
+            <div class="table-wrap" style="max-height:480px;">
+              <table>
+                <thead>
+                  <tr><th>Time</th><th>Step</th><th>Client IP:Port</th><th>Bytes</th><th>Raw Bytes</th><th>Decoded UTF-8 Text</th></tr>
+                </thead>
+                <tbody id="event-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- Connected Clients -->
+          <aside class="card">
+            <div class="section-header">
+              <h2 class="section-title">Connected Clients</h2>
+              <span id="clients-count" class="pill">0</span>
+            </div>
+            <ul id="clients-list" class="clients-list">
+              <li class="muted" style="text-align:center;">No active TCP clients</li>
+            </ul>
+          </aside>
         </div>
-        <ul id="clients-list" class="clients-list">
-          <li class="empty-state">No active TCP clients</li>
-        </ul>
-      </aside>
+      </main>
     </div>
   </div>
 
-  <script src="/static/lifecycle.js"></script>
+  <script type="module" src="/static/lifecycle.js"></script>
 </body>
 </html>
