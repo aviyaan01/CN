@@ -1126,6 +1126,147 @@ def admin_delete_announcement(
     return {"deleted": ann_id}
 
 
+@app.get("/api/admin/settings")
+def admin_get_settings(
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    """Return all editable runtime settings (admin only; never includes secrets)."""
+    return db.get_runtime_settings()
+
+
+@app.put("/api/admin/settings")
+def admin_update_settings(
+    body: dict[str, Any],
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    """Validate and apply runtime settings without restart (admin only)."""
+    try:
+        new_settings, changes = db.update_settings(body, actor["role"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    for key, (old_val, new_val) in changes.items():
+        db.add_audit(
+            actor["role"],
+            actor["role"],
+            "setting_change",
+            target=key,
+            detail=f"{old_val!r} -> {new_val!r}",
+            ip=actor["ip"],
+        )
+        hub.emit_admin_event(
+            "setting_changed",
+            key=key,
+            old=old_val,
+            new=new_val,
+            by=actor["role"],
+        )
+    return {"settings": new_settings, "changed": list(changes.keys())}
+
+
+@app.get("/api/admin/files")
+def admin_list_files(
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> dict[str, Any]:
+    """List uploaded files and total storage used."""
+    items = db.list_files()
+    total_bytes = sum(int(f.get("size") or 0) for f in items)
+    return {"files": items, "total_bytes": total_bytes}
+
+
+@app.delete("/api/admin/files/{file_id}")
+def admin_delete_file(
+    file_id: str,
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    """Delete an uploaded file from disk and database (admin only)."""
+    if not file_id.isalnum():
+        raise HTTPException(status_code=400, detail="Invalid file id")
+    row = db.delete_file_record(file_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="File not found")
+    with file_manager._lock:
+        file_manager._completed.pop(file_id, None)
+    try:
+        target_path = Path(row["path"]).resolve()
+        uploads_root = (Path(__file__).resolve().parent.parent / "uploads").resolve()
+        if uploads_root in target_path.parents and target_path.is_file():
+            target_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    db.add_audit(
+        actor["role"],
+        actor["role"],
+        "file_delete",
+        target=file_id,
+        detail=row["name"],
+        ip=actor["ip"],
+    )
+    return {"deleted": file_id}
+
+
+@app.get("/api/admin/overview")
+def admin_overview(
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> dict[str, Any]:
+    """Return high-level server KPIs, 24h message chart data, and system status."""
+    snap = netstats.snapshot()
+    db_stats = db.get_db_overview_stats()
+    with hub._lock:
+        clients = list(hub._clients.values())
+        active_rooms = len(hub._rooms)
+    tcp_count = sum(1 for c in clients if c.kind == "tcp")
+    ws_count = sum(1 for c in clients if c.kind != "tcp")
+    violations = sum(int(c.get("violations") or 0) for c in snap["connections"])
+    return {
+        "online_total": len(clients),
+        "online_tcp": tcp_count,
+        "online_ws": ws_count,
+        "active_rooms": active_rooms,
+        "messages_24h": db_stats["messages_24h"],
+        "messages_per_hour": db_stats["messages_per_hour"],
+        "top_rooms": db_stats["top_rooms"],
+        "open_reports": db_stats["open_reports"],
+        "active_bans": db_stats["active_bans"],
+        "active_mutes": db_stats["active_mutes"],
+        "rate_limit_violations": violations,
+        "total_bytes_in": snap["total_bytes_in"],
+        "total_bytes_out": snap["total_bytes_out"],
+        "uptime_sec": snap["uptime"],
+        "db_status": "ok" if db.check_db() else "error",
+        "deployment_mode": db_stats["deployment_mode"],
+    }
+
+
+class DangerConfirmRequest(BaseModel):
+    confirm: str
+
+
+@app.post("/api/admin/danger/disconnect-all")
+def admin_danger_disconnect_all(
+    body: DangerConfirmRequest,
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    """Disconnect all connected chat clients after typed confirmation."""
+    if body.confirm.strip() != "DISCONNECT ALL":
+        raise HTTPException(status_code=400, detail="Type 'DISCONNECT ALL' to confirm")
+    count = hub.disconnect_all("Server disconnected all users (admin action)")
+    db.add_audit(actor["role"], actor["role"], "danger_disconnect_all", detail=f"count={count}", ip=actor["ip"])
+    return {"disconnected": count}
+
+
+@app.post("/api/admin/danger/clear-history")
+def admin_danger_clear_history(
+    body: DangerConfirmRequest,
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    """Clear all stored chat message history after typed confirmation."""
+    if body.confirm.strip() != "CLEAR ALL HISTORY":
+        raise HTTPException(status_code=400, detail="Type 'CLEAR ALL HISTORY' to confirm")
+    deleted = db.clear_all_messages()
+    db.add_audit(actor["role"], actor["role"], "danger_clear_history", detail=f"deleted={deleted}", ip=actor["ip"])
+    return {"deleted": deleted}
+
+
 @app.websocket("/ws/admin")
 async def ws_admin_stream(websocket: WebSocket) -> None:
     """Stream live admin moderation events and send initial snapshot."""

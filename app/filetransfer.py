@@ -16,6 +16,7 @@ from typing import Any
 import uuid
 import zlib
 
+from app import db
 from app.config import MAX_FILE_SIZE_MB
 from app.events import log_app
 from app.ratelimit import TokenBucket
@@ -46,11 +47,13 @@ class FileTransferManager:
 
     def start(self, client: Any, name: str, size: Any, chunk_size: Any) -> None:
         """Validate metadata and open a temporary .part file in uploads/."""
-        if not isinstance(size, int) or size < 0 or size > MAX_FILE_BYTES:
+        max_mb = int(db.get_setting("max_file_size_mb"))
+        max_bytes = max_mb * 1024 * 1024
+        if not isinstance(size, int) or size < 0 or size > max_bytes:
             client.send(
                 {
                     "type": "error",
-                    "text": f"Invalid file size (max {MAX_FILE_SIZE_MB} MB).",
+                    "text": f"Invalid file size (max {max_mb} MB).",
                 }
             )
             return
@@ -192,6 +195,17 @@ class FileTransferManager:
         os.replace(part_path, final_path)
         with self._lock:
             self._completed[transfer_id] = (final_path, safe_name)
+        try:
+            db.record_file(
+                transfer_id,
+                safe_name,
+                bytes_received,
+                getattr(client, "nickname", ""),
+                getattr(client, "room", "general"),
+                str(final_path),
+            )
+        except Exception:
+            pass
 
         log_app(
             "INFO",

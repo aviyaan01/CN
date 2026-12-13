@@ -190,6 +190,9 @@ class ChatHub:
         """Validate and register a client in its initial room, then announce."""
         if not _is_valid_name(client.nickname):
             raise ValueError("Nickname must be 1-20 characters with no spaces.")
+        settings = db.get_runtime_settings()
+        if settings["maintenance_mode"] and not client.is_admin:
+            raise ValueError("Server is in maintenance mode. Please try again later.")
         ban = db.get_ban(client.nickname)
         if ban is not None:
             if ban["expires_at"] is not None:
@@ -232,6 +235,19 @@ class ChatHub:
         self._send_safe(client, {"type": "cmd", "name": "room_updated", "room": room, "meta": meta})
         self._send_pinned_announcements(client, room)
         self._send_room_history(client, room)
+        welcome_msg = str(settings.get("welcome_message") or "").strip()
+        if welcome_msg:
+            self._send_safe(
+                client,
+                {
+                    "type": "chat",
+                    "user": "system",
+                    "room": room,
+                    "text": welcome_msg,
+                    "ts": now,
+                    "system": True,
+                },
+            )
         mute = db.get_mute(client.nickname)
         if mute is not None:
             self._send_safe(
@@ -429,7 +445,14 @@ class ChatHub:
             return
 
         if msg_type == "chat":
+            settings = db.get_runtime_settings()
             raw_text = str(message_dict.get("text", ""))
+            if settings["require_encryption"] and message_dict.get("enc") is not True and not client.is_admin:
+                self._send_safe(
+                    client,
+                    {"type": "error", "text": "Encryption is required by server settings. Please enable encryption."},
+                )
+                return
             if message_dict.get("enc") is True:
                 if client.aes_key is None:
                     self._send_safe(
@@ -455,7 +478,10 @@ class ChatHub:
                     )
                     return
 
-            if not client.bucket.allow():
+            if not client.bucket.allow(
+                rate=settings["rate_limit_per_sec"],
+                capacity=settings["rate_burst"],
+            ):
                 netstats.add_violation(client)
                 now_mono = time.monotonic()
                 if now_mono - client.last_rate_warn >= 1.0:
@@ -470,12 +496,13 @@ class ChatHub:
             text = raw_text.strip()
             if not text:
                 return
-            if len(text) > MAX_MESSAGE_LENGTH:
+            max_len = int(settings["max_message_length"])
+            if len(text) > max_len:
                 self._send_safe(
                     client,
                     {
                         "type": "error",
-                        "text": f"Message too long (max {MAX_MESSAGE_LENGTH} chars).",
+                        "text": f"Message too long (max {max_len} chars).",
                     },
                 )
                 return
@@ -498,6 +525,12 @@ class ChatHub:
 
             with self._lock:
                 room = client.room
+            if settings["global_read_only"] and not client.is_admin:
+                self._send_safe(
+                    client,
+                    {"type": "error", "text": "Server is currently in global read-only mode."},
+                )
+                return
             room_meta = db.get_room_meta(room)
             if room_meta and room_meta["read_only"] and not client.is_admin:
                 self._send_safe(
@@ -1170,21 +1203,32 @@ class ChatHub:
                     clients = list(self._clients.values())
                     for c in clients:
                         self._pending_pings[(id(c), ping_id)] = now_mono
+                    hb_timeout = int(db.get_setting("heartbeat_timeout"))
                     # Prune stale pending ping timestamps
-                    cutoff = now_mono - (HEARTBEAT_TIMEOUT * 2)
+                    cutoff = now_mono - (hb_timeout * 2)
                     for k in [k for k, v in self._pending_pings.items() if v < cutoff]:
                         del self._pending_pings[k]
 
                 for c in clients:
                     self._send_safe(c, {"type": "ping", "id": ping_id, "ts": now_ts})
 
-                for stale in netstats.get_stale_clients(HEARTBEAT_TIMEOUT):
+                for stale in netstats.get_stale_clients(hb_timeout):
                     log_app("WARN", f"{stale.nickname} timed out (heartbeat timeout)")
                     self._send_safe(stale, {"type": "error", "text": "Heartbeat timeout"})
                     self.remove_client(stale, reason="heartbeat timeout")
                     stale.close()
 
         threading.Thread(target=_loop, daemon=True, name="heartbeat").start()
+
+    def disconnect_all(self, reason: str = "Disconnected by admin") -> int:
+        """Disconnect every currently connected chat client."""
+        with self._lock:
+            clients = list(self._clients.values())
+        for c in clients:
+            self._send_safe(c, {"type": "error", "text": reason})
+            self.remove_client(c, reason=reason)
+            c.close()
+        return len(clients)
 
 
 # Shared singleton hub used by both the TCP server and FastAPI WebSocket routes

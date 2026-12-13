@@ -24,10 +24,16 @@ class TokenBucket:
         self.last_refill = time.monotonic()
         self._lock = threading.Lock()
 
-    def allow(self) -> bool:
+    def allow(self, rate: float | None = None, capacity: int | None = None) -> bool:
         """Consume one token if available, returning True if allowed."""
         now = time.monotonic()
         with self._lock:
+            if rate is not None:
+                self.rate = float(rate)
+            if capacity is not None:
+                self.capacity = float(capacity)
+                if self.tokens > self.capacity:
+                    self.tokens = self.capacity
             elapsed = max(0.0, now - self.last_refill)
             self.last_refill = now
             self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
