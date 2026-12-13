@@ -7,6 +7,7 @@ decoding UTF-8 so multi-byte characters (such as Bangla) are never split.
 
 import json
 from typing import Any
+import zlib
 
 KNOWN_TYPES: frozenset[str] = frozenset(
     {
@@ -31,6 +32,11 @@ KNOWN_TYPES: frozenset[str] = frozenset(
 
 class ProtocolError(Exception):
     """Raised when a received message violates the NetChat JSON protocol."""
+
+
+def crc32_of(text: str) -> int:
+    """Compute unsigned 32-bit CRC32 checksum of a UTF-8 string."""
+    return zlib.crc32(text.encode("utf-8")) & 0xFFFFFFFF
 
 
 def build(msg_type: str, **fields: Any) -> str:

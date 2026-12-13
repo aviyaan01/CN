@@ -4,7 +4,7 @@ Manages rooms, users, broadcasts, private messages, and slash commands
 independently of transport (TCP or WebSocket) using a threading.Lock.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hmac
 import threading
 import time
@@ -19,6 +19,8 @@ from app.config import (
 from app import db, netstats
 from app.crypto import aes_decrypt, aes_encrypt, get_public_pem, rsa_decrypt_key
 from app.events import log_app
+from app.protocol import crc32_of
+from app.ratelimit import TokenBucket
 
 DEFAULT_ROOM = "general"
 
@@ -41,6 +43,8 @@ class Client:
     is_admin: bool = False
     aes_key: bytes | None = None
     encryption_on: bool = False
+    bucket: TokenBucket = field(default_factory=TokenBucket)
+    last_rate_warn: float = 0.0
 
 
 class ChatHub:
@@ -55,19 +59,19 @@ class ChatHub:
         self._heartbeat_started = False
 
     def _send_safe(self, client: Client, message_dict: dict[str, Any]) -> None:
-        """Send a message to one client, encrypting chat text if enabled for them."""
+        """Send a message to one client, adding CRC32 and encrypting if enabled."""
         try:
             out = message_dict
             if (
                 message_dict.get("type") == "chat"
-                and client.encryption_on
-                and client.aes_key is not None
                 and "text" in message_dict
                 and not message_dict.get("enc")
             ):
                 out = dict(message_dict)
-                out["text"] = aes_encrypt(client.aes_key, str(out["text"]))
-                out["enc"] = True
+                out.setdefault("crc", crc32_of(str(out["text"])))
+                if client.encryption_on and client.aes_key is not None:
+                    out["text"] = aes_encrypt(client.aes_key, str(out["text"]))
+                    out["enc"] = True
             client.send(out)
         except Exception:
             pass
@@ -309,6 +313,28 @@ class ChatHub:
                         client, {"type": "error", "text": "Failed to decrypt message."}
                     )
                     return
+
+            if "crc" in message_dict:
+                given_crc = message_dict["crc"]
+                if not isinstance(given_crc, int) or given_crc != crc32_of(raw_text):
+                    log_app("WARNING", f"CRC32 checksum mismatch from {client.nickname}")
+                    self._send_safe(
+                        client,
+                        {"type": "error", "text": "Checksum mismatch, message dropped"},
+                    )
+                    return
+
+            if not client.bucket.allow():
+                netstats.add_violation(client)
+                now_mono = time.monotonic()
+                if now_mono - client.last_rate_warn >= 1.0:
+                    client.last_rate_warn = now_mono
+                    log_app("WARNING", f"Rate limit exceeded by {client.nickname}")
+                    self._send_safe(
+                        client,
+                        {"type": "error", "text": "Rate limit exceeded, slow down"},
+                    )
+                return
 
             text = raw_text.strip()
             if not text:
