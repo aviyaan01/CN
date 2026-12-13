@@ -1,29 +1,58 @@
+import { confirmModal, initAppShell, startGuidedTour, toast, toggleTheme } from "/static/js/ui.js";
+
 (() => {
   const joinScreen = document.getElementById("join-screen");
   const chatScreen = document.getElementById("chat-screen");
   const joinForm = document.getElementById("join-form");
   const nicknameInput = document.getElementById("nickname-input");
+  const joinBtn = document.getElementById("join-btn");
+  const joinLiveHint = document.getElementById("join-live-hint");
   const joinError = document.getElementById("join-error");
+  const takeTourBtn = document.getElementById("take-tour-btn");
 
   const roomTitle = document.getElementById("room-title");
   const adminBadge = document.getElementById("admin-badge");
   const meLabel = document.getElementById("me-label");
+  const statusPill = document.getElementById("status-pill");
   const wsStatusEl = document.getElementById("chat-ws-status");
+  const netLatencyEl = document.getElementById("net-latency");
+  const topLockIcon = document.getElementById("top-lock-icon");
+
   const sidebarToggle = document.getElementById("sidebar-toggle");
   const chatSidebar = document.getElementById("chat-sidebar");
-
+  const workspaceEl = document.getElementById("chat-workspace");
+  const roomSearchEl = document.getElementById("room-search");
   const roomForm = document.getElementById("room-form");
   const roomInput = document.getElementById("room-input");
   const roomListEl = document.getElementById("room-list");
   const userListEl = document.getElementById("user-list");
   const onlineCountEl = document.getElementById("online-count");
 
+  const announcementBanner = document.getElementById("announcement-banner");
+  const announcementText = document.getElementById("announcement-text");
+  const announcementClose = document.getElementById("announcement-close");
+
   const messagesEl = document.getElementById("messages");
-  const typingIndicatorEl = document.getElementById("typing-indicator");
+  const chatSkeletonsEl = document.getElementById("chat-skeletons");
+  const scrollLatestBtn = document.getElementById("scroll-latest-btn");
+  const typingBar = document.getElementById("typing-indicator");
+  const typingTextEl = document.getElementById("typing-text");
+
   const messageForm = document.getElementById("message-form");
   const messageInput = document.getElementById("message-input");
+  const sendBtn = document.getElementById("send-btn");
   const charCounterEl = document.getElementById("char-counter");
-  const sendBtn = messageForm.querySelector('button[type="submit"]');
+  const slashPopupEl = document.getElementById("slash-popup");
+  const emojiBtn = document.getElementById("emoji-btn");
+  const emojiPopupEl = document.getElementById("emoji-popup");
+
+  const attachBtn = document.getElementById("attach-btn");
+  const fileInputEl = document.getElementById("file-input");
+  const dropZoneEl = document.getElementById("chat-drop-zone");
+  const dropOverlayEl = document.getElementById("drop-overlay");
+  const fileProgressWrapEl = document.getElementById("file-progress-wrap");
+  const fileRingEl = document.getElementById("file-ring");
+  const fileStatusEl = document.getElementById("file-status");
 
   const encLockEl = document.getElementById("enc-lock");
   const encToggleEl = document.getElementById("enc-toggle");
@@ -33,14 +62,8 @@
   const demoCorruptBtn = document.getElementById("demo-corrupt-btn");
   const demoSpamBtn = document.getElementById("demo-spam-btn");
   const corruptChunkToggleEl = document.getElementById("corrupt-chunk-toggle");
-  const fileInputEl = document.getElementById("file-input");
-  const sendFileBtn = document.getElementById("send-file-btn");
-  const fileProgressWrapEl = document.getElementById("file-progress-wrap");
-  const fileProgressEl = document.getElementById("file-progress");
-  const fileStatusEl = document.getElementById("file-status");
-  const chatLayoutEl = document.querySelector(".chat-layout");
+
   const protocolToggleBtn = document.getElementById("protocol-toggle");
-  const themeToggleBtn = document.getElementById("theme-toggle");
   const protocolPanelEl = document.getElementById("protocol-panel");
   const protocolLogEl = document.getElementById("protocol-log");
   const protocolClearBtn = document.getElementById("protocol-clear");
@@ -48,44 +71,10 @@
   const layerMapToggleBtn = document.getElementById("layer-map-toggle");
   const layerMapPanelEl = document.getElementById("layer-map-panel");
   const layerMapCloseBtn = document.getElementById("layer-map-close");
-  const layerAppProtoEl = document.getElementById("layer-app-proto");
-  const layerAppDataEl = document.getElementById("layer-app-data");
-  const layerTransInfoEl = document.getElementById("layer-trans-info");
-  const layerNetInfoEl = document.getElementById("layer-net-info");
-  const layerNetTtlEl = document.getElementById("layer-net-ttl");
-  const layerLinkInfoEl = document.getElementById("layer-link-info");
-
-  const netServerEl = document.getElementById("net-server");
-  const netEncEl = document.getElementById("net-enc");
-  const netLatencyEl = document.getElementById("net-latency");
 
   const hasWebCrypto = Boolean(window.crypto && window.crypto.subtle);
   const utf8Enc = new TextEncoder();
   const utf8Dec = new TextDecoder();
-
-  const CRC_TABLE = (() => {
-    const tbl = new Uint32Array(256);
-    for (let i = 0; i < 256; i++) {
-      let c = i;
-      for (let k = 0; k < 8; k++) {
-        c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-      }
-      tbl[i] = c >>> 0;
-    }
-    return tbl;
-  })();
-
-  function crc32Bytes(bytes) {
-    let crc = 0xffffffff;
-    for (let i = 0; i < bytes.length; i++) {
-      crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
-    }
-    return (crc ^ 0xffffffff) >>> 0;
-  }
-
-  function crc32(str) {
-    return crc32Bytes(utf8Enc.encode(str));
-  }
 
   let ws = null;
   let myNick = "";
@@ -94,6 +83,10 @@
   let isAdmin = false;
   let lastUsers = [];
   let inHistoryBatch = false;
+  let lastSender = null;
+  let lastDayLabel = "";
+  let unreadCount = 0;
+
   let aesKey = null;
   let encEnabled = false;
   let wantEncOnReconnect = false;
@@ -106,342 +99,210 @@
   let lastPingSentAt = null;
   let lastTypingSentAt = 0;
   const activeTypers = new Map();
-  const knownRooms = new Set(["general"]);
+  const knownRooms = new Map([["general", 0]]); // room -> unread count
 
-  function logProtocol(direction, obj) {
-    const row = document.createElement("div");
-    row.className = "proto-entry " + (direction === "OUT" ? "proto-out" : "proto-in");
+  const EMOJIS = ["😀", "😂", "👍", "❤️", "🔥", "🎉", "👋", "🔒", "🚀", "✅", "⚠️", "🙏"];
+  const SLASH_CMDS = [
+    { cmd: "/msg", desc: "Private message <user> <text>" },
+    { cmd: "/join", desc: "Join or create <room>" },
+    { cmd: "/rooms", desc: "List active rooms" },
+    { cmd: "/users", desc: "List room users" },
+    { cmd: "/enc", desc: "Toggle encryption on|off" },
+    { cmd: "/help", desc: "Show commands" },
+    { cmd: "/admin", desc: "Authenticate admin <pw>" },
+    { cmd: "/kick", desc: "Kick <user>", admin: true },
+    { cmd: "/ban", desc: "Ban <user>", admin: true },
+    { cmd: "/unban", desc: "Unban <user>", admin: true },
+    { cmd: "/announce", desc: "Global banner <text>", admin: true },
+    { cmd: "/bans", desc: "List banned users", admin: true },
+  ];
+  let slashMatches = [];
+  let slashIdx = 0;
 
-    const dirSpan = document.createElement("span");
-    dirSpan.className = "proto-dir";
-    dirSpan.textContent = direction;
-
-    const jsonSpan = document.createElement("span");
-    jsonSpan.className = "mono";
-    jsonSpan.textContent = typeof obj === "string" ? obj : JSON.stringify(obj);
-
-    row.appendChild(dirSpan);
-    row.appendChild(jsonSpan);
-    protocolLogEl.appendChild(row);
-    while (protocolLogEl.children.length > 100) {
-      protocolLogEl.removeChild(protocolLogEl.firstChild);
+  // CRC32 lookup
+  const CRC_TABLE = (() => {
+    const tbl = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      tbl[i] = c >>> 0;
     }
-    protocolLogEl.scrollTop = protocolLogEl.scrollHeight;
+    return tbl;
+  })();
+
+  function crc32Bytes(bytes) {
+    let crc = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+    return (crc ^ 0xffffffff) >>> 0;
   }
 
-  function sendWs(obj) {
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    const raw = JSON.stringify(obj);
-    logProtocol("OUT", raw);
-    ws.send(raw);
+  function crc32(str) {
+    return crc32Bytes(utf8Enc.encode(str));
   }
 
-  function b64ToBytes(b64) {
-    const bin = atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) {
-      bytes[i] = bin.charCodeAt(i);
-    }
-    return bytes;
+  function avatarColor(name) {
+    const palette = ["#6366F1", "#0EA5E9", "#10B981", "#F59E0B", "#EC4899", "#8B5CF6"];
+    let h = 0;
+    for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+    return palette[h % palette.length];
   }
 
-  function bytesToB64(bytes) {
-    let bin = "";
-    for (let i = 0; i < bytes.length; i++) {
-      bin += String.fromCharCode(bytes[i]);
-    }
-    return btoa(bin);
-  }
-
-  function pemToSpkiBuffer(pem) {
-    const clean = pem
-      .replace("-----BEGIN PUBLIC KEY-----", "")
-      .replace("-----END PUBLIC KEY-----", "")
-      .replace(/\s+/g, "");
-    return b64ToBytes(clean).buffer;
-  }
-
-  async function handleHelloKeyExchange(pubkeyPem) {
-    function waitForAck(expectedSeq, timeoutMs = 2000) {
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        if (pendingAckResolve) {
-          pendingAckResolve = null;
-          resolve(null);
-        }
-      }, timeoutMs);
-      pendingAckResolve = (ack) => {
-        clearTimeout(timer);
-        resolve(ack && ack.seq === expectedSeq ? ack : null);
-      };
-    });
-  }
-
-  async function computeSha256Hex(arrayBuf) {
-    if (!hasWebCrypto) return "";
-    const digest = await crypto.subtle.digest("SHA-256", arrayBuf);
-    return Array.from(new Uint8Array(digest))
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
-  }
-
-  sendFileBtn.addEventListener("click", async () => {
-    const file = fileInputEl.files && fileInputEl.files[0];
-    if (!file || !ws || ws.readyState !== WebSocket.OPEN) return;
-
-    const chunkSize = 8192;
-    const buf = await file.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    const totalChunks = Math.max(1, Math.ceil(bytes.length / chunkSize));
-    let ackCount = 0;
-    let retries = 0;
-    let corruptOnce = corruptChunkToggleEl.checked;
-
-    fileProgressWrapEl.hidden = false;
-    fileProgressEl.value = 0;
-    fileProgressEl.max = totalChunks;
-    let shaNote = "";
-    const sha256 = await computeSha256Hex(buf);
-    if (!sha256) {
-      shaNote = " | SHA-256 skipped (needs HTTPS/localhost)";
-    }
-
-    const startAckPromise = waitForAck(-1, 2000);
-    sendWs({
-      type: "file_start",
-      name: file.name,
-      size: bytes.length,
-      chunk_size: chunkSize,
-    });
-    const startAck = await startAckPromise;
-    if (!startAck || !startAck.ok) {
-      fileStatusEl.textContent = "Server rejected file transfer.";
-      return;
-    }
-
-    for (let seq = 0; seq < totalChunks; seq++) {
-      const slice = bytes.slice(seq * chunkSize, (seq + 1) * chunkSize);
-      const realCrc = crc32Bytes(slice);
-      const dataB64 = bytesToB64(slice);
-
-      let sentOk = false;
-      let crcStatus = "CRC OK";
-      for (let attempt = 0; attempt < 4; attempt++) {
-        let sendCrc = realCrc;
-        if (corruptOnce && seq === 0) {
-          sendCrc = (realCrc ^ 0xffffffff) >>> 0;
-          corruptOnce = false;
-          crcStatus = "CRC corrupted (retrying)";
-        }
-
-        const ackPromise = waitForAck(seq, 2000);
-        sendWs({ type: "file_chunk", seq, data: dataB64, crc: sendCrc });
-        const ack = await ackPromise;
-        if (ack && ack.ok) {
-          sentOk = true;
-          ackCount += 1;
-          crcStatus = "CRC OK";
-          break;
-        }
-        retries += 1;
-      }
-
-      fileProgressEl.value = seq + 1;
-      fileStatusEl.textContent = `chunk ${seq + 1}/${totalChunks}, ACK ${ackCount}, retries ${retries}, ${crcStatus}${shaNote}`;
-      if (!sentOk) {
-        fileStatusEl.textContent = `Transfer failed at chunk ${seq} after 3 retries.`;
-        return;
-      }
-    }
-
-    sendWs({ type: "file_end", sha256 });
-    fileInputEl.value = "";
-  });
-
-  function applyTheme(theme) {
-    const isLight = theme === "light";
-    document.documentElement.setAttribute("data-theme", isLight ? "light" : "dark");
-    themeToggleBtn.textContent = isLight ? "Dark Mode" : "Light Mode";
-    try {
-      localStorage.setItem("netchat_theme", isLight ? "light" : "dark");
-    } catch {
-      // Ignore storage errors in restricted contexts
-    }
-  }
-
-  try {
-    const savedTheme = localStorage.getItem("netchat_theme");
-    if (savedTheme === "light" || savedTheme === "dark") {
-      applyTheme(savedTheme);
-    }
-  } catch {
-    // Ignore storage errors
-  }
-
-  themeToggleBtn.addEventListener("click", () => {
-    const current = document.documentElement.getAttribute("data-theme");
-    applyTheme(current === "light" ? "dark" : "light");
-  });
-
-  if (!hasWebCrypto) {
-      encToggleEl.disabled = true;
-      encNoteEl.textContent = "Encryption needs HTTPS or localhost";
-      return;
-    }
-    try {
-      const rsaPub = await crypto.subtle.importKey(
-        "spki",
-        pemToSpkiBuffer(pubkeyPem),
-        { name: "RSA-OAEP", hash: "SHA-256" },
-        false,
-        ["encrypt"]
-      );
-      aesKey = await crypto.subtle.generateKey(
-        { name: "AES-GCM", length: 256 },
-        true,
-        ["encrypt", "decrypt"]
-      );
-      const rawAes = await crypto.subtle.exportKey("raw", aesKey);
-      const wrapped = await crypto.subtle.encrypt(
-        { name: "RSA-OAEP" },
-        rsaPub,
-        rawAes
-      );
-      sendWs({ type: "key", enc_key: bytesToB64(new Uint8Array(wrapped)) });
-    } catch {
-      encToggleEl.disabled = true;
-      encNoteEl.textContent = "Key exchange failed";
-    }
-  }
-
-  async function encryptText(plaintext) {
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const ct = await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv },
-      aesKey,
-      utf8Enc.encode(plaintext)
-    );
-    const ctBytes = new Uint8Array(ct);
-    const combined = new Uint8Array(iv.length + ctBytes.length);
-    combined.set(iv, 0);
-    combined.set(ctBytes, iv.length);
-    return bytesToB64(combined);
-  }
-
-  async function decryptText(tokenB64) {
-    const combined = b64ToBytes(tokenB64);
-    const iv = combined.slice(0, 12);
-    const ct = combined.slice(12);
-    const plainBuf = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv },
-      aesKey,
-      ct
-    );
-    return utf8Dec.decode(plainBuf);
-  }
-
-  function updateEncUi(on) {
-    encEnabled = on;
-    encToggleEl.checked = on;
-    encLockEl.textContent = on ? "🔒" : "🔓";
-    netEncEl.textContent = on ? "ON (AES-256-GCM)" : "OFF";
-  }
-
-  function showSidePanel(panelName) {
-    protocolPanelEl.hidden = panelName !== "protocol";
-    layerMapPanelEl.hidden = panelName !== "layer";
-    chatLayoutEl.classList.toggle("with-protocol", panelName !== null);
-  }
-
-  function renderLayerMap(rawMsg) {
-    showSidePanel("layer");
-    const info = layerInfo || {
-      server_ip: window.location.hostname || "127.0.0.1",
-      web_port: window.location.port || "8000",
-      tcp_port: 55555,
-      client_ip: "127.0.0.1",
-      client_port: "ephemeral",
-      protocol_ws: "WebSocket frames over HTTP",
-      ttl_note: "IPv4 packet with TTL (hop limit)",
-      link_note: "MAC addresses are not visible to the app; see arp -a and Wireshark",
-    };
-
-    layerAppProtoEl.textContent = info.protocol_ws;
-    layerAppDataEl.textContent = JSON.stringify(rawMsg);
-    layerTransInfoEl.textContent = `TCP | src port ${info.client_port} -> dst port ${info.web_port} (TCP chat port: ${info.tcp_port})`;
-    layerNetInfoEl.textContent = `IP | ${info.client_ip} -> ${info.server_ip}`;
-    layerNetTtlEl.textContent = info.ttl_note;
-    layerLinkInfoEl.textContent = info.link_note;
-  }
-
-  async function loadLayerInfo() {
-    try {
-      const res = await fetch("/api/layer-info");
-      if (!res.ok) return;
-      layerInfo = await res.json();
-      netServerEl.textContent = `${layerInfo.server_ip}:${layerInfo.web_port}`;
-    } catch {
-      netServerEl.textContent = window.location.host;
-    }
-  }
-
-  function setStatus(text, connected) {
+  function setStatus(text, state) {
     wsStatusEl.textContent = text;
-    wsStatusEl.className =
-      "ws-badge " + (connected ? "ws-connected" : "ws-reconnecting");
-    sendBtn.disabled = !connected;
-  }
-
-  function renderTypingIndicator() {
-    if (activeTypers.size === 0) {
-      typingIndicatorEl.hidden = true;
-      typingIndicatorEl.textContent = "";
-      return;
-    }
-    const names = Array.from(activeTypers.keys());
-    typingIndicatorEl.textContent =
-      names.length === 1
-        ? `${names[0]} is typing...`
-        : `${names.join(", ")} are typing...`;
-    typingIndicatorEl.hidden = false;
-  }
-
-  function showUserTyping(user) {
-    if (!user || user === myNick) return;
-    if (activeTypers.has(user)) {
-      clearTimeout(activeTypers.get(user));
-    }
-    const timer = setTimeout(() => {
-      activeTypers.delete(user);
-      renderTypingIndicator();
-    }, 3000);
-    activeTypers.set(user, timer);
-    renderTypingIndicator();
+    statusPill.className = "status-pill " + state;
+    sendBtn.disabled = state !== "connected";
   }
 
   function formatTs(ts) {
-    if (typeof ts === "number") {
-      return new Date(ts * 1000).toLocaleTimeString();
-    }
-    return new Date().toLocaleTimeString();
+    return typeof ts === "number"
+      ? new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+      : new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   }
 
-  function showJoinError(text) {
-    joinError.textContent = text;
-    joinError.hidden = false;
+  function formatDay(ts) {
+    const d = typeof ts === "number" ? new Date(ts * 1000) : new Date();
+    return d.toLocaleDateString();
+  }
+
+  function isNearBottom() {
+    return messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 48;
+  }
+
+  function showEmptyStateIfNeeded() {
+    if (messagesEl.children.length > 0) return;
+    const empty = document.createElement("div");
+    empty.className = "empty-chat";
+    empty.id = "empty-chat-state";
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("width", "40");
+    svg.setAttribute("height", "40");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.5");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z");
+    svg.appendChild(path);
+    const p = document.createElement("p");
+    p.textContent = "No messages yet in this room. Say hello!";
+    empty.append(svg, p);
+    messagesEl.appendChild(empty);
+  }
+
+  function clearEmptyState() {
+    document.getElementById("empty-chat-state")?.remove();
+    chatSkeletonsEl?.remove();
+  }
+
+  function appendDivider(labelText) {
+    clearEmptyState();
+    const div = document.createElement("div");
+    div.className = "divider-line";
+    div.textContent = labelText;
+    messagesEl.appendChild(div);
+  }
+
+  function appendMessageRow({ kind, sender, text, ts, isPrivate, isHistory, fileUrl, fileName, rawMsg }) {
+    const stick = isNearBottom();
+    clearEmptyState();
+
+    const dayLbl = formatDay(ts);
+    if (kind === "chat" && dayLbl !== lastDayLabel) {
+      lastDayLabel = dayLbl;
+      appendDivider(dayLbl);
+    }
+
+    if (kind === "system" || kind === "error") {
+      lastSender = null;
+      const pill = document.createElement("div");
+      pill.className = kind === "error" ? "msg-error-pill" : "msg-system-pill";
+      pill.textContent = text;
+      messagesEl.appendChild(pill);
+    } else {
+      const isOwn = sender === myNick || (typeof sender === "string" && sender.startsWith(`${myNick} ->`));
+      const grouped = lastSender === sender;
+      lastSender = sender;
+
+      const wrap = document.createElement("div");
+      wrap.className = "msg-wrap " + (isOwn ? "own" : "other") + (grouped ? " grouped" : "");
+
+      const avatar = document.createElement("div");
+      avatar.className = "avatar";
+      avatar.style.background = avatarColor(sender);
+      avatar.textContent = sender.slice(0, 2).toUpperCase();
+
+      const bubble = document.createElement("div");
+      bubble.className = "msg-bubble" + (isPrivate ? " private" : "") + (isHistory ? " history" : "");
+
+      const meta = document.createElement("div");
+      meta.className = "msg-meta";
+      const sName = document.createElement("strong");
+      sName.textContent = isPrivate ? `🔒 ${sender} (private)` : sender;
+      const tSpan = document.createElement("span");
+      tSpan.className = "msg-hover-time";
+      tSpan.textContent = formatTs(ts);
+      meta.append(sName, tSpan);
+
+      if (rawMsg) {
+        const traceBtn = document.createElement("button");
+        traceBtn.type = "button";
+        traceBtn.className = "btn-mini";
+        traceBtn.textContent = "Trace";
+        traceBtn.addEventListener("click", () => renderLayerMap(rawMsg));
+        meta.appendChild(traceBtn);
+      }
+
+      const body = document.createElement("div");
+      body.className = "msg-text";
+      body.textContent = text;
+      bubble.append(meta, body);
+
+      if (typeof fileUrl === "string" && fileUrl.startsWith("/files/")) {
+        const card = document.createElement("div");
+        card.className = "file-card";
+        const link = document.createElement("a");
+        link.href = fileUrl;
+        link.download = fileName || "download";
+        link.textContent = `Download ${fileName || "file"}`;
+        card.appendChild(link);
+        bubble.appendChild(card);
+      }
+
+      wrap.append(avatar, bubble);
+      messagesEl.appendChild(wrap);
+    }
+
+    if (stick || sender === myNick) {
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+      unreadCount = 0;
+      scrollLatestBtn.hidden = true;
+    } else {
+      unreadCount += 1;
+      scrollLatestBtn.textContent = `Scroll to latest (${unreadCount})`;
+      scrollLatestBtn.hidden = false;
+    }
   }
 
   function renderRooms() {
+    const q = roomSearchEl.value.trim().toLowerCase();
     roomListEl.replaceChildren();
-    for (const room of Array.from(knownRooms).sort()) {
+    for (const room of Array.from(knownRooms.keys()).sort()) {
+      if (q && !room.toLowerCase().includes(q)) continue;
       const li = document.createElement("li");
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "sidebar-item" + (room === currentRoom ? " active" : "");
-      btn.textContent = `#${room}`;
-      btn.addEventListener("click", () => {
-        switchRoom(room);
-      });
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = `#${room}`;
+      btn.appendChild(nameSpan);
+      const unread = knownRooms.get(room) || 0;
+      if (unread > 0 && room !== currentRoom) {
+        const badge = document.createElement("span");
+        badge.className = "pill";
+        badge.textContent = String(unread);
+        btn.appendChild(badge);
+      }
+      btn.addEventListener("click", () => switchRoom(room));
       li.appendChild(btn);
       roomListEl.appendChild(li);
     }
@@ -458,7 +319,16 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "sidebar-item";
-      btn.textContent = user === myNick ? `${user} (you)` : user;
+      const left = document.createElement("span");
+      left.style.display = "inline-flex";
+      left.style.alignItems = "center";
+      left.style.gap = "8px";
+      const dot = document.createElement("span");
+      dot.className = "presence-dot";
+      const nm = document.createElement("span");
+      nm.textContent = user === myNick ? `${user} (you)` : user;
+      left.append(dot, nm);
+      btn.appendChild(left);
       btn.addEventListener("click", () => {
         messageInput.value = `/msg ${user} `;
         messageInput.focus();
@@ -467,123 +337,181 @@
       li.appendChild(btn);
 
       if (isAdmin && user !== myNick) {
+        const actions = document.createElement("div");
+        actions.className = "user-actions";
+
         const kickBtn = document.createElement("button");
         kickBtn.type = "button";
         kickBtn.className = "btn-mini btn-warn";
         kickBtn.textContent = "Kick";
-        kickBtn.addEventListener("click", () => {
-          if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: "cmd", name: "kick", target: user }));
-          }
+        kickBtn.addEventListener("click", async () => {
+          const ok = await confirmModal({
+            title: `Kick ${user}?`,
+            body: `${user} will be disconnected from the room.`,
+            confirmText: "Kick",
+            danger: true,
+          });
+          if (ok) sendWs({ type: "cmd", name: "kick", target: user });
         });
 
         const banBtn = document.createElement("button");
         banBtn.type = "button";
         banBtn.className = "btn-mini btn-danger";
         banBtn.textContent = "Ban";
-        banBtn.addEventListener("click", () => {
-          if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: "cmd", name: "ban", target: user }));
-          }
+        banBtn.addEventListener("click", async () => {
+          const ok = await confirmModal({
+            title: `Ban ${user}?`,
+            body: `${user} will be kicked and blocked from rejoining.`,
+            confirmText: "Ban",
+            danger: true,
+          });
+          if (ok) sendWs({ type: "cmd", name: "ban", target: user });
         });
 
-        li.appendChild(kickBtn);
-        li.appendChild(banBtn);
+        actions.append(kickBtn, banBtn);
+        li.appendChild(actions);
       }
 
       userListEl.appendChild(li);
     }
   }
 
-  function appendHistoryDivider(labelText) {
-    const atBottom =
-      messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 40;
-    const div = document.createElement("div");
-    div.className = "history-divider";
-    div.textContent = labelText;
-    messagesEl.appendChild(div);
-    if (atBottom) {
-      messagesEl.scrollTop = messagesEl.scrollHeight;
+  function logProtocol(direction, obj) {
+    const row = document.createElement("div");
+    row.className = "proto-entry " + (direction === "OUT" ? "proto-out" : "proto-in");
+    const span = document.createElement("span");
+    span.className = "mono";
+    span.textContent = `${direction}: ${typeof obj === "string" ? obj : JSON.stringify(obj)}`;
+    row.appendChild(span);
+    protocolLogEl.appendChild(row);
+    while (protocolLogEl.children.length > 100) protocolLogEl.removeChild(protocolLogEl.firstChild);
+    protocolLogEl.scrollTop = protocolLogEl.scrollHeight;
+  }
+
+  function sendWs(obj) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const raw = JSON.stringify(obj);
+    logProtocol("OUT", raw);
+    ws.send(raw);
+  }
+
+  function b64ToBytes(b64) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+
+  function bytesToB64(bytes) {
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  async function handleHelloKeyExchange(pubkeyPem) {
+    if (!hasWebCrypto) {
+      encToggleEl.disabled = true;
+      encNoteEl.textContent = "Encryption needs HTTPS or localhost";
+      return;
+    }
+    try {
+      const clean = pubkeyPem.replace("-----BEGIN PUBLIC KEY-----", "").replace("-----END PUBLIC KEY-----", "").replace(/\s+/g, "");
+      const rsaPub = await crypto.subtle.importKey("spki", b64ToBytes(clean).buffer, { name: "RSA-OAEP", hash: "SHA-256" }, false, ["encrypt"]);
+      aesKey = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+      const rawAes = await crypto.subtle.exportKey("raw", aesKey);
+      const wrapped = await crypto.subtle.encrypt({ name: "RSA-OAEP" }, rsaPub, rawAes);
+      sendWs({ type: "key", enc_key: bytesToB64(new Uint8Array(wrapped)) });
+    } catch {
+      encToggleEl.disabled = true;
+      encNoteEl.textContent = "Key exchange failed";
     }
   }
 
-  function appendMessageRow({ kind, sender, text, ts, isPrivate, isAnnouncement, isHistory, fileUrl, fileName, rawMsg }) {
-    const atBottom =
-      messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 40;
-    const row = document.createElement("div");
-    if (kind === "system") {
-      row.className = "msg-row msg-system";
-      row.textContent = text;
-    } else if (kind === "error") {
-      row.className = "msg-row msg-error";
-      row.textContent = text;
-    } else if (isAnnouncement) {
-      row.className = "msg-row msg-announcement";
-      const label = document.createElement("div");
-      label.className = "msg-meta";
-      label.textContent = `ANNOUNCEMENT (${formatTs(ts)})`;
-      const body = document.createElement("div");
-      body.className = "msg-text";
-      body.textContent = text;
-      row.appendChild(label);
-      row.appendChild(body);
-    } else {
-      const isOwn = sender === myNick;
-      row.className =
-        "msg-row " +
-        (isOwn ? "msg-own" : "msg-other") +
-        (isPrivate ? " msg-private" : "") +
-        (isHistory ? " msg-history" : "");
+  async function encryptText(plaintext) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, utf8Enc.encode(plaintext));
+    const ctBytes = new Uint8Array(ct);
+    const combined = new Uint8Array(iv.length + ctBytes.length);
+    combined.set(iv, 0);
+    combined.set(ctBytes, iv.length);
+    return bytesToB64(combined);
+  }
 
-      const meta = document.createElement("div");
-      meta.className = "msg-meta";
+  async function decryptText(tokenB64) {
+    const combined = b64ToBytes(tokenB64);
+    const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv: combined.slice(0, 12) }, aesKey, combined.slice(12));
+    return utf8Dec.decode(plainBuf);
+  }
 
-      const senderSpan = document.createElement("span");
-      senderSpan.className = "msg-sender";
-      senderSpan.textContent = isPrivate ? `${sender} (private)` : sender;
+  function updateEncUi(on) {
+    encEnabled = on;
+    encToggleEl.checked = on;
+    encLockEl.textContent = on ? "🔒" : "🔓";
+    topLockIcon.hidden = !on;
+  }
 
-      const timeSpan = document.createElement("span");
-      timeSpan.textContent = formatTs(ts);
+  function showSidePanel(name) {
+    protocolPanelEl.hidden = name !== "protocol";
+    layerMapPanelEl.hidden = name !== "layer";
+    workspaceEl.classList.toggle("with-side", name !== null);
+  }
 
-      meta.appendChild(senderSpan);
-      meta.appendChild(timeSpan);
+  function renderLayerMap(rawMsg) {
+    showSidePanel("layer");
+    const info = layerInfo || {
+      server_ip: window.location.hostname || "127.0.0.1",
+      web_port: window.location.port || "8000",
+      tcp_port: 55555,
+      client_ip: "127.0.0.1",
+      client_port: "ephemeral",
+      protocol_ws: "WebSocket frames over HTTP",
+      ttl_note: "IPv4 packet with TTL",
+      link_note: "MAC addresses are not visible to the app; see arp -a and Wireshark",
+    };
+    document.getElementById("layer-app-proto").textContent = info.protocol_ws;
+    document.getElementById("layer-app-data").textContent = JSON.stringify(rawMsg);
+    document.getElementById("layer-trans-info").textContent = `TCP | ${info.client_port} -> ${info.web_port} (TCP: ${info.tcp_port})`;
+    document.getElementById("layer-net-info").textContent = `IP | ${info.client_ip} -> ${info.server_ip}`;
+    document.getElementById("layer-net-ttl").textContent = info.ttl_note;
+    document.getElementById("layer-link-info").textContent = info.link_note;
+  }
 
-      if (rawMsg) {
-        const traceBtn = document.createElement("button");
-        traceBtn.type = "button";
-        traceBtn.className = "btn-mini trace-btn";
-        traceBtn.textContent = "Trace";
-        traceBtn.addEventListener("click", () => renderLayerMap(rawMsg));
-        meta.appendChild(traceBtn);
-      }
-
-      const body = document.createElement("div");
-      body.className = "msg-text";
-      body.textContent = text;
-
-      row.appendChild(meta);
-      row.appendChild(body);
-
-      if (typeof fileUrl === "string" && fileUrl.startsWith("/files/")) {
-        const link = document.createElement("a");
-        link.className = "file-download-link";
-        link.href = fileUrl;
-        link.download = fileName || "download";
-        link.textContent = `Download ${fileName || "file"}`;
-        row.appendChild(link);
-      }
+  async function loadLayerInfo() {
+    try {
+      const res = await fetch("/api/layer-info");
+      if (res.ok) layerInfo = await res.json();
+    } catch {
+      // Optional
     }
+  }
 
-    messagesEl.appendChild(row);
-    if (atBottom || sender === myNick) {
-      messagesEl.scrollTop = messagesEl.scrollHeight;
+  function showUserTyping(user) {
+    if (!user || user === myNick) return;
+    if (activeTypers.has(user)) clearTimeout(activeTypers.get(user));
+    activeTypers.set(
+      user,
+      setTimeout(() => {
+        activeTypers.delete(user);
+        renderTyping();
+      }, 3000)
+    );
+    renderTyping();
+  }
+
+  function renderTyping() {
+    if (activeTypers.size === 0) {
+      typingBar.hidden = true;
+      return;
     }
+    const names = Array.from(activeTypers.keys());
+    typingTextEl.textContent = names.length === 1 ? `${names[0]} is typing...` : `${names.join(", ")} are typing...`;
+    typingBar.hidden = false;
   }
 
   function switchRoom(roomName) {
     const clean = roomName.trim();
     if (!clean || !ws || ws.readyState !== WebSocket.OPEN) return;
-    knownRooms.add(clean);
+    knownRooms.set(clean, 0);
     sendWs({ type: "join", room: clean });
     chatSidebar.classList.remove("open");
   }
@@ -593,24 +521,21 @@
       sendWs({ type: "pong", id: msg.id });
       return;
     }
-
     if (msg.type === "pong") {
       if (lastPingSentAt !== null) {
-        netLatencyEl.textContent = `${Date.now() - lastPingSentAt} ms`;
+        netLatencyEl.textContent = `${Date.now() - lastPingSentAt}ms`;
         lastPingSentAt = null;
       }
       return;
     }
-
     if (msg.type === "hello" && typeof msg.pubkey === "string") {
       await handleHelloKeyExchange(msg.pubkey);
       return;
     }
-
     if (msg.type === "key") {
       if (msg.ok && hasWebCrypto) {
         encToggleEl.disabled = false;
-        encNoteEl.textContent = "AES-256-GCM key ready";
+        encNoteEl.textContent = "AES-256-GCM ready";
         if (wantEncOnReconnect) {
           wantEncOnReconnect = false;
           sendWs({ type: "cmd", name: "encryption", target: "on" });
@@ -618,14 +543,10 @@
       }
       return;
     }
-
     if (msg.type === "cmd" && msg.name === "typing") {
-      if (!msg.target || msg.target === currentRoom) {
-        showUserTyping(msg.user);
-      }
+      if (!msg.target || msg.target === currentRoom) showUserTyping(msg.user);
       return;
     }
-
     if (msg.type === "file_ack") {
       if (pendingAckResolve) {
         const resolve = pendingAckResolve;
@@ -634,19 +555,18 @@
       }
       return;
     }
-
     if (msg.type === "error") {
       const errText = msg.text || "Error";
-      if (
-        errText.includes("kicked by admin") ||
-        errText.includes("banned by admin") ||
-        errText.includes("Invalid admin password")
-      ) {
+      if (errText.includes("kicked by admin") || errText.includes("banned by admin") || errText.includes("Invalid admin password")) {
         preventReconnect = true;
       }
       if (!joined) {
-        showJoinError(errText);
+        joinBtn.disabled = false;
+        joinBtn.textContent = "Join Chat";
+        joinError.textContent = errText;
+        joinError.hidden = false;
       } else {
+        toast(errText, "error");
         appendMessageRow({ kind: "error", text: errText });
       }
       return;
@@ -654,21 +574,24 @@
 
     if (!joined && (msg.type === "join" || msg.type === "users")) {
       joined = true;
+      joinBtn.disabled = false;
+      joinBtn.textContent = "Join Chat";
       joinScreen.hidden = true;
       chatScreen.hidden = false;
-      meLabel.textContent = `Signed in as ${myNick}`;
+      meLabel.textContent = `@${myNick}`;
       renderRooms();
+      showEmptyStateIfNeeded();
       messageInput.focus();
-      if (currentRoom !== "general") {
-        sendWs({ type: "join", room: currentRoom });
-      }
+      toast(`Joined #${currentRoom}`, "success");
+      if (currentRoom !== "general") sendWs({ type: "join", room: currentRoom });
     }
 
     if (msg.type === "users") {
       if (msg.room) {
         currentRoom = msg.room;
-        knownRooms.add(currentRoom);
+        knownRooms.set(currentRoom, 0);
         roomTitle.textContent = `#${currentRoom}`;
+        messageInput.placeholder = `Message #${currentRoom} or type / for commands...`;
         renderRooms();
       }
       renderUsers(Array.isArray(msg.users) ? msg.users : []);
@@ -678,22 +601,16 @@
     if (msg.type === "join") {
       if (msg.user === myNick && msg.room) {
         currentRoom = msg.room;
-        knownRooms.add(currentRoom);
+        knownRooms.set(currentRoom, 0);
         roomTitle.textContent = `#${currentRoom}`;
         renderRooms();
       }
-      appendMessageRow({
-        kind: "system",
-        text: `${msg.user} joined #${msg.room || currentRoom} (${formatTs(msg.ts)})`,
-      });
+      appendMessageRow({ kind: "system", text: `${msg.user} joined #${msg.room || currentRoom}`, ts: msg.ts });
       return;
     }
 
     if (msg.type === "leave") {
-      appendMessageRow({
-        kind: "system",
-        text: `${msg.user} left #${msg.room || currentRoom} (${formatTs(msg.ts)})`,
-      });
+      appendMessageRow({ kind: "system", text: `${msg.user} left #${msg.room || currentRoom}`, ts: msg.ts });
       return;
     }
 
@@ -702,10 +619,10 @@
         isAdmin = true;
         adminBadge.hidden = false;
         renderUsers(lastUsers);
+        toast("Authenticated as admin", "success");
       }
-      if (typeof msg.encryption === "boolean") {
-        updateEncUi(msg.encryption);
-      }
+      if (typeof msg.encryption === "boolean") updateEncUi(msg.encryption);
+
       let displayText = msg.text || "";
       if (msg.enc === true && aesKey) {
         try {
@@ -715,34 +632,27 @@
         }
       }
       if (typeof msg.crc === "number" && msg.crc !== crc32(displayText)) {
-        appendMessageRow({
-          kind: "error",
-          text: `CRC32 mismatch on message from ${msg.from || "server"}`,
-        });
+        appendMessageRow({ kind: "error", text: `CRC32 mismatch from ${msg.from || "server"}` });
       }
       if (msg.announcement === true) {
-        appendMessageRow({
-          kind: "chat",
-          text: displayText,
-          ts: msg.ts,
-          isAnnouncement: true,
-        });
+        announcementText.textContent = displayText;
+        announcementBanner.hidden = false;
         return;
       }
+
       const isHistory = Boolean(msg.history);
       if (isHistory && !inHistoryBatch) {
         inHistoryBatch = true;
-        appendHistoryDivider("earlier messages");
+        appendDivider("earlier messages");
       } else if (!isHistory && inHistoryBatch) {
         inHistoryBatch = false;
       }
+
       const sender = msg.from || "?";
-      const label = msg.private && msg.to && sender === myNick
-        ? `${sender} -> ${msg.to}`
-        : sender;
+      const label = msg.private && msg.to && sender === myNick ? `${sender} -> ${msg.to}` : sender;
       appendMessageRow({
         kind: "chat",
-        sender: msg.enc ? `🔒 ${label}` : label,
+        sender: label,
         text: displayText,
         ts: msg.ts,
         isPrivate: Boolean(msg.private),
@@ -755,35 +665,29 @@
   }
 
   function connectAndJoin(nick, isReconnect = false) {
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
-    if (pingTimer) {
-      clearInterval(pingTimer);
-      pingTimer = null;
-    }
-    if (ws) {
-      ws.close();
-    }
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (pingTimer) clearInterval(pingTimer);
+    if (ws) ws.close();
+
     myNick = nick;
     if (!isReconnect) {
       joined = false;
       preventReconnect = false;
       reconnectAttempt = 0;
       joinError.hidden = true;
+      joinBtn.disabled = true;
+      joinBtn.textContent = "Connecting...";
     }
     aesKey = null;
     inHistoryBatch = false;
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const url = `${protocol}//${window.location.host}/ws`;
-    setStatus(isReconnect ? "Reconnecting..." : "Connecting...", false);
-    ws = new WebSocket(url);
+    setStatus(isReconnect ? "Reconnecting..." : "Connecting...", "");
+    ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
 
     ws.addEventListener("open", () => {
       reconnectAttempt = 0;
-      setStatus("Connected", true);
+      setStatus("Connected", "connected");
       loadLayerInfo();
       sendWs({ type: "join", user: myNick });
       pingTimer = setInterval(() => {
@@ -797,66 +701,140 @@
     ws.addEventListener("message", (ev) => {
       logProtocol("IN", ev.data);
       try {
-        const msg = JSON.parse(ev.data);
-        handleServerMessage(msg);
+        handleServerMessage(JSON.parse(ev.data));
       } catch {
-        // Ignore malformed server payloads
+        // Ignore
       }
     });
 
     ws.addEventListener("close", () => {
-      if (pingTimer) {
-        clearInterval(pingTimer);
-        pingTimer = null;
-      }
+      if (pingTimer) clearInterval(pingTimer);
       if (encEnabled) {
         wantEncOnReconnect = true;
         updateEncUi(false);
       }
       if (joined && !preventReconnect) {
-        const delayMs = Math.min(15000, 1000 * (2 ** reconnectAttempt));
+        const delayMs = Math.min(15000, 1000 * 2 ** reconnectAttempt);
         reconnectAttempt += 1;
-        setStatus(`Reconnecting... (${Math.round(delayMs / 1000)}s)`, false);
-        reconnectTimer = setTimeout(() => {
-          connectAndJoin(myNick, true);
-        }, delayMs);
+        setStatus(`Reconnecting (${Math.round(delayMs / 1000)}s)...`, "disconnected");
+        reconnectTimer = setTimeout(() => connectAndJoin(myNick, true), delayMs);
       } else {
-        setStatus("Disconnected", false);
-        if (joined && preventReconnect) {
-          appendMessageRow({
-            kind: "system",
-            text: "Disconnected by server.",
-          });
-        }
+        setStatus("Disconnected", "disconnected");
       }
     });
 
     ws.addEventListener("error", () => {
-      setStatus("Disconnected", false);
+      setStatus("Disconnected", "disconnected");
       if (!joined) {
-        showJoinError("Could not connect to chat server. Please try again.");
+        joinBtn.disabled = false;
+        joinBtn.textContent = "Join Chat";
+        joinError.textContent = "Could not connect to server.";
+        joinError.hidden = false;
       }
     });
   }
 
+  // Live join validation
+  nicknameInput.addEventListener("input", () => {
+    const val = nicknameInput.value.trim();
+    if (!val) {
+      joinLiveHint.hidden = true;
+      return;
+    }
+    if (val.length > 20 || /\s/.test(val)) {
+      joinLiveHint.textContent = "1–20 characters with no spaces.";
+      joinLiveHint.hidden = false;
+    } else {
+      joinLiveHint.hidden = true;
+    }
+  });
+
   joinForm.addEventListener("submit", (e) => {
     e.preventDefault();
     const nick = nicknameInput.value.trim();
-    if (!nick) {
-      showJoinError("Please enter a nickname.");
-      return;
-    }
-    if (nick.length > 20 || /\s/.test(nick)) {
-      showJoinError("Nickname must be 1-20 characters with no spaces.");
+    if (!nick || nick.length > 20 || /\s/.test(nick)) {
+      joinError.textContent = "Nickname must be 1–20 characters with no spaces.";
+      joinError.hidden = false;
       return;
     }
     connectAndJoin(nick);
   });
 
-  function updateCharCounter() {
-    const maxLen = messageInput.maxLength > 0 ? messageInput.maxLength : 500;
-    charCounterEl.textContent = `${messageInput.value.length}/${maxLen}`;
+  // Auto-growing textarea + Enter to send + Slash autocomplete
+  function updateComposer() {
+    messageInput.style.height = "auto";
+    messageInput.style.height = Math.min(120, messageInput.scrollHeight) + "px";
+    charCounterEl.textContent = `${messageInput.value.length}/${messageInput.maxLength}`;
+
+    const val = messageInput.value;
+    if (val.startsWith("/") && !val.includes(" ")) {
+      slashMatches = SLASH_CMDS.filter((c) => (!c.admin || isAdmin) && c.cmd.startsWith(val.toLowerCase()));
+      if (slashMatches.length > 0) {
+        slashIdx = 0;
+        renderSlashPopup();
+        return;
+      }
+    }
+    slashPopupEl.hidden = true;
   }
+
+  function renderSlashPopup() {
+    slashPopupEl.replaceChildren();
+    slashMatches.forEach((item, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "slash-item" + (idx === slashIdx ? " active" : "");
+      const cSpan = document.createElement("strong");
+      cSpan.textContent = item.cmd;
+      const dSpan = document.createElement("span");
+      dSpan.className = "muted";
+      dSpan.textContent = item.desc;
+      btn.append(cSpan, dSpan);
+      btn.addEventListener("click", () => {
+        messageInput.value = item.cmd + " ";
+        slashPopupEl.hidden = true;
+        messageInput.focus();
+      });
+      slashPopupEl.appendChild(btn);
+    });
+    slashPopupEl.hidden = false;
+  }
+
+  messageInput.addEventListener("keydown", (e) => {
+    if (!slashPopupEl.hidden) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        slashIdx = (slashIdx + 1) % slashMatches.length;
+        renderSlashPopup();
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        slashIdx = (slashIdx - 1 + slashMatches.length) % slashMatches.length;
+        renderSlashPopup();
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && slashMatches[slashIdx])) {
+        e.preventDefault();
+        messageInput.value = slashMatches[slashIdx].cmd + " ";
+        slashPopupEl.hidden = true;
+        return;
+      }
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      messageForm.requestSubmit();
+    }
+  });
+
+  messageInput.addEventListener("input", () => {
+    updateComposer();
+    const now = Date.now();
+    if (now - lastTypingSentAt < 2000 || !messageInput.value.trim()) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    lastTypingSentAt = now;
+    sendWs({ type: "cmd", name: "typing", target: currentRoom });
+  });
 
   messageForm.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -874,205 +852,174 @@
       sendWs({ type: "chat", text, crc: crc32(text) });
     }
     messageInput.value = "";
-    updateCharCounter();
+    slashPopupEl.hidden = true;
+    updateComposer();
   });
 
-  demoToggleEl.addEventListener("change", () => {
-    demoControlsEl.hidden = !demoToggleEl.checked;
+  // Emoji picker
+  EMOJIS.forEach((em) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "emoji-btn";
+    b.textContent = em;
+    b.addEventListener("click", () => {
+      messageInput.value += em;
+      emojiPopupEl.hidden = true;
+      updateComposer();
+      messageInput.focus();
+    });
+    emojiPopupEl.appendChild(b);
+  });
+  emojiBtn.addEventListener("click", () => {
+    emojiPopupEl.hidden = !emojiPopupEl.hidden;
   });
 
+  // Scroll to latest
+  scrollLatestBtn.addEventListener("click", () => {
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+    unreadCount = 0;
+    scrollLatestBtn.hidden = true;
+  });
+
+  // Rooms & sidebar
+  roomSearchEl.addEventListener("input", renderRooms);
+  roomForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const r = roomInput.value.trim();
+    if (r) switchRoom(r);
+    roomInput.value = "";
+  });
+  sidebarToggle.addEventListener("click", () => chatSidebar.classList.toggle("open"));
+  announcementClose.addEventListener("click", () => (announcementBanner.hidden = true));
+
+  // Encryption & Demo tools
+  encToggleEl.addEventListener("change", () => {
+    sendWs({ type: "cmd", name: "encryption", target: encToggleEl.checked ? "on" : "off" });
+  });
+  demoToggleEl.addEventListener("change", () => (demoControlsEl.hidden = !demoToggleEl.checked));
   demoCorruptBtn.addEventListener("click", async () => {
     const sample = "Demo corrupted message";
     const badCrc = (crc32(sample) ^ 0xffffffff) >>> 0;
     if (encEnabled && aesKey) {
-      const token = await encryptText(sample);
-      sendWs({ type: "chat", text: token, enc: true, crc: badCrc });
+      sendWs({ type: "chat", text: await encryptText(sample), enc: true, crc: badCrc });
     } else {
       sendWs({ type: "chat", text: sample, crc: badCrc });
     }
   });
-
   demoSpamBtn.addEventListener("click", async () => {
     for (let i = 1; i <= 30; i++) {
-      const msg = `Spam test #${i}`;
+      const msg = `Spam #${i}`;
       const crc = crc32(msg);
       if (encEnabled && aesKey) {
-        const token = await encryptText(msg);
-        sendWs({ type: "chat", text: token, enc: true, crc });
+        sendWs({ type: "chat", text: await encryptText(msg), enc: true, crc });
       } else {
         sendWs({ type: "chat", text: msg, crc });
       }
     }
   });
 
-  messageInput.addEventListener("input", () => {
-    updateCharCounter();
-    const now = Date.now();
-    if (now - lastTypingSentAt < 2000) return;
-    if (!messageInput.value.trim()) return;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    lastTypingSentAt = now;
-    sendWs({ type: "cmd", name: "typing", target: currentRoom });
-  });
-
-  encToggleEl.addEventListener("change", () => {
-    const mode = encToggleEl.checked ? "on" : "off";
-    sendWs({ type: "cmd", name: "encryption", target: mode });
-  });
-
-  protocolToggleBtn.addEventListener("click", () => {
-    const show = protocolPanelEl.hidden;
-    showSidePanel(show ? "protocol" : null);
-  });
-
-  layerMapToggleBtn.addEventListener("click", () => {
-    const show = layerMapPanelEl.hidden;
-    showSidePanel(show ? "layer" : null);
-  });
-
-  layerMapCloseBtn.addEventListener("click", () => {
-    showSidePanel(null);
-  });
-
-  protocolClearBtn.addEventListener("click", () => {
-    protocolLogEl.replaceChildren();
-  });
-
-  function waitForAck(expectedSeq, timeoutMs = 2000) {
+  // File upload + Drag & Drop
+  function waitForAck(seq, timeoutMs = 2000) {
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
+      const t = setTimeout(() => {
         if (pendingAckResolve) {
           pendingAckResolve = null;
           resolve(null);
         }
       }, timeoutMs);
       pendingAckResolve = (ack) => {
-        clearTimeout(timer);
-        resolve(ack && ack.seq === expectedSeq ? ack : null);
+        clearTimeout(t);
+        resolve(ack && ack.seq === seq ? ack : null);
       };
     });
   }
 
-  async function computeSha256Hex(arrayBuf) {
-    if (!hasWebCrypto) return "";
-    const digest = await crypto.subtle.digest("SHA-256", arrayBuf);
-    return Array.from(new Uint8Array(digest))
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
-  }
-
-  sendFileBtn.addEventListener("click", async () => {
-    const file = fileInputEl.files && fileInputEl.files[0];
+  async function uploadFile(file) {
     if (!file || !ws || ws.readyState !== WebSocket.OPEN) return;
-
     const chunkSize = 8192;
     const buf = await file.arrayBuffer();
     const bytes = new Uint8Array(buf);
-    const totalChunks = Math.max(1, Math.ceil(bytes.length / chunkSize));
-    let ackCount = 0;
+    const total = Math.max(1, Math.ceil(bytes.length / chunkSize));
+    let acks = 0;
     let retries = 0;
     let corruptOnce = corruptChunkToggleEl.checked;
 
     fileProgressWrapEl.hidden = false;
-    fileProgressEl.value = 0;
-    fileProgressEl.max = totalChunks;
-    let shaNote = "";
-    const sha256 = await computeSha256Hex(buf);
-    if (!sha256) {
-      shaNote = " | SHA-256 skipped (needs HTTPS/localhost)";
+    const circumference = 94.2;
+    let sha256 = "";
+    if (hasWebCrypto) {
+      const digest = await crypto.subtle.digest("SHA-256", buf);
+      sha256 = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
     }
 
-    const startAckPromise = waitForAck(-1, 2000);
-    sendWs({
-      type: "file_start",
-      name: file.name,
-      size: bytes.length,
-      chunk_size: chunkSize,
-    });
-    const startAck = await startAckPromise;
+    const startP = waitForAck(-1, 2000);
+    sendWs({ type: "file_start", name: file.name, size: bytes.length, chunk_size: chunkSize });
+    const startAck = await startP;
     if (!startAck || !startAck.ok) {
-      fileStatusEl.textContent = "Server rejected file transfer.";
+      fileStatusEl.textContent = "Rejected file transfer";
       return;
     }
 
-    for (let seq = 0; seq < totalChunks; seq++) {
+    for (let seq = 0; seq < total; seq++) {
       const slice = bytes.slice(seq * chunkSize, (seq + 1) * chunkSize);
       const realCrc = crc32Bytes(slice);
-      const dataB64 = bytesToB64(slice);
-
-      let sentOk = false;
-      let crcStatus = "CRC OK";
+      const b64 = bytesToB64(slice);
+      let ok = false;
       for (let attempt = 0; attempt < 4; attempt++) {
-        let sendCrc = realCrc;
-        if (corruptOnce && seq === 0) {
-          sendCrc = (realCrc ^ 0xffffffff) >>> 0;
-          corruptOnce = false;
-          crcStatus = "CRC corrupted (retrying)";
-        }
-
-        const ackPromise = waitForAck(seq, 2000);
-        sendWs({ type: "file_chunk", seq, data: dataB64, crc: sendCrc });
-        const ack = await ackPromise;
+        const sendCrc = corruptOnce && seq === 0 ? (corruptOnce = false, (realCrc ^ 0xffffffff) >>> 0) : realCrc;
+        const p = waitForAck(seq, 2000);
+        sendWs({ type: "file_chunk", seq, data: b64, crc: sendCrc });
+        const ack = await p;
         if (ack && ack.ok) {
-          sentOk = true;
-          ackCount += 1;
-          crcStatus = "CRC OK";
+          ok = true;
+          acks += 1;
           break;
         }
         retries += 1;
       }
-
-      fileProgressEl.value = seq + 1;
-      fileStatusEl.textContent = `chunk ${seq + 1}/${totalChunks}, ACK ${ackCount}, retries ${retries}, ${crcStatus}${shaNote}`;
-      if (!sentOk) {
-        fileStatusEl.textContent = `Transfer failed at chunk ${seq} after 3 retries.`;
+      fileRingEl.style.strokeDashoffset = String(circumference * (1 - (seq + 1) / total));
+      fileStatusEl.textContent = `${file.name}: chunk ${seq + 1}/${total}, ACK ${acks}, retries ${retries}`;
+      if (!ok) {
+        toast("File transfer failed", "error");
         return;
       }
     }
-
     sendWs({ type: "file_end", sha256 });
+    toast(`Uploaded ${file.name}`, "success");
+    setTimeout(() => (fileProgressWrapEl.hidden = true), 2500);
+  }
+
+  attachBtn.addEventListener("click", () => fileInputEl.click());
+  fileInputEl.addEventListener("change", () => {
+    if (fileInputEl.files && fileInputEl.files[0]) uploadFile(fileInputEl.files[0]);
     fileInputEl.value = "";
   });
 
-  function applyTheme(theme) {
-    const isLight = theme === "light";
-    document.documentElement.setAttribute("data-theme", isLight ? "light" : "dark");
-    themeToggleBtn.textContent = isLight ? "Dark Mode" : "Light Mode";
-    try {
-      localStorage.setItem("netchat_theme", isLight ? "light" : "dark");
-    } catch {
-      // Ignore storage errors in restricted contexts
-    }
-  }
-
-  try {
-    const savedTheme = localStorage.getItem("netchat_theme");
-    if (savedTheme === "light" || savedTheme === "dark") {
-      applyTheme(savedTheme);
-    }
-  } catch {
-    // Ignore storage errors
-  }
-
-  themeToggleBtn.addEventListener("click", () => {
-    const current = document.documentElement.getAttribute("data-theme");
-    applyTheme(current === "light" ? "dark" : "light");
+  dropZoneEl.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dropOverlayEl.hidden = false;
   });
+  dropZoneEl.addEventListener("dragleave", () => (dropOverlayEl.hidden = true));
+  dropZoneEl.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dropOverlayEl.hidden = true;
+    if (e.dataTransfer?.files?.[0]) uploadFile(e.dataTransfer.files[0]);
+  });
+
+  protocolToggleBtn.addEventListener("click", () => showSidePanel(protocolPanelEl.hidden ? "protocol" : null));
+  layerMapToggleBtn.addEventListener("click", () => showSidePanel(layerMapPanelEl.hidden ? "layer" : null));
+  layerMapCloseBtn.addEventListener("click", () => showSidePanel(null));
+  protocolClearBtn.addEventListener("click", () => protocolLogEl.replaceChildren());
+  takeTourBtn.addEventListener("click", () => startGuidedTour(true));
 
   if (!hasWebCrypto) {
     encToggleEl.disabled = true;
     encNoteEl.textContent = "Encryption needs HTTPS or localhost";
   }
 
-  roomForm.addEventListener("submit", (e) => {
-    e.preventDefault();
-    const room = roomInput.value.trim();
-    if (!room) return;
-    switchRoom(room);
-    roomInput.value = "";
-  });
-
-  sidebarToggle.addEventListener("click", () => {
-    chatSidebar.classList.toggle("open");
-  });
+  initAppShell([
+    { label: "Toggle AES-GCM Encryption", hint: "Crypto", action: () => !encToggleEl.disabled && encToggleEl.click() },
+    { label: "Toggle Protocol Viewer", hint: "Debug", action: () => protocolToggleBtn.click() },
+    { label: "Toggle Layer Map", hint: "TCP/IP", action: () => layerMapToggleBtn.click() },
+  ]);
 })();
