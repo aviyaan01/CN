@@ -112,6 +112,7 @@ class ChatHub:
                 client,
                 {
                     "type": "chat",
+                    "id": row["id"],
                     "from": row["sender"],
                     "room": row["room"],
                     "text": row["text"],
@@ -145,10 +146,18 @@ class ChatHub:
             reason = ban["reason"] or "No reason given"
             raise ValueError(f"Nickname '{client.nickname}' is banned ({reason}; until {until_str}).")
 
+        target_room = client.room or DEFAULT_ROOM
+        meta = db.ensure_room_meta(target_room, client.nickname)
+
         with self._lock:
             if client.nickname in self._clients:
                 raise ValueError(f"Nickname '{client.nickname}' is already taken.")
-            client.room = client.room or DEFAULT_ROOM
+            if meta["locked"] and not client.is_admin:
+                raise ValueError(f"Room #{target_room} is locked.")
+            current_members = self._rooms.get(target_room, set())
+            if meta["max_users"] > 0 and len(current_members) >= meta["max_users"] and not client.is_admin:
+                raise ValueError(f"Room #{target_room} is full.")
+            client.room = target_room
             self._clients[client.nickname] = client
             self._rooms.setdefault(client.room, set()).add(client.nickname)
             room = client.room
@@ -165,6 +174,7 @@ class ChatHub:
             self._send_safe(target, join_msg)
             self._send_safe(target, users_msg)
         self._send_safe(client, {"type": "hello", "pubkey": get_public_pem()})
+        self._send_safe(client, {"type": "cmd", "name": "room_updated", "room": room, "meta": meta})
         self._send_room_history(client, room)
         mute = db.get_mute(client.nickname)
         if mute is not None:
@@ -262,9 +272,17 @@ class ChatHub:
             )
             return
 
+        meta = db.ensure_room_meta(new_room, client.nickname)
         with self._lock:
             old_room = client.room
             if old_room == new_room:
+                return
+            if meta["locked"] and not client.is_admin:
+                self._send_safe(client, {"type": "error", "text": f"Room #{new_room} is locked."})
+                return
+            new_members = self._rooms.get(new_room, set())
+            if meta["max_users"] > 0 and len(new_members) >= meta["max_users"] and not client.is_admin:
+                self._send_safe(client, {"type": "error", "text": f"Room #{new_room} is full."})
                 return
 
             old_members = self._rooms.get(old_room)
@@ -303,6 +321,7 @@ class ChatHub:
         for target in new_targets:
             self._send_safe(target, join_msg)
             self._send_safe(target, new_users_msg)
+        self._send_safe(client, {"type": "cmd", "name": "room_updated", "room": new_room, "meta": meta})
         self._send_room_history(client, new_room)
 
     def list_users(self, room: str | None = None) -> list[str]:
@@ -418,12 +437,21 @@ class ChatHub:
 
             with self._lock:
                 room = client.room
+            room_meta = db.get_room_meta(room)
+            if room_meta and room_meta["read_only"] and not client.is_admin:
+                self._send_safe(
+                    client,
+                    {"type": "error", "text": f"Room #{room} is read-only."},
+                )
+                return
+
             now = int(time.time())
-            db.save_message(now, room, client.nickname, text)
+            msg_id = db.save_message(now, room, client.nickname, text)
             self.broadcast(
                 room,
                 {
                     "type": "chat",
+                    "id": msg_id,
                     "from": client.nickname,
                     "room": room,
                     "text": text,
@@ -997,6 +1025,43 @@ class ChatHub:
                 }
             )
         return out
+
+    def broadcast_room_updated(self, room: str) -> None:
+        """Notify all members of `room` that its topic or rules changed."""
+        meta = db.get_room_meta(room)
+        if meta is None:
+            return
+        self.broadcast(room, {"type": "cmd", "name": "room_updated", "room": room, "meta": meta})
+
+    def evict_room_to_general(self, room: str) -> None:
+        """Move all online members of a deleted room back to #general."""
+        with self._lock:
+            members = self._room_targets(room)
+        for member in members:
+            self._send_safe(
+                member,
+                {
+                    "type": "chat",
+                    "from": "server",
+                    "room": DEFAULT_ROOM,
+                    "text": f"Room #{room} was deleted; moved to #{DEFAULT_ROOM}.",
+                    "ts": int(time.time()),
+                },
+            )
+            self.join_room(member, DEFAULT_ROOM)
+
+    def broadcast_message_deleted(self, room: str, msg_id: int) -> None:
+        """Broadcast live soft-deletion notice so clients remove the message."""
+        self.broadcast(room, {"type": "cmd", "name": "message_deleted", "id": msg_id})
+
+    def get_admin_rooms(self) -> list[dict[str, Any]]:
+        """Return all rooms with live member count and DB metadata."""
+        meta_list = db.list_rooms_meta()
+        with self._lock:
+            live_counts = {r: len(m) for r, m in self._rooms.items()}
+        for item in meta_list:
+            item["members"] = live_counts.get(item["name"], 0)
+        return meta_list
 
     def start_heartbeat(self) -> None:
         """Start the background heartbeat thread once to ping clients and reap timeouts."""

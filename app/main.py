@@ -8,8 +8,10 @@ import asyncio
 import base64
 from collections import deque
 from contextlib import asynccontextmanager
+import csv
 import hashlib
 import hmac
+import io
 from pathlib import Path
 import secrets
 import socket
@@ -20,7 +22,7 @@ from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -130,6 +132,25 @@ class BanRequest(BaseModel):
     nickname: str
     reason: str = ""
     minutes: int | None = None
+
+
+class RoomCreateRequest(BaseModel):
+    name: str
+    topic: str = ""
+    locked: bool = False
+    read_only: bool = False
+    max_users: int = 0
+
+
+class RoomPatchRequest(BaseModel):
+    topic: str | None = None
+    locked: bool | None = None
+    read_only: bool | None = None
+    max_users: int | None = None
+
+
+class ConfirmRequest(BaseModel):
+    confirm: str
 
 
 def _validate_nick_param(nickname: str) -> str:
@@ -796,6 +817,163 @@ def admin_list_mutes(
 ) -> list[dict[str, Any]]:
     """Return active mutes."""
     return db.list_mutes()
+
+
+@app.get("/api/admin/rooms")
+def admin_list_rooms(
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> list[dict[str, Any]]:
+    """Return rooms with member count, message count, and rules."""
+    return hub.get_admin_rooms()
+
+
+@app.post("/api/admin/rooms")
+def admin_create_room(
+    body: RoomCreateRequest,
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    """Create a room with rules (admin only)."""
+    name = _validate_nick_param(body.name)
+    if db.get_room_meta(name) is not None:
+        raise HTTPException(status_code=409, detail=f"Room '{name}' already exists")
+    db.ensure_room_meta(name, created_by=actor["role"])
+    meta = db.update_room_meta(
+        name,
+        topic=body.topic,
+        locked=body.locked,
+        read_only=body.read_only,
+        max_users=body.max_users,
+    )
+    db.add_audit(actor["role"], actor["role"], "room_create", target=name, ip=actor["ip"])
+    return meta or {}
+
+
+@app.patch("/api/admin/rooms/{name}")
+def admin_patch_room(
+    name: str,
+    body: RoomPatchRequest,
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    """Update room topic, locked, read_only, or max_users (admin only)."""
+    if name == DEFAULT_ROOM and body.locked is True:
+        raise HTTPException(status_code=400, detail="Default room 'general' cannot be locked")
+    meta = db.update_room_meta(
+        name,
+        topic=body.topic,
+        locked=body.locked,
+        read_only=body.read_only,
+        max_users=body.max_users,
+    )
+    if meta is None:
+        raise HTTPException(status_code=404, detail=f"Room '{name}' not found")
+    hub.broadcast_room_updated(name)
+    db.add_audit(actor["role"], actor["role"], "room_update", target=name, detail=str(body.model_dump(exclude_none=True)), ip=actor["ip"])
+    return meta
+
+
+@app.delete("/api/admin/rooms/{name}")
+def admin_delete_room(
+    name: str,
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    """Delete a room and move its members to #general (admin only)."""
+    if name == DEFAULT_ROOM:
+        raise HTTPException(status_code=400, detail="Default room 'general' cannot be deleted")
+    hub.evict_room_to_general(name)
+    deleted = db.delete_room_meta(name)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Room '{name}' not found")
+    db.add_audit(actor["role"], actor["role"], "room_delete", target=name, ip=actor["ip"])
+    return {"deleted": name}
+
+
+@app.post("/api/admin/rooms/{name}/clear")
+def admin_clear_room(
+    name: str,
+    body: ConfirmRequest,
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    """Clear stored message history for a room after typed confirmation."""
+    if body.confirm.strip() != name:
+        raise HTTPException(status_code=400, detail="Confirmation text must match the room name")
+    count = db.clear_room_messages(name)
+    db.add_audit(actor["role"], actor["role"], "room_clear", target=name, detail=f"deleted={count}", ip=actor["ip"])
+    return {"cleared": name, "count": count}
+
+
+@app.get("/api/admin/messages")
+def admin_list_messages(
+    room: str = Query(default=""),
+    sender: str = Query(default=""),
+    q: str = Query(default=""),
+    date_from: int | None = Query(default=None, alias="from"),
+    date_to: int | None = Query(default=None, alias="to"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=100),
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> dict[str, Any]:
+    """Search and paginate stored chat messages."""
+    return db.list_messages(
+        room=room,
+        sender=sender,
+        q=q,
+        date_from=date_from,
+        date_to=date_to,
+        page=page,
+        page_size=page_size,
+    )
+
+
+def _csv_safe(val: Any) -> str:
+    """Prefix formula-triggering characters (=, +, -, @) with an apostrophe."""
+    s = str(val if val is not None else "")
+    if s and s[0] in ("=", "+", "-", "@"):
+        return "'" + s
+    return s
+
+
+@app.get("/api/admin/messages/export.csv")
+def admin_export_messages_csv(
+    room: str = Query(default=""),
+    sender: str = Query(default=""),
+    q: str = Query(default=""),
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> Response:
+    """Export filtered messages as CSV with formula-injection protection (admin only)."""
+    data = db.list_messages(room=room, sender=sender, q=q, page=1, page_size=100)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["id", "ts", "room", "sender", "text", "deleted", "deleted_by"])
+    for m in data["items"]:
+        writer.writerow([
+            m["id"],
+            m["ts"],
+            _csv_safe(m["room"]),
+            _csv_safe(m["sender"]),
+            _csv_safe(m["text"]),
+            m["deleted"],
+            _csv_safe(m["deleted_by"]),
+        ])
+    db.add_audit(actor["role"], actor["role"], "messages_export_csv", target=room or "all", ip=actor["ip"])
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="netchat-messages.csv"'},
+    )
+
+
+@app.delete("/api/admin/messages/{msg_id}")
+def admin_delete_message(
+    msg_id: int,
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> dict[str, Any]:
+    """Soft-delete a message and broadcast removal to the room."""
+    row = db.soft_delete_message(msg_id, actor["role"])
+    if row is None:
+        raise HTTPException(status_code=404, detail="Message not found")
+    hub.broadcast_message_deleted(row["room"], msg_id)
+    db.add_audit(actor["role"], actor["role"], "message_delete", target=str(msg_id), detail=row["room"], ip=actor["ip"])
+    return {"deleted": msg_id}
 
 
 @app.websocket("/ws/admin")
