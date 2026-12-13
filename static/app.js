@@ -22,6 +22,7 @@
   const typingIndicatorEl = document.getElementById("typing-indicator");
   const messageForm = document.getElementById("message-form");
   const messageInput = document.getElementById("message-input");
+  const charCounterEl = document.getElementById("char-counter");
   const sendBtn = messageForm.querySelector('button[type="submit"]');
 
   const encLockEl = document.getElementById("enc-lock");
@@ -495,14 +496,20 @@
   }
 
   function appendHistoryDivider(labelText) {
+    const atBottom =
+      messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 40;
     const div = document.createElement("div");
     div.className = "history-divider";
     div.textContent = labelText;
     messagesEl.appendChild(div);
-    messagesEl.scrollTop = messagesEl.scrollHeight;
+    if (atBottom) {
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
   }
 
   function appendMessageRow({ kind, sender, text, ts, isPrivate, isAnnouncement, isHistory, fileUrl, fileName, rawMsg }) {
+    const atBottom =
+      messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 40;
     const row = document.createElement("div");
     if (kind === "system") {
       row.className = "msg-row msg-system";
@@ -568,7 +575,9 @@
     }
 
     messagesEl.appendChild(row);
-    messagesEl.scrollTop = messagesEl.scrollHeight;
+    if (atBottom || sender === myNick) {
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
   }
 
   function switchRoom(roomName) {
@@ -824,6 +833,9 @@
 
     ws.addEventListener("error", () => {
       setStatus("Disconnected", false);
+      if (!joined) {
+        showJoinError("Could not connect to chat server. Please try again.");
+      }
     });
   }
 
@@ -834,8 +846,17 @@
       showJoinError("Please enter a nickname.");
       return;
     }
+    if (nick.length > 20 || /\s/.test(nick)) {
+      showJoinError("Nickname must be 1-20 characters with no spaces.");
+      return;
+    }
     connectAndJoin(nick);
   });
+
+  function updateCharCounter() {
+    const maxLen = messageInput.maxLength > 0 ? messageInput.maxLength : 500;
+    charCounterEl.textContent = `${messageInput.value.length}/${maxLen}`;
+  }
 
   messageForm.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -853,6 +874,7 @@
       sendWs({ type: "chat", text, crc: crc32(text) });
     }
     messageInput.value = "";
+    updateCharCounter();
   });
 
   demoToggleEl.addEventListener("change", () => {
@@ -884,6 +906,7 @@
   });
 
   messageInput.addEventListener("input", () => {
+    updateCharCounter();
     const now = Date.now();
     if (now - lastTypingSentAt < 2000) return;
     if (!messageInput.value.trim()) return;

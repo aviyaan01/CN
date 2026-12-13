@@ -136,9 +136,11 @@
           <input
             id="message-input"
             type="text"
+            maxlength="500"
             placeholder="Type a message or /help (Bangla & emoji supported)..."
             autocomplete="off"
           />
+          <span id="char-counter" class="hint-text">0/500</span>
           <button type="submit" class="btn btn-primary">Send</button>
         </form>
       </section>
