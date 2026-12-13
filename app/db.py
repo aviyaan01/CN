@@ -176,12 +176,68 @@ def init_db() -> None:
         )
         _run_query(
             """
+            CREATE TABLE IF NOT EXISTS conversations (
+                id BIGSERIAL PRIMARY KEY,
+                type TEXT NOT NULL,
+                dm_key TEXT UNIQUE,
+                name TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                avatar_color INTEGER NOT NULL DEFAULT 0,
+                created_by BIGINT NOT NULL DEFAULT 0,
+                created_at BIGINT NOT NULL,
+                invite_code TEXT UNIQUE,
+                last_message_id BIGINT
+            )
+            """
+        )
+        _run_query(
+            """
+            CREATE TABLE IF NOT EXISTS conversation_members (
+                conversation_id BIGINT NOT NULL,
+                user_id BIGINT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'member',
+                joined_at BIGINT NOT NULL,
+                last_read_message_id BIGINT NOT NULL DEFAULT 0,
+                muted_until BIGINT,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (conversation_id, user_id)
+            )
+            """
+        )
+        has_conv = _run_query(
+            "SELECT 1 FROM information_schema.columns WHERE table_name = 'messages' AND column_name = 'conversation_id'",
+            fetch="one",
+        )
+        has_msg_tbl = _run_query("SELECT to_regclass('public.messages') AS reg", fetch="one")
+        if has_msg_tbl and has_msg_tbl.get("reg") and has_conv is None:
+            _run_query("DROP TABLE IF EXISTS messages")
+        _run_query(
+            """
             CREATE TABLE IF NOT EXISTS messages (
                 id BIGSERIAL PRIMARY KEY,
+                conversation_id BIGINT NOT NULL,
+                sender_id BIGINT NOT NULL,
+                client_msg_id TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'text',
+                text TEXT NOT NULL,
+                reply_to_id BIGINT,
                 ts BIGINT NOT NULL,
-                room TEXT NOT NULL,
-                sender TEXT NOT NULL,
-                text TEXT NOT NULL
+                edited_at BIGINT,
+                deleted_at BIGINT,
+                deleted_by TEXT NOT NULL DEFAULT '',
+                UNIQUE (sender_id, client_msg_id)
+            )
+            """
+        )
+        _run_query(
+            """
+            CREATE TABLE IF NOT EXISTS message_receipts (
+                message_id BIGINT NOT NULL,
+                user_id BIGINT NOT NULL,
+                delivered_at BIGINT,
+                read_at BIGINT,
+                PRIMARY KEY (message_id, user_id)
             )
             """
         )
@@ -211,22 +267,71 @@ def init_db() -> None:
         )
         _run_query(
             """
+            CREATE TABLE IF NOT EXISTS conversations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type TEXT NOT NULL,
+                dm_key TEXT UNIQUE,
+                name TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                avatar_color INTEGER NOT NULL DEFAULT 0,
+                created_by INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                invite_code TEXT UNIQUE,
+                last_message_id INTEGER
+            )
+            """
+        )
+        _run_query(
+            """
+            CREATE TABLE IF NOT EXISTS conversation_members (
+                conversation_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                role TEXT NOT NULL DEFAULT 'member',
+                joined_at INTEGER NOT NULL,
+                last_read_message_id INTEGER NOT NULL DEFAULT 0,
+                muted_until INTEGER,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (conversation_id, user_id)
+            )
+            """
+        )
+        msg_cols = _run_query("PRAGMA table_info(messages)", fetch="all")
+        if msg_cols and not any(c["name"] == "conversation_id" for c in msg_cols):
+            _run_query("DROP TABLE IF EXISTS messages")
+        _run_query(
+            """
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id INTEGER NOT NULL,
+                sender_id INTEGER NOT NULL,
+                client_msg_id TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'text',
+                text TEXT NOT NULL,
+                reply_to_id INTEGER,
                 ts INTEGER NOT NULL,
-                room TEXT NOT NULL,
-                sender TEXT NOT NULL,
-                text TEXT NOT NULL
+                edited_at INTEGER,
+                deleted_at INTEGER,
+                deleted_by TEXT NOT NULL DEFAULT '',
+                UNIQUE (sender_id, client_msg_id)
+            )
+            """
+        )
+        _run_query(
+            """
+            CREATE TABLE IF NOT EXISTS message_receipts (
+                message_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                delivered_at INTEGER,
+                read_at INTEGER,
+                PRIMARY KEY (message_id, user_id)
             )
             """
         )
     _ensure_column("bans", "reason", "TEXT NOT NULL DEFAULT ''")
     _ensure_column("bans", "expires_at", int_type)
     _ensure_column("bans", "banned_by_role", "TEXT NOT NULL DEFAULT 'admin'")
-    _ensure_column("messages", "deleted", "INTEGER NOT NULL DEFAULT 0")
-    _ensure_column("messages", "deleted_by", "TEXT NOT NULL DEFAULT ''")
-    _ensure_column("messages", "deleted_at", int_type)
-    _run_query("CREATE INDEX IF NOT EXISTS idx_messages_room_id ON messages (room, id)")
+    _run_query("CREATE INDEX IF NOT EXISTS idx_messages_conv_id ON messages (conversation_id, id)")
 
     _run_query(
         f"""
@@ -392,6 +497,7 @@ def init_db() -> None:
     _run_query("CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions (user_id)")
     _run_query("CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions (token_hash)")
     invalidate_settings_cache()
+    ensure_lobby_conversation()
 
 
 def check_db() -> bool:
@@ -530,34 +636,85 @@ def list_mutes() -> list[dict[str, Any]]:
     )
 
 
-def save_message(ts: int, room: str, sender: str, text: str) -> int:
-    """Persist one room chat message verbatim (UTF-8) and return its id."""
+def _resolve_conv_id_for_room(room: str) -> int:
+    """Map a legacy room name ('general', 'Lobby', etc.) to a conversation_id."""
+    clean = (room or "Lobby").strip()
+    if clean.lower() in {"general", "lobby"}:
+        return ensure_lobby_conversation()["id"]
+    row = _run_query(
+        "SELECT id FROM conversations WHERE type = 'group' AND LOWER(name) = LOWER(?)",
+        (clean,),
+        fetch="one",
+    )
+    if row is not None:
+        return int(row["id"])
+    now = int(time.time())
+    inv = secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:10]
     if _use_postgres():
-        row = _run_query(
-            "INSERT INTO messages (ts, room, sender, text) VALUES (?, ?, ?, ?) RETURNING id",
-            (ts, room, sender, text),
+        r = _run_query(
+            """
+            INSERT INTO conversations (type, name, description, avatar_color, created_by, created_at, invite_code)
+            VALUES ('group', ?, '', 0, 0, ?, ?) RETURNING id
+            """,
+            (clean, now, inv),
             fetch="one",
         )
-        return int(row["id"])
-    row_id = _run_query(
-        "INSERT INTO messages (ts, room, sender, text) VALUES (?, ?, ?, ?)",
-        (ts, room, sender, text),
+        return int(r["id"])
+    rid = _run_query(
+        """
+        INSERT INTO conversations (type, name, description, avatar_color, created_by, created_at, invite_code)
+        VALUES ('group', ?, '', 0, 0, ?, ?)
+        """,
+        (clean, now, inv),
         fetch="lastrowid",
     )
-    return int(row_id or 0)
+    return int(rid or 0)
+
+
+def save_message(ts: int, room: str, sender: str, text: str) -> int:
+    """Persist one message verbatim (UTF-8) in the new messages table and return its id."""
+    conv_id = _resolve_conv_id_for_room(room)
+    u = get_user_by_username(sender)
+    sender_id = int(u["id"]) if u else 0
+    cid = f"legacy-{secrets.token_hex(8)}"
+    if _use_postgres():
+        row = _run_query(
+            """
+            INSERT INTO messages (conversation_id, sender_id, client_msg_id, kind, text, ts)
+            VALUES (?, ?, ?, 'text', ?, ?) RETURNING id
+            """,
+            (conv_id, sender_id, cid, text, ts),
+            fetch="one",
+        )
+        mid = int(row["id"])
+    else:
+        row_id = _run_query(
+            """
+            INSERT INTO messages (conversation_id, sender_id, client_msg_id, kind, text, ts)
+            VALUES (?, ?, ?, 'text', ?, ?)
+            """,
+            (conv_id, sender_id, cid, text, ts),
+            fetch="lastrowid",
+        )
+        mid = int(row_id or 0)
+    _run_query("UPDATE conversations SET last_message_id = ? WHERE id = ?", (mid, conv_id))
+    return mid
 
 
 def get_history(room: str, limit: int = 50) -> list[dict[str, Any]]:
     """Return up to `limit` most recent non-deleted messages for `room`, oldest first."""
+    conv_id = _resolve_conv_id_for_room(room)
     rows = _run_query(
         """
-        SELECT id, ts, room, sender, text
-        FROM messages
-        WHERE room = ? AND deleted = 0
-        ORDER BY id DESC
+        SELECT m.id, m.ts, COALESCE(c.name, 'Lobby') AS room, COALESCE(u.username, 'system') AS sender, m.text
+        FROM messages m
+        LEFT JOIN conversations c ON c.id = m.conversation_id
+        LEFT JOIN users u ON u.id = m.sender_id
+        WHERE m.conversation_id = ? AND m.deleted_at IS NULL
+        ORDER BY m.id DESC
         LIMIT ?
         """,
-        (room, limit),
+        (conv_id, limit),
         fetch="all",
     )
     return list(reversed(rows))
@@ -634,7 +791,8 @@ def list_rooms_meta() -> list[dict[str, Any]]:
     rows = _run_query(
         """
         SELECT r.name, r.topic, r.locked, r.read_only, r.max_users, r.created_by, r.created_at,
-               (SELECT COUNT(*) FROM messages m WHERE m.room = r.name AND m.deleted = 0) AS message_count
+               (SELECT COUNT(*) FROM messages m LEFT JOIN conversations c ON c.id = m.conversation_id
+                WHERE LOWER(COALESCE(c.name, '')) = LOWER(r.name) AND m.deleted_at IS NULL) AS message_count
         FROM rooms_meta r
         ORDER BY r.name ASC
         """,
@@ -647,19 +805,29 @@ def list_rooms_meta() -> list[dict[str, Any]]:
 
 
 def clear_room_messages(room: str) -> int:
-    """Delete stored message history for a specific room."""
-    cnt = _run_query("DELETE FROM messages WHERE room = ?", (room,), fetch="rowcount")
+    """Delete stored message history for a specific room/conversation."""
+    conv_id = _resolve_conv_id_for_room(room)
+    cnt = _run_query("DELETE FROM messages WHERE conversation_id = ?", (conv_id,), fetch="rowcount")
     return int(cnt or 0)
 
 
 def soft_delete_message(msg_id: int, deleted_by: str) -> dict[str, Any] | None:
-    """Soft-delete a message by id and return {id, room} if found."""
-    row = _run_query("SELECT id, room FROM messages WHERE id = ?", (msg_id,), fetch="one")
+    """Soft-delete a message by id and return {id, room, conversation_id} if found."""
+    row = _run_query(
+        """
+        SELECT m.id, m.conversation_id, COALESCE(c.name, 'Lobby') AS room
+        FROM messages m
+        LEFT JOIN conversations c ON c.id = m.conversation_id
+        WHERE m.id = ?
+        """,
+        (msg_id,),
+        fetch="one",
+    )
     if row is None:
         return None
     _run_query(
-        "UPDATE messages SET deleted = 1, deleted_by = ?, deleted_at = ? WHERE id = ?",
-        (deleted_by, int(time.time()), msg_id),
+        "UPDATE messages SET deleted_at = ?, deleted_by = ? WHERE id = ?",
+        (int(time.time()), deleted_by, msg_id),
     )
     return row
 
@@ -680,31 +848,45 @@ def list_messages(
     params: list[Any] = []
 
     if room.strip():
-        clauses.append("room = ?")
+        clauses.append("LOWER(COALESCE(c.name, '')) = LOWER(?)")
         params.append(room.strip())
     if sender.strip():
-        clauses.append("LOWER(sender) LIKE LOWER(?)")
+        clauses.append("LOWER(COALESCE(u.username, '')) LIKE LOWER(?)")
         params.append(f"%{sender.strip()}%")
     if q.strip():
-        clauses.append("LOWER(text) LIKE LOWER(?)")
+        clauses.append("LOWER(m.text) LIKE LOWER(?)")
         params.append(f"%{q.strip()}%")
     if date_from is not None:
-        clauses.append("ts >= ?")
+        clauses.append("m.ts >= ?")
         params.append(date_from)
     if date_to is not None:
-        clauses.append("ts <= ?")
+        clauses.append("m.ts <= ?")
         params.append(date_to)
 
     where_sql = " AND ".join(clauses)
-    cnt_row = _run_query(f"SELECT COUNT(*) AS cnt FROM messages WHERE {where_sql}", tuple(params), fetch="one")
+    cnt_row = _run_query(
+        f"""
+        SELECT COUNT(*) AS cnt
+        FROM messages m
+        LEFT JOIN conversations c ON c.id = m.conversation_id
+        LEFT JOIN users u ON u.id = m.sender_id
+        WHERE {where_sql}
+        """,
+        tuple(params),
+        fetch="one",
+    )
     total = int(cnt_row["cnt"]) if cnt_row else 0
     offset = (page - 1) * page_size
     items = _run_query(
         f"""
-        SELECT id, ts, room, sender, text, deleted, deleted_by, deleted_at
-        FROM messages
+        SELECT m.id, m.ts, COALESCE(c.name, 'dm') AS room, COALESCE(u.username, 'system') AS sender,
+               m.text, (CASE WHEN m.deleted_at IS NOT NULL THEN 1 ELSE 0 END) AS deleted,
+               m.deleted_by, m.deleted_at
+        FROM messages m
+        LEFT JOIN conversations c ON c.id = m.conversation_id
+        LEFT JOIN users u ON u.id = m.sender_id
         WHERE {where_sql}
-        ORDER BY id DESC
+        ORDER BY m.id DESC
         LIMIT ? OFFSET ?
         """,
         tuple(params + [page_size, offset]),
@@ -727,6 +909,7 @@ _SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
     "require_encryption": {"type": "bool", "default": False},
     "welcome_message": {"type": "str", "max": 200, "default": ""},
     "heartbeat_timeout": {"type": "int", "min": 10, "max": 120, "default": HEARTBEAT_TIMEOUT},
+    "auto_join_lobby": {"type": "bool", "default": True},
 }
 
 _settings_lock = threading.Lock()
@@ -924,7 +1107,12 @@ def get_db_overview_stats(now_ts: int | None = None) -> dict[str, Any]:
     since_24h = now - 86400
 
     msg_rows = _run_query(
-        "SELECT ts, room FROM messages WHERE deleted = 0 AND ts >= ?",
+        """
+        SELECT m.ts, COALESCE(c.name, 'Lobby') AS room
+        FROM messages m
+        LEFT JOIN conversations c ON c.id = m.conversation_id
+        WHERE m.deleted_at IS NULL AND m.ts >= ?
+        """,
         (since_24h,),
         fetch="all",
     )
@@ -1213,6 +1401,12 @@ def create_user(
         """,
         (uid,),
     )
+    try:
+        if get_setting("auto_join_lobby"):
+            lobby = ensure_lobby_conversation()
+            add_conversation_member(lobby["id"], uid, role="member")
+    except Exception:
+        pass
     user = get_user_by_id(uid)
     assert user is not None
     return user
@@ -1541,10 +1735,564 @@ def touch_user_last_seen(user_id: int) -> None:
     _run_query("UPDATE users SET last_seen_at = ? WHERE id = ?", (int(time.time()), user_id))
 
 
+# --- Conversations, messages, receipts & presence (Phase 14B) ---
+
+
+def ensure_lobby_conversation() -> dict[str, Any]:
+    """Return the default 'Lobby' group conversation, creating it if missing."""
+    row = _run_query(
+        "SELECT * FROM conversations WHERE type = 'group' AND LOWER(name) = 'lobby' ORDER BY id ASC LIMIT 1",
+        fetch="one",
+    )
+    if row is not None:
+        return dict(row)
+    now = int(time.time())
+    inv = _gen_invite_code()
+    if _use_postgres():
+        r = _run_query(
+            """
+            INSERT INTO conversations (type, name, description, avatar_color, created_by, created_at, invite_code)
+            VALUES ('group', 'Lobby', 'Public NetChat lobby', 0, 0, ?, ?)
+            RETURNING id
+            """,
+            (now, inv),
+            fetch="one",
+        )
+        cid = int(r["id"])
+    else:
+        cid = int(
+            _run_query(
+                """
+                INSERT INTO conversations (type, name, description, avatar_color, created_by, created_at, invite_code)
+                VALUES ('group', 'Lobby', 'Public NetChat lobby', 0, 0, ?, ?)
+                """,
+                (now, inv),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+    row = _run_query("SELECT * FROM conversations WHERE id = ?", (cid,), fetch="one")
+    return dict(row) if row else {"id": cid, "type": "group", "name": "Lobby"}
+
+
+def add_conversation_member(conversation_id: int, user_id: int, role: str = "member") -> None:
+    """Add user_id to conversation_id idempotently."""
+    now = int(time.time())
+    _run_query(
+        """
+        INSERT INTO conversation_members (conversation_id, user_id, role, joined_at, last_read_message_id, pinned, archived)
+        VALUES (?, ?, ?, ?, 0, 0, 0)
+        ON CONFLICT(conversation_id, user_id) DO NOTHING
+        """,
+        (conversation_id, user_id, role, now),
+    )
+
+
+def is_conversation_member(conversation_id: int, user_id: int) -> bool:
+    """Return True if user_id is a member of conversation_id."""
+    row = _run_query(
+        "SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?",
+        (conversation_id, user_id),
+        fetch="one",
+    )
+    return row is not None
+
+
+def get_conversation_for_user(conversation_id: int, user_id: int) -> dict[str, Any] | None:
+    """Return conversation dict only if user_id is a member."""
+    row = _run_query(
+        """
+        SELECT c.*, cm.role AS my_role, cm.last_read_message_id, cm.muted_until, cm.pinned, cm.archived
+        FROM conversations c
+        JOIN conversation_members cm ON cm.conversation_id = c.id
+        WHERE c.id = ? AND cm.user_id = ?
+        """,
+        (conversation_id, user_id),
+        fetch="one",
+    )
+    if row is None:
+        return None
+    row["pinned"] = bool(row["pinned"])
+    row["archived"] = bool(row["archived"])
+    return row
+
+
+def get_conversation_member_ids(conversation_id: int) -> list[int]:
+    """Return all user_ids belonging to conversation_id."""
+    rows = _run_query(
+        "SELECT user_id FROM conversation_members WHERE conversation_id = ?",
+        (conversation_id,),
+        fetch="all",
+    )
+    return [int(r["user_id"]) for r in rows]
+
+
+def _is_blocked_between(user_a: int, user_b: int) -> bool:
+    """Check optional blocks table if present."""
+    try:
+        row = _run_query(
+            """
+            SELECT 1 FROM blocks
+            WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)
+            """,
+            (user_a, user_b, user_b, user_a),
+            fetch="one",
+        )
+        return row is not None
+    except Exception:
+        return False
+
+
+def _is_in_contacts(owner_id: int, target_id: int) -> bool:
+    """Check optional contacts table if present."""
+    try:
+        row = _run_query(
+            "SELECT 1 FROM contacts WHERE owner_id = ? AND contact_user_id = ?",
+            (owner_id, target_id),
+            fetch="one",
+        )
+        return row is not None
+    except Exception:
+        return False
+
+
+def get_or_create_dm(user_id: int, target_user_id: int) -> dict[str, Any]:
+    """Return existing DM conversation or create it lazily after privacy/block checks."""
+    if user_id == target_user_id:
+        raise ValueError("Cannot start a direct message with yourself.")
+    target = get_user_by_id(target_user_id)
+    if target is None or not target["is_active"]:
+        raise ValueError("Cannot message this user.")
+    if _is_blocked_between(user_id, target_user_id):
+        raise ValueError("Cannot message this user.")
+    t_settings = get_user_settings(target_user_id)
+    if t_settings["who_can_message"] == "contacts" and not _is_in_contacts(target_user_id, user_id):
+        raise ValueError("This user only accepts messages from contacts.")
+
+    dm_key = f"{min(user_id, target_user_id)}:{max(user_id, target_user_id)}"
+    existing = _run_query("SELECT * FROM conversations WHERE dm_key = ?", (dm_key,), fetch="one")
+    if existing is not None:
+        add_conversation_member(int(existing["id"]), user_id)
+        add_conversation_member(int(existing["id"]), target_user_id)
+        return dict(existing)
+
+    now = int(time.time())
+    if _use_postgres():
+        r = _run_query(
+            """
+            INSERT INTO conversations (type, dm_key, name, description, avatar_color, created_by, created_at)
+            VALUES ('dm', ?, '', '', 0, ?, ?) RETURNING id
+            """,
+            (dm_key, user_id, now),
+            fetch="one",
+        )
+        cid = int(r["id"])
+    else:
+        cid = int(
+            _run_query(
+                """
+                INSERT INTO conversations (type, dm_key, name, description, avatar_color, created_by, created_at)
+                VALUES ('dm', ?, '', '', 0, ?, ?)
+                """,
+                (dm_key, user_id, now),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+    add_conversation_member(cid, user_id)
+    add_conversation_member(cid, target_user_id)
+    row = _run_query("SELECT * FROM conversations WHERE id = ?", (cid,), fetch="one")
+    return dict(row) if row else {"id": cid, "type": "dm", "dm_key": dm_key}
+
+
+def save_conv_message(
+    conversation_id: int,
+    sender_id: int,
+    client_msg_id: str,
+    text: str,
+    kind: str = "text",
+    reply_to_id: int | None = None,
+    ts: int | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Save message idempotently by (sender_id, client_msg_id). Returns (msg_dict, is_duplicate)."""
+    existing = _run_query(
+        """
+        SELECT m.*, u.username AS sender_username, u.display_name AS sender_display_name,
+               u.avatar_color AS sender_avatar_color, u.avatar_data AS sender_avatar_data
+        FROM messages m
+        LEFT JOIN users u ON u.id = m.sender_id
+        WHERE m.sender_id = ? AND m.client_msg_id = ?
+        """,
+        (sender_id, client_msg_id),
+        fetch="one",
+    )
+    if existing is not None:
+        return dict(existing), True
+
+    now = int(ts if ts is not None else time.time())
+    if _use_postgres():
+        r = _run_query(
+            """
+            INSERT INTO messages (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts)
+            VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id
+            """,
+            (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, now),
+            fetch="one",
+        )
+        mid = int(r["id"])
+    else:
+        mid = int(
+            _run_query(
+                """
+                INSERT INTO messages (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, now),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+    _run_query("UPDATE conversations SET last_message_id = ? WHERE id = ?", (mid, conversation_id))
+    row = _run_query(
+        """
+        SELECT m.*, u.username AS sender_username, u.display_name AS sender_display_name,
+               u.avatar_color AS sender_avatar_color, u.avatar_data AS sender_avatar_data
+        FROM messages m
+        LEFT JOIN users u ON u.id = m.sender_id
+        WHERE m.id = ?
+        """,
+        (mid,),
+        fetch="one",
+    )
+    return dict(row), False
+
+
+def mark_message_delivered(message_id: int, user_id: int, ts: int | None = None) -> bool:
+    """Record delivered_at for (message_id, user_id) if not already recorded."""
+    now = int(ts if ts is not None else time.time())
+    existing = _run_query(
+        "SELECT delivered_at FROM message_receipts WHERE message_id = ? AND user_id = ?",
+        (message_id, user_id),
+        fetch="one",
+    )
+    if existing is not None and existing["delivered_at"] is not None:
+        return False
+    _run_query(
+        """
+        INSERT INTO message_receipts (message_id, user_id, delivered_at, read_at)
+        VALUES (?, ?, ?, NULL)
+        ON CONFLICT(message_id, user_id) DO UPDATE SET
+            delivered_at = COALESCE(message_receipts.delivered_at, EXCLUDED.delivered_at)
+        """,
+        (message_id, user_id, now),
+    )
+    return True
+
+
+def mark_messages_read(
+    conversation_id: int, user_id: int, up_to_id: int, ts: int | None = None
+) -> list[dict[str, Any]]:
+    """Mark messages <= up_to_id as read by user_id; return newly read [{id, sender_id}]."""
+    now = int(ts if ts is not None else time.time())
+    _run_query(
+        """
+        UPDATE conversation_members
+        SET last_read_message_id = CASE WHEN last_read_message_id < ? THEN ? ELSE last_read_message_id END
+        WHERE conversation_id = ? AND user_id = ?
+        """,
+        (up_to_id, up_to_id, conversation_id, user_id),
+    )
+    unread_rows = _run_query(
+        """
+        SELECT m.id, m.sender_id
+        FROM messages m
+        LEFT JOIN message_receipts mr ON mr.message_id = m.id AND mr.user_id = ?
+        WHERE m.conversation_id = ? AND m.id <= ? AND m.sender_id != ? AND m.deleted_at IS NULL
+              AND (mr.read_at IS NULL)
+        ORDER BY m.id ASC
+        """,
+        (user_id, conversation_id, up_to_id, user_id),
+        fetch="all",
+    )
+    for r in unread_rows:
+        _run_query(
+            """
+            INSERT INTO message_receipts (message_id, user_id, delivered_at, read_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(message_id, user_id) DO UPDATE SET
+                delivered_at = COALESCE(message_receipts.delivered_at, EXCLUDED.delivered_at),
+                read_at = COALESCE(message_receipts.read_at, EXCLUDED.read_at)
+            """,
+            (int(r["id"]), user_id, now, now),
+        )
+    return [{"id": int(r["id"]), "sender_id": int(r["sender_id"])} for r in unread_rows]
+
+
+def get_message_tick_status(
+    message_id: int,
+    sender_id: int,
+    member_ids: list[int],
+    allow_read_ticks: bool = True,
+) -> str:
+    """Compute 'sent', 'delivered', or 'read' for a message based on member receipts."""
+    others = [uid for uid in member_ids if uid != sender_id]
+    if not others:
+        return "sent"
+    rows = _run_query(
+        "SELECT user_id, delivered_at, read_at FROM message_receipts WHERE message_id = ?",
+        (message_id,),
+        fetch="all",
+    )
+    rec_map = {int(r["user_id"]): r for r in rows}
+    all_delivered = all(
+        uid in rec_map and rec_map[uid]["delivered_at"] is not None for uid in others
+    )
+    if not all_delivered:
+        return "sent"
+    if allow_read_ticks:
+        all_read = all(
+            uid in rec_map and rec_map[uid]["read_at"] is not None for uid in others
+        )
+        if all_read:
+            return "read"
+    return "delivered"
+
+
+def get_undelivered_messages_for_user(user_id: int, batch_size: int = 200) -> list[dict[str, Any]]:
+    """Return undelivered messages for user_id across all their conversations (batch_size)."""
+    return _run_query(
+        """
+        SELECT m.*, u.username AS sender_username, u.display_name AS sender_display_name,
+               u.avatar_color AS sender_avatar_color, u.avatar_data AS sender_avatar_data
+        FROM messages m
+        JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = ?
+        LEFT JOIN message_receipts mr ON mr.message_id = m.id AND mr.user_id = ?
+        LEFT JOIN users u ON u.id = m.sender_id
+        WHERE m.sender_id != ? AND m.deleted_at IS NULL AND mr.delivered_at IS NULL
+        ORDER BY m.id ASC
+        LIMIT ?
+        """,
+        (user_id, user_id, user_id, batch_size),
+        fetch="all",
+    )
+
+
+def can_see_presence(viewer_id: int, target_id: int) -> bool:
+    """Mutual privacy check: if viewer hides last seen, viewer cannot see target's either."""
+    if viewer_id == target_id:
+        return True
+    if _is_blocked_between(viewer_id, target_id):
+        return False
+    v_set = get_user_settings(viewer_id)
+    if v_set["last_seen_visibility"] == "nobody":
+        return False
+    t_set = get_user_settings(target_id)
+    if t_set["last_seen_visibility"] == "nobody":
+        return False
+    if t_set["last_seen_visibility"] == "contacts" and not _is_in_contacts(target_id, viewer_id):
+        return False
+    return True
+
+
+def get_shared_conversation_user_ids(user_id: int) -> list[int]:
+    """Return distinct user_ids sharing at least one conversation with user_id."""
+    rows = _run_query(
+        """
+        SELECT DISTINCT cm2.user_id
+        FROM conversation_members cm1
+        JOIN conversation_members cm2 ON cm2.conversation_id = cm1.conversation_id
+        WHERE cm1.user_id = ? AND cm2.user_id != ?
+        """,
+        (user_id, user_id),
+        fetch="all",
+    )
+    return [int(r["user_id"]) for r in rows]
+
+
+def list_user_conversations(user_id: int, online_user_ids: set[int] | None = None) -> list[dict[str, Any]]:
+    """List conversations for user_id ordered pinned first then last_message_id desc."""
+    online_set = online_user_ids or set()
+    rows = _run_query(
+        """
+        SELECT c.*, cm.role AS my_role, cm.last_read_message_id, cm.muted_until, cm.pinned, cm.archived
+        FROM conversations c
+        JOIN conversation_members cm ON cm.conversation_id = c.id
+        WHERE cm.user_id = ?
+        ORDER BY cm.pinned DESC, COALESCE(c.last_message_id, 0) DESC, c.id DESC
+        """,
+        (user_id,),
+        fetch="all",
+    )
+    my_settings = get_user_settings(user_id)
+    out = []
+    for r in rows:
+        cid = int(r["id"])
+        member_ids = get_conversation_member_ids(cid)
+        last_msg = None
+        if r["last_message_id"]:
+            lm = _run_query(
+                """
+                SELECT m.*, u.username AS sender_username, u.display_name AS sender_display_name
+                FROM messages m
+                LEFT JOIN users u ON u.id = m.sender_id
+                WHERE m.id = ?
+                """,
+                (int(r["last_message_id"]),),
+                fetch="one",
+            )
+            if lm is not None:
+                tick = None
+                if int(lm["sender_id"]) == user_id:
+                    allow_read = bool(my_settings["read_receipts"])
+                    tick = get_message_tick_status(int(lm["id"]), user_id, member_ids, allow_read_ticks=allow_read)
+                last_msg = {
+                    "id": int(lm["id"]),
+                    "sender_id": int(lm["sender_id"]),
+                    "sender_username": lm["sender_username"] or "system",
+                    "text": "Message deleted" if lm["deleted_at"] is not None else lm["text"],
+                    "kind": lm["kind"],
+                    "ts": int(lm["ts"]),
+                    "tick": tick,
+                }
+
+        unread_row = _run_query(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM messages
+            WHERE conversation_id = ? AND id > ? AND sender_id != ? AND deleted_at IS NULL
+            """,
+            (cid, int(r["last_read_message_id"] or 0), user_id),
+            fetch="one",
+        )
+        other_user = None
+        if r["type"] == "dm":
+            other_ids = [uid for uid in member_ids if uid != user_id]
+            if other_ids:
+                ou = get_user_by_id(other_ids[0])
+                if ou is not None:
+                    vis = can_see_presence(user_id, ou["id"])
+                    other_user = {
+                        "id": ou["id"],
+                        "username": ou["username"],
+                        "display_name": ou["display_name"],
+                        "about": ou["about"],
+                        "avatar_color": ou["avatar_color"],
+                        "avatar_data": ou["avatar_data"],
+                        "online": (ou["id"] in online_set) if vis else False,
+                        "last_seen_at": ou["last_seen_at"] if vis else None,
+                    }
+
+        out.append(
+            {
+                "id": cid,
+                "type": r["type"],
+                "name": r["name"],
+                "description": r["description"],
+                "avatar_color": int(r["avatar_color"]),
+                "invite_code": r["invite_code"],
+                "pinned": bool(r["pinned"]),
+                "archived": bool(r["archived"]),
+                "muted_until": r["muted_until"],
+                "last_read_message_id": int(r["last_read_message_id"] or 0),
+                "unread_count": int(unread_row["cnt"]) if unread_row else 0,
+                "last_message": last_msg,
+                "other_user": other_user,
+                "member_count": len(member_ids),
+            }
+        )
+    return out
+
+
+def get_conversation_messages(
+    conversation_id: int,
+    user_id: int,
+    before_id: int | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Cursor-paged messages (newest first) for a conversation."""
+    limit = max(1, min(100, limit))
+    params: list[Any] = [conversation_id]
+    before_sql = ""
+    if before_id is not None:
+        before_sql = "AND m.id < ?"
+        params.append(before_id)
+    params.append(limit)
+    rows = _run_query(
+        f"""
+        SELECT m.*, u.username AS sender_username, u.display_name AS sender_display_name,
+               u.avatar_color AS sender_avatar_color, u.avatar_data AS sender_avatar_data
+        FROM messages m
+        LEFT JOIN users u ON u.id = m.sender_id
+        WHERE m.conversation_id = ? {before_sql}
+        ORDER BY m.id DESC
+        LIMIT ?
+        """,
+        tuple(params),
+        fetch="all",
+    )
+    member_ids = get_conversation_member_ids(conversation_id)
+    my_rr = get_user_settings(user_id)["read_receipts"]
+    out = []
+    for r in rows:
+        tick = None
+        if int(r["sender_id"]) == user_id:
+            tick = get_message_tick_status(int(r["id"]), user_id, member_ids, allow_read_ticks=my_rr)
+        out.append(
+            {
+                "id": int(r["id"]),
+                "conversation_id": int(r["conversation_id"]),
+                "sender_id": int(r["sender_id"]),
+                "sender_username": r["sender_username"] or "system",
+                "sender_display_name": r["sender_display_name"] or r["sender_username"] or "system",
+                "sender_avatar_color": int(r["sender_avatar_color"] or 0),
+                "sender_avatar_data": r["sender_avatar_data"],
+                "client_msg_id": r["client_msg_id"],
+                "kind": r["kind"],
+                "text": "message removed by moderator" if r["deleted_at"] is not None else r["text"],
+                "deleted": r["deleted_at"] is not None,
+                "reply_to_id": r["reply_to_id"],
+                "ts": int(r["ts"]),
+                "edited_at": r["edited_at"],
+                "tick": tick,
+            }
+        )
+    return out
+
+
+def update_conversation_member_prefs(
+    conversation_id: int,
+    user_id: int,
+    updates: dict[str, Any],
+) -> dict[str, Any]:
+    """Update pinned, muted_until, archived for a conversation member."""
+    cur = get_conversation_for_user(conversation_id, user_id)
+    if cur is None:
+        raise ValueError("Conversation not found")
+    pinned = 1 if bool(updates.get("pinned", cur["pinned"])) else 0
+    archived = 1 if bool(updates.get("archived", cur["archived"])) else 0
+    muted_until = updates.get("muted_until", cur["muted_until"])
+    _run_query(
+        """
+        UPDATE conversation_members
+        SET pinned = ?, archived = ?, muted_until = ?
+        WHERE conversation_id = ? AND user_id = ?
+        """,
+        (pinned, archived, muted_until, conversation_id, user_id),
+    )
+    updated = get_conversation_for_user(conversation_id, user_id)
+    assert updated is not None
+    return updated
+
+
 def create_report(message_id: int, reporter: str, reason: str) -> dict[str, Any]:
     """Create a message report enforcing duplicate and 5/hour rate limits."""
     msg = _run_query(
-        "SELECT id, sender, text FROM messages WHERE id = ?",
+        """
+        SELECT m.id, COALESCE(u.username, 'system') AS sender, m.text
+        FROM messages m
+        LEFT JOIN users u ON u.id = m.sender_id
+        WHERE m.id = ?
+        """,
         (message_id,),
         fetch="one",
     )
@@ -1800,6 +2548,7 @@ _SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
     "require_encryption": {"type": "bool", "default": False},
     "welcome_message": {"type": "str", "max": 200, "default": ""},
     "heartbeat_timeout": {"type": "int", "min": 10, "max": 120, "default": HEARTBEAT_TIMEOUT},
+    "auto_join_lobby": {"type": "bool", "default": True},
 }
 
 _settings_lock = threading.Lock()
@@ -1997,7 +2746,12 @@ def get_db_overview_stats(now_ts: int | None = None) -> dict[str, Any]:
     since_24h = now - 86400
 
     msg_rows = _run_query(
-        "SELECT ts, room FROM messages WHERE deleted = 0 AND ts >= ?",
+        """
+        SELECT m.ts, COALESCE(c.name, 'Lobby') AS room
+        FROM messages m
+        LEFT JOIN conversations c ON c.id = m.conversation_id
+        WHERE m.deleted_at IS NULL AND m.ts >= ?
+        """,
         (since_24h,),
         fetch="all",
     )
@@ -2286,6 +3040,12 @@ def create_user(
         """,
         (uid,),
     )
+    try:
+        if get_setting("auto_join_lobby"):
+            lobby = ensure_lobby_conversation()
+            add_conversation_member(lobby["id"], uid, role="member")
+    except Exception:
+        pass
     user = get_user_by_id(uid)
     assert user is not None
     return user
@@ -2612,3 +3372,552 @@ def delete_all_sessions(user_id: int, keep_token_hash: str | None = None) -> Non
 def touch_user_last_seen(user_id: int) -> None:
     """Update last_seen_at for user_id."""
     _run_query("UPDATE users SET last_seen_at = ? WHERE id = ?", (int(time.time()), user_id))
+
+
+# --- Conversations, messages, receipts & presence (Phase 14B) ---
+
+
+def ensure_lobby_conversation() -> dict[str, Any]:
+    """Return the default 'Lobby' group conversation, creating it if missing."""
+    row = _run_query(
+        "SELECT * FROM conversations WHERE type = 'group' AND LOWER(name) = 'lobby' ORDER BY id ASC LIMIT 1",
+        fetch="one",
+    )
+    if row is not None:
+        return dict(row)
+    now = int(time.time())
+    inv = _gen_invite_code()
+    if _use_postgres():
+        r = _run_query(
+            """
+            INSERT INTO conversations (type, name, description, avatar_color, created_by, created_at, invite_code)
+            VALUES ('group', 'Lobby', 'Public NetChat lobby', 0, 0, ?, ?)
+            RETURNING id
+            """,
+            (now, inv),
+            fetch="one",
+        )
+        cid = int(r["id"])
+    else:
+        cid = int(
+            _run_query(
+                """
+                INSERT INTO conversations (type, name, description, avatar_color, created_by, created_at, invite_code)
+                VALUES ('group', 'Lobby', 'Public NetChat lobby', 0, 0, ?, ?)
+                """,
+                (now, inv),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+    row = _run_query("SELECT * FROM conversations WHERE id = ?", (cid,), fetch="one")
+    return dict(row) if row else {"id": cid, "type": "group", "name": "Lobby"}
+
+
+def add_conversation_member(conversation_id: int, user_id: int, role: str = "member") -> None:
+    """Add user_id to conversation_id idempotently."""
+    now = int(time.time())
+    _run_query(
+        """
+        INSERT INTO conversation_members (conversation_id, user_id, role, joined_at, last_read_message_id, pinned, archived)
+        VALUES (?, ?, ?, ?, 0, 0, 0)
+        ON CONFLICT(conversation_id, user_id) DO NOTHING
+        """,
+        (conversation_id, user_id, role, now),
+    )
+
+
+def is_conversation_member(conversation_id: int, user_id: int) -> bool:
+    """Return True if user_id is a member of conversation_id."""
+    row = _run_query(
+        "SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?",
+        (conversation_id, user_id),
+        fetch="one",
+    )
+    return row is not None
+
+
+def get_conversation_for_user(conversation_id: int, user_id: int) -> dict[str, Any] | None:
+    """Return conversation dict only if user_id is a member."""
+    row = _run_query(
+        """
+        SELECT c.*, cm.role AS my_role, cm.last_read_message_id, cm.muted_until, cm.pinned, cm.archived
+        FROM conversations c
+        JOIN conversation_members cm ON cm.conversation_id = c.id
+        WHERE c.id = ? AND cm.user_id = ?
+        """,
+        (conversation_id, user_id),
+        fetch="one",
+    )
+    if row is None:
+        return None
+    row["pinned"] = bool(row["pinned"])
+    row["archived"] = bool(row["archived"])
+    return row
+
+
+def get_conversation_member_ids(conversation_id: int) -> list[int]:
+    """Return all user_ids belonging to conversation_id."""
+    rows = _run_query(
+        "SELECT user_id FROM conversation_members WHERE conversation_id = ?",
+        (conversation_id,),
+        fetch="all",
+    )
+    return [int(r["user_id"]) for r in rows]
+
+
+def _is_blocked_between(user_a: int, user_b: int) -> bool:
+    """Check optional blocks table if present."""
+    try:
+        row = _run_query(
+            """
+            SELECT 1 FROM blocks
+            WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)
+            """,
+            (user_a, user_b, user_b, user_a),
+            fetch="one",
+        )
+        return row is not None
+    except Exception:
+        return False
+
+
+def _is_in_contacts(owner_id: int, target_id: int) -> bool:
+    """Check optional contacts table if present."""
+    try:
+        row = _run_query(
+            "SELECT 1 FROM contacts WHERE owner_id = ? AND contact_user_id = ?",
+            (owner_id, target_id),
+            fetch="one",
+        )
+        return row is not None
+    except Exception:
+        return False
+
+
+def get_or_create_dm(user_id: int, target_user_id: int) -> dict[str, Any]:
+    """Return existing DM conversation or create it lazily after privacy/block checks."""
+    if user_id == target_user_id:
+        raise ValueError("Cannot start a direct message with yourself.")
+    target = get_user_by_id(target_user_id)
+    if target is None or not target["is_active"]:
+        raise ValueError("Cannot message this user.")
+    if _is_blocked_between(user_id, target_user_id):
+        raise ValueError("Cannot message this user.")
+    t_settings = get_user_settings(target_user_id)
+    if t_settings["who_can_message"] == "contacts" and not _is_in_contacts(target_user_id, user_id):
+        raise ValueError("This user only accepts messages from contacts.")
+
+    dm_key = f"{min(user_id, target_user_id)}:{max(user_id, target_user_id)}"
+    existing = _run_query("SELECT * FROM conversations WHERE dm_key = ?", (dm_key,), fetch="one")
+    if existing is not None:
+        add_conversation_member(int(existing["id"]), user_id)
+        add_conversation_member(int(existing["id"]), target_user_id)
+        return dict(existing)
+
+    now = int(time.time())
+    if _use_postgres():
+        r = _run_query(
+            """
+            INSERT INTO conversations (type, dm_key, name, description, avatar_color, created_by, created_at)
+            VALUES ('dm', ?, '', '', 0, ?, ?) RETURNING id
+            """,
+            (dm_key, user_id, now),
+            fetch="one",
+        )
+        cid = int(r["id"])
+    else:
+        cid = int(
+            _run_query(
+                """
+                INSERT INTO conversations (type, dm_key, name, description, avatar_color, created_by, created_at)
+                VALUES ('dm', ?, '', '', 0, ?, ?)
+                """,
+                (dm_key, user_id, now),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+    add_conversation_member(cid, user_id)
+    add_conversation_member(cid, target_user_id)
+    row = _run_query("SELECT * FROM conversations WHERE id = ?", (cid,), fetch="one")
+    return dict(row) if row else {"id": cid, "type": "dm", "dm_key": dm_key}
+
+
+def save_conv_message(
+    conversation_id: int,
+    sender_id: int,
+    client_msg_id: str,
+    text: str,
+    kind: str = "text",
+    reply_to_id: int | None = None,
+    ts: int | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Save message idempotently by (sender_id, client_msg_id). Returns (msg_dict, is_duplicate)."""
+    existing = _run_query(
+        """
+        SELECT m.*, u.username AS sender_username, u.display_name AS sender_display_name,
+               u.avatar_color AS sender_avatar_color, u.avatar_data AS sender_avatar_data
+        FROM messages m
+        LEFT JOIN users u ON u.id = m.sender_id
+        WHERE m.sender_id = ? AND m.client_msg_id = ?
+        """,
+        (sender_id, client_msg_id),
+        fetch="one",
+    )
+    if existing is not None:
+        return dict(existing), True
+
+    now = int(ts if ts is not None else time.time())
+    if _use_postgres():
+        r = _run_query(
+            """
+            INSERT INTO messages (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts)
+            VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id
+            """,
+            (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, now),
+            fetch="one",
+        )
+        mid = int(r["id"])
+    else:
+        mid = int(
+            _run_query(
+                """
+                INSERT INTO messages (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, now),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+    _run_query("UPDATE conversations SET last_message_id = ? WHERE id = ?", (mid, conversation_id))
+    row = _run_query(
+        """
+        SELECT m.*, u.username AS sender_username, u.display_name AS sender_display_name,
+               u.avatar_color AS sender_avatar_color, u.avatar_data AS sender_avatar_data
+        FROM messages m
+        LEFT JOIN users u ON u.id = m.sender_id
+        WHERE m.id = ?
+        """,
+        (mid,),
+        fetch="one",
+    )
+    return dict(row), False
+
+
+def mark_message_delivered(message_id: int, user_id: int, ts: int | None = None) -> bool:
+    """Record delivered_at for (message_id, user_id) if not already recorded."""
+    now = int(ts if ts is not None else time.time())
+    existing = _run_query(
+        "SELECT delivered_at FROM message_receipts WHERE message_id = ? AND user_id = ?",
+        (message_id, user_id),
+        fetch="one",
+    )
+    if existing is not None and existing["delivered_at"] is not None:
+        return False
+    _run_query(
+        """
+        INSERT INTO message_receipts (message_id, user_id, delivered_at, read_at)
+        VALUES (?, ?, ?, NULL)
+        ON CONFLICT(message_id, user_id) DO UPDATE SET
+            delivered_at = COALESCE(message_receipts.delivered_at, EXCLUDED.delivered_at)
+        """,
+        (message_id, user_id, now),
+    )
+    return True
+
+
+def mark_messages_read(
+    conversation_id: int, user_id: int, up_to_id: int, ts: int | None = None
+) -> list[dict[str, Any]]:
+    """Mark messages <= up_to_id as read by user_id; return newly read [{id, sender_id}]."""
+    now = int(ts if ts is not None else time.time())
+    _run_query(
+        """
+        UPDATE conversation_members
+        SET last_read_message_id = CASE WHEN last_read_message_id < ? THEN ? ELSE last_read_message_id END
+        WHERE conversation_id = ? AND user_id = ?
+        """,
+        (up_to_id, up_to_id, conversation_id, user_id),
+    )
+    unread_rows = _run_query(
+        """
+        SELECT m.id, m.sender_id
+        FROM messages m
+        LEFT JOIN message_receipts mr ON mr.message_id = m.id AND mr.user_id = ?
+        WHERE m.conversation_id = ? AND m.id <= ? AND m.sender_id != ? AND m.deleted_at IS NULL
+              AND (mr.read_at IS NULL)
+        ORDER BY m.id ASC
+        """,
+        (user_id, conversation_id, up_to_id, user_id),
+        fetch="all",
+    )
+    for r in unread_rows:
+        _run_query(
+            """
+            INSERT INTO message_receipts (message_id, user_id, delivered_at, read_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(message_id, user_id) DO UPDATE SET
+                delivered_at = COALESCE(message_receipts.delivered_at, EXCLUDED.delivered_at),
+                read_at = COALESCE(message_receipts.read_at, EXCLUDED.read_at)
+            """,
+            (int(r["id"]), user_id, now, now),
+        )
+    return [{"id": int(r["id"]), "sender_id": int(r["sender_id"])} for r in unread_rows]
+
+
+def get_message_tick_status(
+    message_id: int,
+    sender_id: int,
+    member_ids: list[int],
+    allow_read_ticks: bool = True,
+) -> str:
+    """Compute 'sent', 'delivered', or 'read' for a message based on member receipts."""
+    others = [uid for uid in member_ids if uid != sender_id]
+    if not others:
+        return "sent"
+    rows = _run_query(
+        "SELECT user_id, delivered_at, read_at FROM message_receipts WHERE message_id = ?",
+        (message_id,),
+        fetch="all",
+    )
+    rec_map = {int(r["user_id"]): r for r in rows}
+    all_delivered = all(
+        uid in rec_map and rec_map[uid]["delivered_at"] is not None for uid in others
+    )
+    if not all_delivered:
+        return "sent"
+    if allow_read_ticks:
+        all_read = all(
+            uid in rec_map and rec_map[uid]["read_at"] is not None for uid in others
+        )
+        if all_read:
+            return "read"
+    return "delivered"
+
+
+def get_undelivered_messages_for_user(user_id: int, batch_size: int = 200) -> list[dict[str, Any]]:
+    """Return undelivered messages for user_id across all their conversations (batch_size)."""
+    return _run_query(
+        """
+        SELECT m.*, u.username AS sender_username, u.display_name AS sender_display_name,
+               u.avatar_color AS sender_avatar_color, u.avatar_data AS sender_avatar_data
+        FROM messages m
+        JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = ?
+        LEFT JOIN message_receipts mr ON mr.message_id = m.id AND mr.user_id = ?
+        LEFT JOIN users u ON u.id = m.sender_id
+        WHERE m.sender_id != ? AND m.deleted_at IS NULL AND mr.delivered_at IS NULL
+        ORDER BY m.id ASC
+        LIMIT ?
+        """,
+        (user_id, user_id, user_id, batch_size),
+        fetch="all",
+    )
+
+
+def can_see_presence(viewer_id: int, target_id: int) -> bool:
+    """Mutual privacy check: if viewer hides last seen, viewer cannot see target's either."""
+    if viewer_id == target_id:
+        return True
+    if _is_blocked_between(viewer_id, target_id):
+        return False
+    v_set = get_user_settings(viewer_id)
+    if v_set["last_seen_visibility"] == "nobody":
+        return False
+    t_set = get_user_settings(target_id)
+    if t_set["last_seen_visibility"] == "nobody":
+        return False
+    if t_set["last_seen_visibility"] == "contacts" and not _is_in_contacts(target_id, viewer_id):
+        return False
+    return True
+
+
+def get_shared_conversation_user_ids(user_id: int) -> list[int]:
+    """Return distinct user_ids sharing at least one conversation with user_id."""
+    rows = _run_query(
+        """
+        SELECT DISTINCT cm2.user_id
+        FROM conversation_members cm1
+        JOIN conversation_members cm2 ON cm2.conversation_id = cm1.conversation_id
+        WHERE cm1.user_id = ? AND cm2.user_id != ?
+        """,
+        (user_id, user_id),
+        fetch="all",
+    )
+    return [int(r["user_id"]) for r in rows]
+
+
+def list_user_conversations(user_id: int, online_user_ids: set[int] | None = None) -> list[dict[str, Any]]:
+    """List conversations for user_id ordered pinned first then last_message_id desc."""
+    online_set = online_user_ids or set()
+    rows = _run_query(
+        """
+        SELECT c.*, cm.role AS my_role, cm.last_read_message_id, cm.muted_until, cm.pinned, cm.archived
+        FROM conversations c
+        JOIN conversation_members cm ON cm.conversation_id = c.id
+        WHERE cm.user_id = ?
+        ORDER BY cm.pinned DESC, COALESCE(c.last_message_id, 0) DESC, c.id DESC
+        """,
+        (user_id,),
+        fetch="all",
+    )
+    my_settings = get_user_settings(user_id)
+    out = []
+    for r in rows:
+        cid = int(r["id"])
+        member_ids = get_conversation_member_ids(cid)
+        last_msg = None
+        if r["last_message_id"]:
+            lm = _run_query(
+                """
+                SELECT m.*, u.username AS sender_username, u.display_name AS sender_display_name
+                FROM messages m
+                LEFT JOIN users u ON u.id = m.sender_id
+                WHERE m.id = ?
+                """,
+                (int(r["last_message_id"]),),
+                fetch="one",
+            )
+            if lm is not None:
+                tick = None
+                if int(lm["sender_id"]) == user_id:
+                    allow_read = bool(my_settings["read_receipts"])
+                    tick = get_message_tick_status(int(lm["id"]), user_id, member_ids, allow_read_ticks=allow_read)
+                last_msg = {
+                    "id": int(lm["id"]),
+                    "sender_id": int(lm["sender_id"]),
+                    "sender_username": lm["sender_username"] or "system",
+                    "text": "Message deleted" if lm["deleted_at"] is not None else lm["text"],
+                    "kind": lm["kind"],
+                    "ts": int(lm["ts"]),
+                    "tick": tick,
+                }
+
+        unread_row = _run_query(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM messages
+            WHERE conversation_id = ? AND id > ? AND sender_id != ? AND deleted_at IS NULL
+            """,
+            (cid, int(r["last_read_message_id"] or 0), user_id),
+            fetch="one",
+        )
+        other_user = None
+        if r["type"] == "dm":
+            other_ids = [uid for uid in member_ids if uid != user_id]
+            if other_ids:
+                ou = get_user_by_id(other_ids[0])
+                if ou is not None:
+                    vis = can_see_presence(user_id, ou["id"])
+                    other_user = {
+                        "id": ou["id"],
+                        "username": ou["username"],
+                        "display_name": ou["display_name"],
+                        "about": ou["about"],
+                        "avatar_color": ou["avatar_color"],
+                        "avatar_data": ou["avatar_data"],
+                        "online": (ou["id"] in online_set) if vis else False,
+                        "last_seen_at": ou["last_seen_at"] if vis else None,
+                    }
+
+        out.append(
+            {
+                "id": cid,
+                "type": r["type"],
+                "name": r["name"],
+                "description": r["description"],
+                "avatar_color": int(r["avatar_color"]),
+                "invite_code": r["invite_code"],
+                "pinned": bool(r["pinned"]),
+                "archived": bool(r["archived"]),
+                "muted_until": r["muted_until"],
+                "last_read_message_id": int(r["last_read_message_id"] or 0),
+                "unread_count": int(unread_row["cnt"]) if unread_row else 0,
+                "last_message": last_msg,
+                "other_user": other_user,
+                "member_count": len(member_ids),
+            }
+        )
+    return out
+
+
+def get_conversation_messages(
+    conversation_id: int,
+    user_id: int,
+    before_id: int | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Cursor-paged messages (newest first) for a conversation."""
+    limit = max(1, min(100, limit))
+    params: list[Any] = [conversation_id]
+    before_sql = ""
+    if before_id is not None:
+        before_sql = "AND m.id < ?"
+        params.append(before_id)
+    params.append(limit)
+    rows = _run_query(
+        f"""
+        SELECT m.*, u.username AS sender_username, u.display_name AS sender_display_name,
+               u.avatar_color AS sender_avatar_color, u.avatar_data AS sender_avatar_data
+        FROM messages m
+        LEFT JOIN users u ON u.id = m.sender_id
+        WHERE m.conversation_id = ? {before_sql}
+        ORDER BY m.id DESC
+        LIMIT ?
+        """,
+        tuple(params),
+        fetch="all",
+    )
+    member_ids = get_conversation_member_ids(conversation_id)
+    my_rr = get_user_settings(user_id)["read_receipts"]
+    out = []
+    for r in rows:
+        tick = None
+        if int(r["sender_id"]) == user_id:
+            tick = get_message_tick_status(int(r["id"]), user_id, member_ids, allow_read_ticks=my_rr)
+        out.append(
+            {
+                "id": int(r["id"]),
+                "conversation_id": int(r["conversation_id"]),
+                "sender_id": int(r["sender_id"]),
+                "sender_username": r["sender_username"] or "system",
+                "sender_display_name": r["sender_display_name"] or r["sender_username"] or "system",
+                "sender_avatar_color": int(r["sender_avatar_color"] or 0),
+                "sender_avatar_data": r["sender_avatar_data"],
+                "client_msg_id": r["client_msg_id"],
+                "kind": r["kind"],
+                "text": "message removed by moderator" if r["deleted_at"] is not None else r["text"],
+                "deleted": r["deleted_at"] is not None,
+                "reply_to_id": r["reply_to_id"],
+                "ts": int(r["ts"]),
+                "edited_at": r["edited_at"],
+                "tick": tick,
+            }
+        )
+    return out
+
+
+def update_conversation_member_prefs(
+    conversation_id: int,
+    user_id: int,
+    updates: dict[str, Any],
+) -> dict[str, Any]:
+    """Update pinned, muted_until, archived for a conversation member."""
+    cur = get_conversation_for_user(conversation_id, user_id)
+    if cur is None:
+        raise ValueError("Conversation not found")
+    pinned = 1 if bool(updates.get("pinned", cur["pinned"])) else 0
+    archived = 1 if bool(updates.get("archived", cur["archived"])) else 0
+    muted_until = updates.get("muted_until", cur["muted_until"])
+    _run_query(
+        """
+        UPDATE conversation_members
+        SET pinned = ?, archived = ?, muted_until = ?
+        WHERE conversation_id = ? AND user_id = ?
+        """,
+        (pinned, archived, muted_until, conversation_id, user_id),
+    )
+    updated = get_conversation_for_user(conversation_id, user_id)
+    assert updated is not None
+    return updated
