@@ -1031,3 +1031,35 @@ input[type="password"] {
 .typing-indicator[hidden] {
   display: none;
 }
+
+
+/* ===== Phase 7: Light Theme Variables ===== */
+[data-theme="light"] {
+  --bg: #f1f5f9;
+  --surface: #ffffff;
+  --surface-alt: #f8fafc;
+  --border: #cbd5e1;
+  --text: #0f172a;
+  --muted: #475569;
+  --accent: #0284c7;
+}
+
+[data-theme="light"] .msg-own {
+  background: #dbeafe;
+  border-color: #93c5fd;
+  color: #0f172a;
+}
+
+[data-theme="light"] .msg-other {
+  background: #e2e8f0;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+
+[data-theme="light"] .msg-sender {
+  color: #0f172a;
+}
+
+[data-theme="light"] thead th {
+  background: #e2e8f0;
+}

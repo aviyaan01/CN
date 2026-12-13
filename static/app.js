@@ -38,6 +38,7 @@
   const fileStatusEl = document.getElementById("file-status");
   const chatLayoutEl = document.querySelector(".chat-layout");
   const protocolToggleBtn = document.getElementById("protocol-toggle");
+  const themeToggleBtn = document.getElementById("theme-toggle");
   const protocolPanelEl = document.getElementById("protocol-panel");
   const protocolLogEl = document.getElementById("protocol-log");
   const protocolClearBtn = document.getElementById("protocol-clear");
@@ -248,6 +249,31 @@
 
     sendWs({ type: "file_end", sha256 });
     fileInputEl.value = "";
+  });
+
+  function applyTheme(theme) {
+    const isLight = theme === "light";
+    document.documentElement.setAttribute("data-theme", isLight ? "light" : "dark");
+    themeToggleBtn.textContent = isLight ? "Dark Mode" : "Light Mode";
+    try {
+      localStorage.setItem("netchat_theme", isLight ? "light" : "dark");
+    } catch {
+      // Ignore storage errors in restricted contexts
+    }
+  }
+
+  try {
+    const savedTheme = localStorage.getItem("netchat_theme");
+    if (savedTheme === "light" || savedTheme === "dark") {
+      applyTheme(savedTheme);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+
+  themeToggleBtn.addEventListener("click", () => {
+    const current = document.documentElement.getAttribute("data-theme");
+    applyTheme(current === "light" ? "dark" : "light");
   });
 
   if (!hasWebCrypto) {
@@ -929,6 +955,31 @@
 
     sendWs({ type: "file_end", sha256 });
     fileInputEl.value = "";
+  });
+
+  function applyTheme(theme) {
+    const isLight = theme === "light";
+    document.documentElement.setAttribute("data-theme", isLight ? "light" : "dark");
+    themeToggleBtn.textContent = isLight ? "Dark Mode" : "Light Mode";
+    try {
+      localStorage.setItem("netchat_theme", isLight ? "light" : "dark");
+    } catch {
+      // Ignore storage errors in restricted contexts
+    }
+  }
+
+  try {
+    const savedTheme = localStorage.getItem("netchat_theme");
+    if (savedTheme === "light" || savedTheme === "dark") {
+      applyTheme(savedTheme);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+
+  themeToggleBtn.addEventListener("click", () => {
+    const current = document.documentElement.getAttribute("data-theme");
+    applyTheme(current === "light" ? "dark" : "light");
   });
 
   if (!hasWebCrypto) {
