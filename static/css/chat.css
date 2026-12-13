@@ -238,8 +238,29 @@
   transition: opacity var(--dur-fast) ease;
 }
 
-.msg-bubble:hover .msg-hover-time {
+.msg-bubble:hover .msg-hover-time,
+.msg-bubble:hover .msg-hover-btn {
   opacity: 1;
+}
+
+.msg-hover-btn {
+  opacity: 0;
+  transition: opacity var(--dur-fast) ease;
+}
+
+.msg-removed {
+  font-style: italic;
+  color: var(--muted);
+}
+
+.mute-banner {
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(251, 191, 36, 0.16);
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  color: var(--warning);
+  font-size: var(--text-xs);
+  font-weight: 600;
 }
 
 .msg-system-pill {

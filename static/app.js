@@ -31,6 +31,13 @@ import { apiUrl, confirmModal, initAppShell, startGuidedTour, toast, toggleTheme
   const announcementBanner = document.getElementById("announcement-banner");
   const announcementText = document.getElementById("announcement-text");
   const announcementClose = document.getElementById("announcement-close");
+  const muteBanner = document.getElementById("mute-banner");
+  const muteText = document.getElementById("mute-text");
+  const roomTopicEl = document.getElementById("room-topic");
+  const roomLockedBadge = document.getElementById("room-locked-badge");
+  const roomRoBadge = document.getElementById("room-ro-badge");
+  let muteCountdownTimer = null;
+  let activePinnedAnnouncementId = null;
 
   const messagesEl = document.getElementById("messages");
   const chatSkeletonsEl = document.getElementById("chat-skeletons");
@@ -225,6 +232,7 @@ import { apiUrl, confirmModal, initAppShell, startGuidedTour, toast, toggleTheme
 
       const wrap = document.createElement("div");
       wrap.className = "msg-wrap " + (isOwn ? "own" : "other") + (grouped ? " grouped" : "");
+      if (rawMsg && rawMsg.id) wrap.dataset.msgId = String(rawMsg.id);
 
       const avatar = document.createElement("div");
       avatar.className = "avatar";
@@ -250,6 +258,15 @@ import { apiUrl, confirmModal, initAppShell, startGuidedTour, toast, toggleTheme
         traceBtn.textContent = "Trace";
         traceBtn.addEventListener("click", () => renderLayerMap(rawMsg));
         meta.appendChild(traceBtn);
+
+        if (rawMsg.id && !isOwn) {
+          const reportBtn = document.createElement("button");
+          reportBtn.type = "button";
+          reportBtn.className = "btn-mini msg-hover-btn";
+          reportBtn.textContent = "Report";
+          reportBtn.addEventListener("click", () => openReportPrompt(rawMsg.id, sender));
+          meta.appendChild(reportBtn);
+        }
       }
 
       const body = document.createElement("div");
@@ -547,6 +564,44 @@ import { apiUrl, confirmModal, initAppShell, startGuidedTour, toast, toggleTheme
       if (!msg.target || msg.target === currentRoom) showUserTyping(msg.user);
       return;
     }
+    if (msg.type === "cmd" && msg.name === "warn") {
+      toast(`Warning: ${msg.text || "Please follow chat rules."}`, "warning", 6000);
+      appendMessageRow({ kind: "error", text: `⚠️ Warning: ${msg.text || ""}` });
+      return;
+    }
+    if (msg.type === "cmd" && msg.name === "muted") {
+      showMuteBanner(msg.until_ts, msg.reason);
+      return;
+    }
+    if (msg.type === "cmd" && msg.name === "unmuted") {
+      clearMuteBanner();
+      toast("You have been unmuted.", "info");
+      return;
+    }
+    if (msg.type === "cmd" && msg.name === "message_deleted") {
+      const targetWrap = messagesEl.querySelector(`[data-msg-id="${msg.id}"]`);
+      if (targetWrap) {
+        const bodyEl = targetWrap.querySelector(".msg-text");
+        if (bodyEl) {
+          bodyEl.textContent = "message removed by moderator";
+          bodyEl.classList.add("msg-removed");
+        }
+      }
+      return;
+    }
+    if (msg.type === "cmd" && msg.name === "room_updated" && msg.meta) {
+      if (roomTopicEl) roomTopicEl.textContent = msg.meta.topic ? `— ${msg.meta.topic}` : "";
+      if (roomLockedBadge) roomLockedBadge.hidden = !msg.meta.locked;
+      if (roomRoBadge) roomRoBadge.hidden = !msg.meta.read_only;
+      return;
+    }
+    if (msg.type === "cmd" && msg.name === "announcement_removed") {
+      if (activePinnedAnnouncementId === msg.id) {
+        activePinnedAnnouncementId = null;
+        announcementBanner.hidden = true;
+      }
+      return;
+    }
     if (msg.type === "file_ack") {
       if (pendingAckResolve) {
         const resolve = pendingAckResolve;
@@ -635,6 +690,7 @@ import { apiUrl, confirmModal, initAppShell, startGuidedTour, toast, toggleTheme
         appendMessageRow({ kind: "error", text: `CRC32 mismatch from ${msg.from || "server"}` });
       }
       if (msg.announcement === true) {
+        activePinnedAnnouncementId = msg.id || null;
         announcementText.textContent = displayText;
         announcementBanner.hidden = false;
         return;
@@ -890,6 +946,90 @@ import { apiUrl, confirmModal, initAppShell, startGuidedTour, toast, toggleTheme
   });
   sidebarToggle.addEventListener("click", () => chatSidebar.classList.toggle("open"));
   announcementClose.addEventListener("click", () => (announcementBanner.hidden = true));
+
+  function clearMuteBanner() {
+    if (muteCountdownTimer) {
+      clearInterval(muteCountdownTimer);
+      muteCountdownTimer = null;
+    }
+    if (muteBanner) muteBanner.hidden = true;
+  }
+
+  function showMuteBanner(untilTs, reason) {
+    clearMuteBanner();
+    if (!muteBanner || !muteText) return;
+    const update = () => {
+      const rem = Math.max(0, Math.floor(untilTs - Date.now() / 1000));
+      if (rem <= 0) {
+        clearMuteBanner();
+        return;
+      }
+      const rTxt = reason ? ` (${reason})` : "";
+      muteText.textContent = `You are muted for ${rem}s${rTxt}.`;
+      muteBanner.hidden = false;
+    };
+    update();
+    muteCountdownTimer = setInterval(update, 1000);
+  }
+
+  function openReportPrompt(msgId, sender) {
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop";
+    const card = document.createElement("div");
+    card.className = "modal-card";
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "true");
+
+    const title = document.createElement("h2");
+    title.className = "section-title";
+    title.textContent = `Report message from ${sender}`;
+
+    const form = document.createElement("form");
+    form.style.cssText = "display:flex;flex-direction:column;gap:10px;margin-top:8px;";
+
+    const select = document.createElement("select");
+    for (const opt of ["spam", "abuse", "harassment", "other"]) {
+      const o = document.createElement("option");
+      o.value = opt;
+      o.textContent = opt.charAt(0).toUpperCase() + opt.slice(1);
+      select.appendChild(o);
+    }
+
+    const note = document.createElement("input");
+    note.type = "text";
+    note.maxLength = 120;
+    note.placeholder = "Optional note...";
+
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;justify-content:flex-end;gap:8px;";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "btn";
+    cancel.textContent = "Cancel";
+    const submit = document.createElement("button");
+    submit.type = "submit";
+    submit.className = "btn btn-danger";
+    submit.textContent = "Submit Report";
+    row.append(cancel, submit);
+
+    form.append(select, note, row);
+    card.append(title, form);
+    backdrop.appendChild(card);
+    document.body.appendChild(backdrop);
+
+    const close = () => backdrop.remove();
+    cancel.onclick = close;
+    backdrop.onclick = (e) => { if (e.target === backdrop) close(); };
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      const extra = note.value.trim();
+      const reasonText = extra ? `${select.value}: ${extra}` : select.value;
+      sendWs({ type: "cmd", name: "report", target: String(msgId), text: reasonText });
+      toast("Report submitted to moderators.", "info");
+      close();
+    };
+    select.focus();
+  }
 
   // Encryption & Demo tools
   encToggleEl.addEventListener("change", () => {
