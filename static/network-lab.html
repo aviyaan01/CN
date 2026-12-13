@@ -64,6 +64,7 @@
       <button type="button" class="btn tab-btn" data-tab="trace">Trace</button>
       <button type="button" class="btn tab-btn" data-tab="handshake">Handshake</button>
       <button type="button" class="btn tab-btn" data-tab="websocket">WebSocket</button>
+      <button type="button" class="btn tab-btn" data-tab="backlog">Backlog</button>
     </div>
 
     <!-- Interfaces & Ports Table Panel -->
@@ -218,6 +219,68 @@
           <h4 id="exp-ws-avg">WebSocket ping/pong: —</h4>
           <div id="exp-ws-chart" class="bar-chart"></div>
         </div>
+      </div>
+    </section>
+
+    <!-- Backlog Lab Panel -->
+    <section id="lab-backlog-panel" class="card" hidden>
+      <div class="section-header">
+        <h2 class="section-title">TCP listen(backlog) Queue Lab</h2>
+        <button id="bl-run-btn" type="button" class="btn btn-primary">Run</button>
+      </div>
+
+      <div class="bl-controls">
+        <label class="bl-control">
+          <span>Backlog: <strong id="bl-backlog-val">5</strong></span>
+          <input id="bl-backlog-slider" type="range" min="1" max="20" value="5" />
+        </label>
+        <label class="bl-control">
+          <span>Clients: <strong id="bl-clients-val">12</strong></span>
+          <input id="bl-clients-slider" type="range" min="1" max="30" value="12" />
+        </label>
+        <label class="bl-control">
+          <span>Mode:</span>
+          <select id="bl-mode-select">
+            <option value="no_accept">no_accept (queue fills)</option>
+            <option value="slow_accept">slow_accept (1 accept / 0.5s)</option>
+          </select>
+        </label>
+      </div>
+
+      <p id="bl-error" class="error-text" hidden></p>
+
+      <!-- Visual Accept Queue -->
+      <div class="bl-stage">
+        <div class="bl-incoming">
+          <span class="info-label">Incoming Clients</span>
+          <div id="bl-dots" class="bl-dots"></div>
+        </div>
+        <div class="bl-queue-wrap">
+          <span class="info-label">Accept Queue (<span id="bl-slots-label">5 slots +1 OS margin</span>)</span>
+          <div id="bl-slots" class="bl-slots"></div>
+        </div>
+      </div>
+
+      <div id="bl-summary" class="ping-summary" hidden></div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Client #</th>
+              <th>Result</th>
+              <th>Connect Time (ms)</th>
+            </tr>
+          </thead>
+          <tbody id="bl-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="card help-card" style="margin-top: 12px;">
+        <h3 class="section-title">Concept</h3>
+        <p class="hint-text">
+          listen(backlog) sets how many fully handshaked connections can wait for accept(). When the queue is full, extra connections are dropped or refused. This experiment uses a separate temporary socket, so the real chat server is not affected.
+        </p>
       </div>
     </section>
 

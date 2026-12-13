@@ -65,7 +65,23 @@
   const expHttpChartEl = document.getElementById("exp-http-chart");
   const expWsChartEl = document.getElementById("exp-ws-chart");
 
+  // Backlog Lab elements
+  const blPanelEl = document.getElementById("lab-backlog-panel");
+  const blBacklogSlider = document.getElementById("bl-backlog-slider");
+  const blClientsSlider = document.getElementById("bl-clients-slider");
+  const blBacklogValEl = document.getElementById("bl-backlog-val");
+  const blClientsValEl = document.getElementById("bl-clients-val");
+  const blModeSelect = document.getElementById("bl-mode-select");
+  const blRunBtn = document.getElementById("bl-run-btn");
+  const blErrorEl = document.getElementById("bl-error");
+  const blDotsEl = document.getElementById("bl-dots");
+  const blSlotsLabelEl = document.getElementById("bl-slots-label");
+  const blSlotsEl = document.getElementById("bl-slots");
+  const blSummaryEl = document.getElementById("bl-summary");
+  const blTbodyEl = document.getElementById("bl-tbody");
+
   let pendingWsPongResolve = null;
+  let labWs = null;
 
   const HOW_TO_READ = {
     interfaces:
@@ -84,6 +100,8 @@
       "TCP establishes a reliable connection with SYN, SYN-ACK, and ACK before any data flows, and tears it down cleanly with FIN and ACK.",
     websocket:
       "WebSocket starts as a standard HTTP/1.1 GET request with Upgrade: websocket, switches to 101 Switching Protocols, and then reuses one persistent TCP socket.",
+    backlog:
+      "Linux often queues up to backlog+1 connections and drops the rest (timeout), while Windows/macOS often refuse excess connections immediately.",
   };
 
   let activeTab = "interfaces";
@@ -256,6 +274,7 @@
       termPanelEl.hidden = true;
       hsPanelEl.hidden = true;
       wsPanelEl.hidden = true;
+      blPanelEl.hidden = true;
       tableTitleEl.textContent =
         tabName === "interfaces" ? "Network Interfaces" : "Listening Ports (LISTEN)";
       if (tabName === "interfaces") loadInterfaces();
@@ -265,17 +284,27 @@
       termPanelEl.hidden = true;
       hsPanelEl.hidden = false;
       wsPanelEl.hidden = true;
+      blPanelEl.hidden = true;
     } else if (tabName === "websocket") {
       tablePanelEl.hidden = true;
       termPanelEl.hidden = true;
       hsPanelEl.hidden = true;
       wsPanelEl.hidden = false;
+      blPanelEl.hidden = true;
       loadWsUpgrades();
+    } else if (tabName === "backlog") {
+      tablePanelEl.hidden = true;
+      termPanelEl.hidden = true;
+      hsPanelEl.hidden = true;
+      wsPanelEl.hidden = true;
+      blPanelEl.hidden = false;
+      connectBacklogWs();
     } else {
       tablePanelEl.hidden = true;
       termPanelEl.hidden = false;
       hsPanelEl.hidden = true;
       wsPanelEl.hidden = true;
+      blPanelEl.hidden = true;
       const titles = {
         arp: "ARP Table",
         routes: "Routing Table",
@@ -593,6 +622,126 @@
     wsExpBtn.disabled = false;
   });
 
+  // ===== Backlog Lab Visual & WebSocket =====
+  blBacklogSlider.addEventListener("input", () => {
+    blBacklogValEl.textContent = blBacklogSlider.value;
+  });
+  blClientsSlider.addEventListener("input", () => {
+    blClientsValEl.textContent = blClientsSlider.value;
+  });
+
+  function setupBacklogVisual(backlog, clients) {
+    blSlotsLabelEl.textContent = `${backlog} slots (+1 OS margin)`;
+    blSlotsEl.replaceChildren();
+    for (let i = 0; i < backlog + 1; i++) {
+      const slot = document.createElement("div");
+      slot.className = "bl-slot" + (i === backlog ? " bl-slot-extra" : "");
+      slot.textContent = i === backlog ? "+1" : String(i + 1);
+      blSlotsEl.appendChild(slot);
+    }
+
+    blDotsEl.replaceChildren();
+    for (let i = 1; i <= clients; i++) {
+      const dot = document.createElement("span");
+      dot.className = "bl-dot dot-waiting";
+      dot.id = `bl-dot-${i}`;
+      dot.textContent = String(i);
+      blDotsEl.appendChild(dot);
+    }
+    blTbodyEl.replaceChildren();
+    blSummaryEl.hidden = true;
+  }
+
+  function handleBacklogEvent(ev) {
+    if (ev.type === "start") {
+      setupBacklogVisual(ev.backlog, ev.clients);
+      return;
+    }
+    if (ev.type === "client") {
+      const dot = document.getElementById(`bl-dot-${ev.index}`);
+      if (dot) {
+        dot.className =
+          "bl-dot " + (ev.result === "connected" ? "dot-ok" : "dot-drop");
+      }
+      if (ev.result === "connected") {
+        const freeSlot = Array.from(blSlotsEl.children).find(
+          (s) => !s.classList.contains("filled")
+        );
+        if (freeSlot) freeSlot.classList.add("filled");
+      }
+
+      const tr = document.createElement("tr");
+      const td1 = document.createElement("td");
+      td1.className = "mono";
+      td1.textContent = String(ev.index);
+      const td2 = document.createElement("td");
+      td2.className = "mono";
+      td2.textContent = ev.result;
+      const td3 = document.createElement("td");
+      td3.className = "mono";
+      td3.textContent = String(ev.ms);
+      tr.appendChild(td1);
+      tr.appendChild(td2);
+      tr.appendChild(td3);
+      blTbodyEl.appendChild(tr);
+      return;
+    }
+    if (ev.type === "accept") {
+      const filledSlot = blSlotsEl.querySelector(".bl-slot.filled");
+      if (filledSlot) filledSlot.classList.remove("filled");
+      return;
+    }
+    if (ev.type === "summary") {
+      blSummaryEl.textContent = `${ev.queued} queued, ${ev.dropped} dropped on ${ev.os}`;
+      blSummaryEl.hidden = false;
+      blRunBtn.disabled = false;
+    }
+  }
+
+  function connectBacklogWs() {
+    if (labWs && (labWs.readyState === WebSocket.OPEN || labWs.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    const token = sessionStorage.getItem(TOKEN_KEY);
+    if (!token) return;
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    labWs = new WebSocket(`${protocol}//${window.location.host}/ws/lab?token=${encodeURIComponent(token)}`);
+    labWs.addEventListener("message", (msg) => {
+      try {
+        handleBacklogEvent(JSON.parse(msg.data));
+      } catch {
+        // Ignore malformed
+      }
+    });
+  }
+
+  blRunBtn.addEventListener("click", async () => {
+    const token = sessionStorage.getItem(TOKEN_KEY);
+    if (!token) return;
+    blErrorEl.hidden = true;
+    blRunBtn.disabled = true;
+    connectBacklogWs();
+
+    const backlog = Number(blBacklogSlider.value);
+    const clients = Number(blClientsSlider.value);
+    const mode = blModeSelect.value;
+
+    const res = await fetch("/api/lab/backlog", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ backlog, clients, mode }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      blErrorEl.textContent = err.detail || `Error (${res.status})`;
+      blErrorEl.hidden = false;
+      blRunBtn.disabled = false;
+    }
+  });
+
   startLab();
     } catch {
       showLogin("Could not reach server.");
@@ -797,6 +946,126 @@
     renderBarChart(expHttpChartEl, httpTimes, "ms");
     renderBarChart(expWsChartEl, wsTimes, "ms");
     wsExpBtn.disabled = false;
+  });
+
+  // ===== Backlog Lab Visual & WebSocket =====
+  blBacklogSlider.addEventListener("input", () => {
+    blBacklogValEl.textContent = blBacklogSlider.value;
+  });
+  blClientsSlider.addEventListener("input", () => {
+    blClientsValEl.textContent = blClientsSlider.value;
+  });
+
+  function setupBacklogVisual(backlog, clients) {
+    blSlotsLabelEl.textContent = `${backlog} slots (+1 OS margin)`;
+    blSlotsEl.replaceChildren();
+    for (let i = 0; i < backlog + 1; i++) {
+      const slot = document.createElement("div");
+      slot.className = "bl-slot" + (i === backlog ? " bl-slot-extra" : "");
+      slot.textContent = i === backlog ? "+1" : String(i + 1);
+      blSlotsEl.appendChild(slot);
+    }
+
+    blDotsEl.replaceChildren();
+    for (let i = 1; i <= clients; i++) {
+      const dot = document.createElement("span");
+      dot.className = "bl-dot dot-waiting";
+      dot.id = `bl-dot-${i}`;
+      dot.textContent = String(i);
+      blDotsEl.appendChild(dot);
+    }
+    blTbodyEl.replaceChildren();
+    blSummaryEl.hidden = true;
+  }
+
+  function handleBacklogEvent(ev) {
+    if (ev.type === "start") {
+      setupBacklogVisual(ev.backlog, ev.clients);
+      return;
+    }
+    if (ev.type === "client") {
+      const dot = document.getElementById(`bl-dot-${ev.index}`);
+      if (dot) {
+        dot.className =
+          "bl-dot " + (ev.result === "connected" ? "dot-ok" : "dot-drop");
+      }
+      if (ev.result === "connected") {
+        const freeSlot = Array.from(blSlotsEl.children).find(
+          (s) => !s.classList.contains("filled")
+        );
+        if (freeSlot) freeSlot.classList.add("filled");
+      }
+
+      const tr = document.createElement("tr");
+      const td1 = document.createElement("td");
+      td1.className = "mono";
+      td1.textContent = String(ev.index);
+      const td2 = document.createElement("td");
+      td2.className = "mono";
+      td2.textContent = ev.result;
+      const td3 = document.createElement("td");
+      td3.className = "mono";
+      td3.textContent = String(ev.ms);
+      tr.appendChild(td1);
+      tr.appendChild(td2);
+      tr.appendChild(td3);
+      blTbodyEl.appendChild(tr);
+      return;
+    }
+    if (ev.type === "accept") {
+      const filledSlot = blSlotsEl.querySelector(".bl-slot.filled");
+      if (filledSlot) filledSlot.classList.remove("filled");
+      return;
+    }
+    if (ev.type === "summary") {
+      blSummaryEl.textContent = `${ev.queued} queued, ${ev.dropped} dropped on ${ev.os}`;
+      blSummaryEl.hidden = false;
+      blRunBtn.disabled = false;
+    }
+  }
+
+  function connectBacklogWs() {
+    if (labWs && (labWs.readyState === WebSocket.OPEN || labWs.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    const token = sessionStorage.getItem(TOKEN_KEY);
+    if (!token) return;
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    labWs = new WebSocket(`${protocol}//${window.location.host}/ws/lab?token=${encodeURIComponent(token)}`);
+    labWs.addEventListener("message", (msg) => {
+      try {
+        handleBacklogEvent(JSON.parse(msg.data));
+      } catch {
+        // Ignore malformed
+      }
+    });
+  }
+
+  blRunBtn.addEventListener("click", async () => {
+    const token = sessionStorage.getItem(TOKEN_KEY);
+    if (!token) return;
+    blErrorEl.hidden = true;
+    blRunBtn.disabled = true;
+    connectBacklogWs();
+
+    const backlog = Number(blBacklogSlider.value);
+    const clients = Number(blClientsSlider.value);
+    const mode = blModeSelect.value;
+
+    const res = await fetch("/api/lab/backlog", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ backlog, clients, mode }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      blErrorEl.textContent = err.detail || `Error (${res.status})`;
+      blErrorEl.hidden = false;
+      blRunBtn.disabled = false;
+    }
   });
 
   startLab();
