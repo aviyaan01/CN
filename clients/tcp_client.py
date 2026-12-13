@@ -51,7 +51,19 @@ def _print_message(msg: dict) -> None:
     ts_str = _format_ts(msg.get("ts"))
     room = msg.get("room", "general")
 
-    if mtype == "chat":
+    if mtype == "msg_new":
+        sender = msg.get("sender_username", "?")
+        cid = msg.get("conversation_id", "?")
+        text = msg.get("text", "")
+        print(f"[{ts_str}] [conv:{cid}] {sender}: {text}", flush=True)
+    elif mtype == "msg_ack":
+        print(f"[{ts_str}] [ack id={msg.get('id')} status={msg.get('status')}]", flush=True)
+    elif mtype == "receipt":
+        print(f"[{ts_str}] [receipt conv={msg.get('conversation_id')} {msg.get('status')} by user:{msg.get('user_id')}]", flush=True)
+    elif mtype == "presence":
+        st = "online" if msg.get("online") else "offline"
+        print(f"[{ts_str}] [presence user:{msg.get('user_id')} -> {st}]", flush=True)
+    elif mtype == "chat":
         sender = msg.get("from", "?")
         text = msg.get("text", "")
         prefix = "[history] " if msg.get("history") else ""
@@ -125,6 +137,8 @@ def _receive_loop(
                         continue
                     if mtype == "ready":
                         u = msg.get("user") or {}
+                        if msg.get("token"):
+                            crypto_state["token"] = msg["token"]
                         crypto_state["logged_in"].set()
                         print(f"[Logged in as @{u.get('username', '?')} ({u.get('display_name', '')})]", flush=True)
                         continue
@@ -133,7 +147,19 @@ def _receive_loop(
                         ack_state["ok"] = bool(msg.get("ok"))
                         ack_state["event"].set()
                         continue
-                    if mtype == "chat":
+                    if mtype == "msg_new":
+        sender = msg.get("sender_username", "?")
+        cid = msg.get("conversation_id", "?")
+        text = msg.get("text", "")
+        print(f"[{ts_str}] [conv:{cid}] {sender}: {text}", flush=True)
+    elif mtype == "msg_ack":
+        print(f"[{ts_str}] [ack id={msg.get('id')} status={msg.get('status')}]", flush=True)
+    elif mtype == "receipt":
+        print(f"[{ts_str}] [receipt conv={msg.get('conversation_id')} {msg.get('status')} by user:{msg.get('user_id')}]", flush=True)
+    elif mtype == "presence":
+        st = "online" if msg.get("online") else "offline"
+        print(f"[{ts_str}] [presence user:{msg.get('user_id')} -> {st}]", flush=True)
+    elif mtype == "chat":
                         if "encryption" in msg:
                             crypto_state["enc_on"] = bool(msg["encryption"])
                         if msg.get("enc") is True and crypto_state["aes_key"] is not None:
@@ -300,6 +326,7 @@ def run_client(host: str, port: int, corrupt_chunk: int | None = None, web_port:
             token = _http_register(host, web_port)
             if not token:
                 return
+            crypto_state["token"] = token
             auth_wire = build("auth", token=token)
             with send_lock:
                 sock.sendall(auth_wire.encode("utf-8"))
@@ -319,8 +346,29 @@ def run_client(host: str, port: int, corrupt_chunk: int | None = None, web_port:
             print("[Authentication failed or timed out]", flush=True)
             return
 
-        print("Type messages, /enc on|off, /sendfile <path>, /corrupt, or /help (Ctrl+C to quit):", flush=True)
+        def _api_req(path: str, method: str = "GET", payload: dict | None = None):
+            tok = crypto_state.get("token")
+            if not tok:
+                return None
+            data = json.dumps(payload).encode("utf-8") if payload is not None else None
+            headers = {"Authorization": f"Bearer {tok}"}
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(f"http://{host}:{web_port}{path}", data=data, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        active_conv_id = 1
+        try:
+            convs = _api_req("/api/conversations") or []
+            if convs:
+                active_conv_id = int(convs[0]["id"])
+        except Exception:
+            pass
+
+        print("Commands: /dm <username> <text>, /groups, /read, /enc on|off, /sendfile <path>, /corrupt (Ctrl+C to quit):", flush=True)
         corrupt_next = False
+        msg_seq = 0
         while not stop_event.is_set():
             try:
                 line = input()
@@ -333,8 +381,48 @@ def run_client(host: str, port: int, corrupt_chunk: int | None = None, web_port:
                 continue
 
             stripped = line.strip()
+            if stripped == "/groups":
+                try:
+                    convs = _api_req("/api/conversations") or []
+                    for cv in convs:
+                        title = cv.get("name") or (cv.get("other_user") or {}).get("username") or f"conv:{cv['id']}"
+                        print(f"  [{cv['id']}] {title} (unread={cv.get('unread_count', 0)})", flush=True)
+                except Exception as exc:
+                    print(f"[groups error] {exc}", flush=True)
+                continue
+            if stripped == "/read":
+                try:
+                    msgs = _api_req(f"/api/conversations/{active_conv_id}/messages?limit=1") or []
+                    if msgs:
+                        wire = build("receipt", conversation_id=active_conv_id, status="read", up_to_id=int(msgs[0]["id"]))
+                        with send_lock:
+                            sock.sendall(wire.encode("utf-8"))
+                except Exception as exc:
+                    print(f"[read error] {exc}", flush=True)
+                continue
+            if stripped.startswith("/dm "):
+                parts = stripped.split(None, 2)
+                if len(parts) < 3:
+                    print("Usage: /dm <username> <text>", flush=True)
+                    continue
+                target_u, dm_text = parts[1], parts[2]
+                try:
+                    found = _api_req(f"/api/users/search?q={target_u}") or []
+                    match = next((u for u in found if u["username"].lower() == target_u.lower()), None)
+                    if not match:
+                        print(f"User @{target_u} not found.", flush=True)
+                        continue
+                    dm = _api_req("/api/conversations/dm", method="POST", payload={"user_id": match["id"]})
+                    msg_seq += 1
+                    cmid = f"tcp-{os.getpid()}-{msg_seq}"
+                    wire = build("msg_send", conversation_id=int(dm["id"]), client_msg_id=cmid, text=dm_text, crc=crc32_of(dm_text))
+                    with send_lock:
+                        sock.sendall(wire.encode("utf-8"))
+                except Exception as exc:
+                    print(f"[dm error] {exc}", flush=True)
+                continue
             if stripped == "/typing":
-                wire = build("cmd", name="typing", target="general")
+                wire = build("typing", conversation_id=active_conv_id, on=True)
                 with send_lock:
                     sock.sendall(wire.encode("utf-8"))
                 continue
@@ -355,15 +443,17 @@ def run_client(host: str, port: int, corrupt_chunk: int | None = None, web_port:
                     crc_val = crc_val ^ 0xFFFFFFFF
                     corrupt_next = False
 
+                msg_seq += 1
+                cmid = f"tcp-{os.getpid()}-{msg_seq}"
                 if (
                     crypto_state["enc_on"]
                     and crypto_state["aes_key"] is not None
                     and not stripped.startswith("/")
                 ):
                     token = aes_encrypt(crypto_state["aes_key"], line)
-                    wire = build("chat", text=token, enc=True, crc=crc_val)
+                    wire = build("msg_send", conversation_id=active_conv_id, client_msg_id=cmid, text=token, enc=True, crc=crc_val)
                 else:
-                    wire = build("chat", text=line, crc=crc_val)
+                    wire = build("msg_send", conversation_id=active_conv_id, client_msg_id=cmid, text=line, crc=crc_val)
 
             # sendall() sends the JSON chat line over the TCP stream
             with send_lock:

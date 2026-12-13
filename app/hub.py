@@ -64,6 +64,7 @@ class ChatHub:
         self._user_clients: dict[int, list[Client]] = {}
         self._rooms: dict[str, set[str]] = {DEFAULT_ROOM: set()}
         self._pending_pings: dict[tuple[int, int], float] = {}
+        self._typing_last: dict[tuple[int, int], float] = {}
         self._ping_seq = 0
         self._heartbeat_started = False
         self._admin_subs_lock = threading.Lock()
@@ -270,6 +271,12 @@ class ChatHub:
                 },
             )
         self.emit_admin_event("user_joined", nickname=client.nickname, kind=client.kind, room=room, addr=client.addr)
+        if client.user_id is not None:
+            with self._lock:
+                session_count = len(self._user_clients.get(client.user_id, []))
+            if session_count == 1:
+                self._broadcast_presence(client.user_id, True, None)
+            self.deliver_offline_messages(client)
 
     def remove_client(self, client: Client, reason: str = "disconnected") -> None:
         """Unregister a client and notify remaining room members."""
@@ -313,6 +320,13 @@ class ChatHub:
 
         if not removed:
             return
+
+        if client.user_id is not None:
+            with self._lock:
+                still_online = client.user_id in self._user_clients
+            if not still_online:
+                db.touch_user_last_seen(client.user_id)
+                self._broadcast_presence(client.user_id, False, int(time.time()))
 
         netstats.unregister(client)
         file_manager.cleanup_client(client)
@@ -458,6 +472,18 @@ class ChatHub:
                 if sent_at is not None:
                     rtt_ms = (time.monotonic() - sent_at) * 1000.0
                     netstats.set_latency(client, rtt_ms)
+            return
+
+        if msg_type == "msg_send":
+            self._handle_msg_send(client, message_dict)
+            return
+
+        if msg_type == "receipt":
+            self._handle_receipt(client, message_dict)
+            return
+
+        if msg_type == "typing":
+            self._handle_typing(client, message_dict)
             return
 
         if msg_type == "key":
@@ -1247,6 +1273,283 @@ class ChatHub:
                     stale.close()
 
         threading.Thread(target=_loop, daemon=True, name="heartbeat").start()
+
+    def online_user_ids(self) -> set[int]:
+        """Return set of currently connected user_ids."""
+        with self._lock:
+            return set(self._user_clients.keys())
+
+    def send_to_user(self, user_id: int, message_dict: dict[str, Any]) -> bool:
+        """Send message_dict to all active sessions of user_id. Returns True if any online."""
+        with self._lock:
+            targets = list(self._user_clients.get(user_id, []))
+        for t in targets:
+            self._send_safe(t, message_dict)
+        return len(targets) > 0
+
+    def _broadcast_presence(self, user_id: int, online: bool, last_seen: int | None) -> None:
+        """Push presence event to shared-conversation users who are allowed to see it."""
+        peer_ids = db.get_shared_conversation_user_ids(user_id)
+        for peer_id in peer_ids:
+            if not db.can_see_presence(peer_id, user_id):
+                continue
+            self.send_to_user(
+                peer_id,
+                {
+                    "type": "presence",
+                    "user_id": user_id,
+                    "online": online,
+                    "last_seen": last_seen,
+                },
+            )
+
+    def _format_msg_new(self, row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "type": "msg_new",
+            "id": int(row["id"]),
+            "conversation_id": int(row["conversation_id"]),
+            "sender_id": int(row["sender_id"]),
+            "sender_username": row.get("sender_username") or "system",
+            "sender_display_name": row.get("sender_display_name") or row.get("sender_username") or "system",
+            "sender_avatar_color": int(row.get("sender_avatar_color") or 0),
+            "sender_avatar_data": row.get("sender_avatar_data"),
+            "client_msg_id": row["client_msg_id"],
+            "kind": row.get("kind") or "text",
+            "text": row["text"],
+            "reply_to_id": row.get("reply_to_id"),
+            "ts": int(row["ts"]),
+        }
+
+    def deliver_offline_messages(self, client: Client) -> None:
+        """Send undelivered messages in batches of 200 and notify online senders."""
+        if client.user_id is None:
+            return
+        uid = client.user_id
+        while True:
+            batch = db.get_undelivered_messages_for_user(uid, batch_size=200)
+            if not batch:
+                break
+            delivered_by_sender_conv: dict[tuple[int, int], list[int]] = {}
+            for m in batch:
+                self._send_safe(client, self._format_msg_new(m))
+                newly = db.mark_message_delivered(int(m["id"]), uid)
+                if newly:
+                    key = (int(m["sender_id"]), int(m["conversation_id"]))
+                    delivered_by_sender_conv.setdefault(key, []).append(int(m["id"]))
+
+            for (sender_id, conv_id), mids in delivered_by_sender_conv.items():
+                member_ids = db.get_conversation_member_ids(conv_id)
+                ready_ids = [
+                    mid
+                    for mid in mids
+                    if db.get_message_tick_status(mid, sender_id, member_ids, allow_read_ticks=False)
+                    in {"delivered", "read"}
+                ]
+                if ready_ids:
+                    self.send_to_user(
+                        sender_id,
+                        {
+                            "type": "receipt",
+                            "conversation_id": conv_id,
+                            "message_ids": ready_ids,
+                            "status": "delivered",
+                            "user_id": uid,
+                        },
+                    )
+            if len(batch) < 200:
+                break
+
+    def notify_read_receipts(
+        self, conversation_id: int, reader_id: int, newly_read: list[dict[str, Any]]
+    ) -> None:
+        """Emit 'read' receipts to online senders when both sides have read_receipts on."""
+        if not newly_read:
+            return
+        if not db.get_user_settings(reader_id)["read_receipts"]:
+            return
+        member_ids = db.get_conversation_member_ids(conversation_id)
+        by_sender: dict[int, list[int]] = {}
+        for item in newly_read:
+            sid = item["sender_id"]
+            if sid == reader_id:
+                continue
+            by_sender.setdefault(sid, []).append(item["id"])
+        for sid, mids in by_sender.items():
+            if not db.get_user_settings(sid)["read_receipts"]:
+                continue
+            read_ids = [
+                mid
+                for mid in mids
+                if db.get_message_tick_status(mid, sid, member_ids, allow_read_ticks=True) == "read"
+            ]
+            if read_ids:
+                self.send_to_user(
+                    sid,
+                    {
+                        "type": "receipt",
+                        "conversation_id": conversation_id,
+                        "message_ids": read_ids,
+                        "status": "read",
+                        "user_id": reader_id,
+                    },
+                )
+
+    def _handle_msg_send(self, client: Client, msg: dict[str, Any]) -> None:
+        """Handle conversation-based msg_send with idempotency, receipts, and security checks."""
+        if client.user_id is None:
+            self._send_safe(client, {"type": "error", "text": "Authentication required."})
+            return
+        uid = client.user_id
+        conv_id = msg.get("conversation_id")
+        client_msg_id = str(msg.get("client_msg_id") or "").strip()
+        if not isinstance(conv_id, int) or not client_msg_id:
+            self._send_safe(client, {"type": "error", "text": "Invalid conversation_id or client_msg_id."})
+            return
+        if not db.is_conversation_member(conv_id, uid):
+            self._send_safe(client, {"type": "error", "text": "Conversation not found."})
+            return
+
+        settings = db.get_runtime_settings()
+        if settings["require_encryption"] and msg.get("enc") is not True and not client.is_admin:
+            self._send_safe(
+                client,
+                {"type": "error", "text": "Encryption is required by server settings."},
+            )
+            return
+
+        raw_text = str(msg.get("text", ""))
+        if msg.get("enc") is True:
+            if client.aes_key is None:
+                self._send_safe(client, {"type": "error", "text": "No AES key exchanged yet."})
+                return
+            try:
+                raw_text = aes_decrypt(client.aes_key, raw_text)
+            except Exception:
+                self._send_safe(client, {"type": "error", "text": "Failed to decrypt message."})
+                return
+
+        if "crc" in msg:
+            given_crc = msg["crc"]
+            if not isinstance(given_crc, int) or given_crc != crc32_of(raw_text):
+                self._send_safe(client, {"type": "error", "text": "Checksum mismatch, message dropped"})
+                return
+
+        if not client.bucket.allow(
+            rate=settings["rate_limit_per_sec"],
+            capacity=settings["rate_burst"],
+        ):
+            netstats.add_violation(client)
+            self._send_safe(client, {"type": "error", "text": "Rate limit exceeded, slow down"})
+            return
+
+        text = raw_text.strip()
+        if not text:
+            return
+        max_len = int(settings["max_message_length"])
+        if len(text) > max_len:
+            self._send_safe(client, {"type": "error", "text": f"Message too long (max {max_len} chars)."})
+            return
+
+        mute = db.get_mute(client.nickname)
+        if mute is not None:
+            rem = max(1, mute["until_ts"] - int(time.time()))
+            self._send_safe(client, {"type": "error", "text": f"You are muted for {rem}s."})
+            return
+
+        if settings["global_read_only"] and not client.is_admin:
+            self._send_safe(client, {"type": "error", "text": "Server is currently in global read-only mode."})
+            return
+
+        allowed, text = self._apply_word_filter(client, text)
+        if not allowed:
+            return
+
+        kind = str(msg.get("kind") or "text")
+        if kind not in {"text", "system", "file"}:
+            kind = "text"
+        reply_to = msg.get("reply_to") if isinstance(msg.get("reply_to"), int) else None
+
+        saved, is_dup = db.save_conv_message(
+            conv_id, uid, client_msg_id, text, kind=kind, reply_to_id=reply_to
+        )
+        member_ids = db.get_conversation_member_ids(conv_id)
+        sender_rr = db.get_user_settings(uid)["read_receipts"]
+
+        if is_dup:
+            tick = db.get_message_tick_status(int(saved["id"]), uid, member_ids, allow_read_ticks=sender_rr)
+            self._send_safe(
+                client,
+                {
+                    "type": "msg_ack",
+                    "client_msg_id": client_msg_id,
+                    "id": int(saved["id"]),
+                    "ts": int(saved["ts"]),
+                    "status": tick,
+                },
+            )
+            return
+
+        payload = self._format_msg_new(saved)
+        for m_uid in member_ids:
+            delivered = self.send_to_user(m_uid, payload)
+            if m_uid != uid and delivered:
+                db.mark_message_delivered(int(saved["id"]), m_uid)
+
+        tick = db.get_message_tick_status(int(saved["id"]), uid, member_ids, allow_read_ticks=sender_rr)
+        self.send_to_user(
+            uid,
+            {
+                "type": "msg_ack",
+                "client_msg_id": client_msg_id,
+                "id": int(saved["id"]),
+                "ts": int(saved["ts"]),
+                "status": tick,
+            },
+        )
+
+    def _handle_receipt(self, client: Client, msg: dict[str, Any]) -> None:
+        """Handle read receipt from a client."""
+        if client.user_id is None:
+            return
+        conv_id = msg.get("conversation_id")
+        if not isinstance(conv_id, int) or not db.is_conversation_member(conv_id, client.user_id):
+            return
+        if msg.get("status") != "read":
+            return
+        mids = msg.get("message_ids")
+        up_to = msg.get("up_to_id")
+        if isinstance(mids, list) and mids:
+            max_id = max(int(x) for x in mids if isinstance(x, int))
+        elif isinstance(up_to, int):
+            max_id = up_to
+        else:
+            return
+        newly = db.mark_messages_read(conv_id, client.user_id, max_id)
+        self.notify_read_receipts(conv_id, client.user_id, newly)
+
+    def _handle_typing(self, client: Client, msg: dict[str, Any]) -> None:
+        """Broadcast throttled (1/2s) typing indicator to other conversation members."""
+        if client.user_id is None:
+            return
+        conv_id = msg.get("conversation_id")
+        if not isinstance(conv_id, int) or not db.is_conversation_member(conv_id, client.user_id):
+            return
+        now = time.monotonic()
+        key = (client.user_id, conv_id)
+        with self._lock:
+            last = self._typing_last.get(key, 0.0)
+            if now - last < 2.0 and msg.get("on", True):
+                return
+            self._typing_last[key] = now
+        ev = {
+            "type": "typing",
+            "conversation_id": conv_id,
+            "user_id": client.user_id,
+            "on": bool(msg.get("on", True)),
+        }
+        for m_uid in db.get_conversation_member_ids(conv_id):
+            if m_uid != client.user_id:
+                self.send_to_user(m_uid, ev)
 
     def disconnect_all(self, reason: str = "Disconnected by admin") -> int:
         """Disconnect every currently connected chat client."""

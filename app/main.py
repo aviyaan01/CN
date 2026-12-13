@@ -617,6 +617,85 @@ def me_delete_account(body: DeleteAccountRequest, ctx: dict[str, Any] = Depends(
     return {"ok": True}
 
 
+class DmCreateRequest(BaseModel):
+    user_id: int
+
+
+class ReadUpToRequest(BaseModel):
+    up_to_id: int
+
+
+@app.get("/api/users/search")
+def users_search(
+    q: str = Query(default=""),
+    ctx: dict[str, Any] = Depends(require_user),
+) -> list[dict[str, Any]]:
+    """Search discoverable active users to start a DM."""
+    return db.search_discoverable_users(q, ctx["user"]["id"])
+
+
+@app.post("/api/conversations/dm")
+def conversations_create_dm(
+    body: DmCreateRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Lazily return existing DM or create a new one."""
+    try:
+        conv = db.get_or_create_dm(ctx["user"]["id"], body.user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return conv
+
+
+@app.get("/api/conversations")
+def conversations_list(
+    ctx: dict[str, Any] = Depends(require_user),
+) -> list[dict[str, Any]]:
+    """List conversations for the authenticated user."""
+    return db.list_user_conversations(ctx["user"]["id"], online_user_ids=hub.online_user_ids())
+
+
+@app.get("/api/conversations/{conv_id}/messages")
+def conversations_messages(
+    conv_id: int,
+    before_id: int | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=100),
+    ctx: dict[str, Any] = Depends(require_user),
+) -> list[dict[str, Any]]:
+    """Cursor-paged messages (newest first) for a conversation."""
+    if not db.is_conversation_member(conv_id, ctx["user"]["id"]):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return db.get_conversation_messages(conv_id, ctx["user"]["id"], before_id=before_id, limit=limit)
+
+
+@app.post("/api/conversations/{conv_id}/read")
+def conversations_mark_read(
+    conv_id: int,
+    body: ReadUpToRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Mark messages up to up_to_id as read and notify online senders."""
+    uid = ctx["user"]["id"]
+    if not db.is_conversation_member(conv_id, uid):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    newly = db.mark_messages_read(conv_id, uid, body.up_to_id)
+    hub.notify_read_receipts(conv_id, uid, newly)
+    return {"ok": True, "read_count": len(newly)}
+
+
+@app.patch("/api/conversations/{conv_id}/me")
+def conversations_update_prefs(
+    conv_id: int,
+    body: dict[str, Any],
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Update pinned, muted_until, archived preferences for the current user."""
+    try:
+        return db.update_conversation_member_prefs(conv_id, ctx["user"]["id"], body)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 
 @app.get("/api/nettools/interfaces")
 def nettools_interfaces(authorization: str | None = Header(default=None)) -> dict[str, Any]:
