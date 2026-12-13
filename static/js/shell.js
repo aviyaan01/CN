@@ -49,6 +49,11 @@ let pendingAvatarData = undefined;
 let selectedAvatarColor = 0;
 let listFilter = "all";
 let listQuery = "";
+let contactsList = [];
+let activeRail = "chats";
+let scanStream = null;
+let scanRaf = null;
+let pendingInviteCode = sessionStorage.getItem("netchat_pending_invite") || "";
 
 let soundEnabled = false;
 let notifEnabled = false;
@@ -92,7 +97,7 @@ function applyAvatarEl(el, userOrConv) {
 
 function convDisplayName(c) {
   if (c.type === "dm" && c.other_user) {
-    return c.other_user.display_name || `@${c.other_user.username}`;
+    return c.other_user.display_label || c.other_user.display_name || `@${c.other_user.username}`;
   }
   return c.name || `Group #${c.id}`;
 }
@@ -437,7 +442,7 @@ function renderChatList() {
     }
     const prev = document.createElement("span");
     prev.style.cssText = "flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
-    prev.textContent = c.last_message ? `${c.last_message.sender_username}: ${c.last_message.text}` : "No messages yet";
+    prev.textContent = c.last_message ? `${c.last_message.sender_display_label || c.last_message.sender_username}: ${c.last_message.text}` : "No messages yet";
     botRow.appendChild(prev);
 
     if (c.pinned) {
@@ -497,6 +502,13 @@ function updateConvHeader() {
   } else {
     sub.textContent = c.description || "Group conversation";
   }
+  const blocked = Boolean(c.type === "dm" && c.other_user && c.other_user.is_blocked_by_me);
+  const blkBanner = document.getElementById("conv-blocked-banner");
+  const compWrap = document.getElementById("conv-composer-wrap");
+  if (blkBanner && compWrap) {
+    blkBanner.hidden = !blocked;
+    compWrap.hidden = blocked;
+  }
 }
 
 function renderMessages(convId, preserveScroll = false) {
@@ -547,10 +559,21 @@ function renderMessages(convId, preserveScroll = false) {
     if (!own && lastSender !== m.sender_id) {
       const who = document.createElement("div");
       who.style.cssText = "font-size:11px;font-weight:700;color:var(--accent);margin-bottom:2px;";
-      who.textContent = m.sender_display_name || m.sender_username || "user";
+      who.textContent = m.sender_display_label || m.sender_display_name || m.sender_username || "user";
       row.appendChild(who);
     }
     lastSender = m.sender_id;
+
+    if (m.blocked_sender && !m._revealed) {
+      const colBtn = document.createElement("button");
+      colBtn.type = "button";
+      colBtn.className = "blocked-msg-collapse";
+      colBtn.textContent = "Blocked user message, tap to show";
+      colBtn.onclick = () => { m._revealed = true; renderMessages(convId); };
+      row.appendChild(colBtn);
+      box.appendChild(row);
+      continue;
+    }
 
     if (m.deleted) {
       const body = document.createElement("div");
@@ -1060,6 +1083,11 @@ function connectChatWs() {
       }
       return;
     }
+    if (msg.type === "contact_updated" || msg.type === "block_updated") {
+      refreshContacts();
+      refreshConversations();
+      return;
+    }
     if (msg.type === "error") {
       toast(msg.text || "Error", "error");
     }
@@ -1212,9 +1240,353 @@ function enterAppShell() {
   document.getElementById("rail-admin-link").hidden = !isAdminOrMod;
   showDetailPane("empty");
   refreshConversations();
+  refreshContacts();
   connectChatWs();
-  if (window.location.hash === "#profile") openSettingsView("profile");
-  else if (window.location.hash === "#settings") openSettingsView("settings");
+  if (pendingInviteCode) {
+    const code = pendingInviteCode;
+    pendingInviteCode = "";
+    sessionStorage.removeItem("netchat_pending_invite");
+    resolveAndPreviewInvite(code);
+  } else if (window.location.hash === "#profile") {
+    openSettingsView("profile");
+  } else if (window.location.hash === "#settings") {
+    openSettingsView("settings");
+  }
+}
+
+async function refreshContacts() {
+  try {
+    const r = await apiFetch("/api/contacts");
+    if (r.ok) {
+      contactsList = await r.json();
+      if (activeRail === "contacts") renderContactsList();
+    }
+  } catch {}
+}
+
+function renderContactsList() {
+  const container = document.getElementById("chat-list-items");
+  container.replaceChildren();
+  const q = listQuery.trim().toLowerCase();
+  const filtered = contactsList.filter((ct) => {
+    if (!q) return true;
+    return `${ct.display_label} ${ct.username}`.toLowerCase().includes(q);
+  });
+  if (filtered.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-detail";
+    empty.textContent = q ? "No contacts match your search." : "No contacts yet. Click + to add someone.";
+    container.appendChild(empty);
+    return;
+  }
+  let lastLetter = "";
+  for (const ct of filtered) {
+    const letter = (ct.display_label || "?").charAt(0).toUpperCase();
+    if (letter !== lastLetter) {
+      lastLetter = letter;
+      const hdr = document.createElement("div");
+      hdr.className = "contact-letter-header";
+      hdr.textContent = letter;
+      container.appendChild(hdr);
+    }
+    const row = document.createElement("div");
+    row.className = "chat-list-row";
+    const av = document.createElement("span");
+    av.className = "avatar-circle";
+    applyAvatarEl(av, ct);
+    const info = document.createElement("div");
+    info.style.cssText = "flex:1;min-width:0;cursor:pointer;";
+    const nm = document.createElement("strong");
+    nm.textContent = ct.display_label;
+    const sub = document.createElement("div");
+    sub.className = "muted";
+    sub.style.fontSize = "12px";
+    sub.textContent = `@${ct.username}`;
+    info.append(nm, sub);
+    info.onclick = async () => {
+      const r = await apiFetch("/api/conversations/dm", {
+        method: "POST",
+        body: JSON.stringify({ user_id: ct.user_id }),
+      });
+      if (r.ok) {
+        const dm = await r.json();
+        await refreshConversations();
+        openConversation(dm.id);
+      } else {
+        const err = await r.json().catch(() => ({}));
+        toast(err.detail || "Cannot start chat", "error");
+      }
+    };
+
+    const rmBtn = document.createElement("button");
+    rmBtn.type = "button";
+    rmBtn.className = "btn btn-ghost";
+    rmBtn.textContent = "Remove";
+    rmBtn.onclick = async () => {
+      await apiFetch(`/api/contacts/${ct.user_id}`, { method: "DELETE" });
+      toast("Contact removed", "info");
+      refreshContacts();
+    };
+    row.append(av, info, rmBtn);
+    container.appendChild(row);
+  }
+}
+
+function drawQrToCanvas(text) {
+  const canvas = document.getElementById("my-qr-canvas");
+  if (!canvas || typeof window.qrcode !== "function") return;
+  const qr = window.qrcode(0, "M");
+  qr.addData(text);
+  qr.make();
+  const count = qr.getModuleCount();
+  const ctx = canvas.getContext("2d");
+  const size = canvas.width;
+  const pad = 12;
+  const cell = (size - pad * 2) / count;
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, size, size);
+  ctx.fillStyle = "#0f172a";
+  for (let r = 0; r < count; r++) {
+    for (let c = 0; c < count; c++) {
+      if (qr.isDark(r, c)) {
+        ctx.fillRect(pad + c * cell, pad + r * cell, Math.ceil(cell), Math.ceil(cell));
+      }
+    }
+  }
+}
+
+function openMyInviteModal() {
+  if (!currentUser) return;
+  const link = `${window.location.origin}/#/invite/${currentUser.invite_code}`;
+  document.getElementById("my-invite-link").value = link;
+  drawQrToCanvas(link);
+  document.getElementById("my-qr-share").hidden = !navigator.share;
+  document.getElementById("my-invite-modal").hidden = false;
+}
+
+function stopScanCamera() {
+  if (scanRaf) { cancelAnimationFrame(scanRaf); scanRaf = null; }
+  if (scanStream) {
+    scanStream.getTracks().forEach((t) => t.stop());
+    scanStream = null;
+  }
+}
+
+async function startScanCamera() {
+  const statusEl = document.getElementById("scan-cam-status");
+  const video = document.getElementById("scan-video");
+  const canvas = document.getElementById("scan-canvas");
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    statusEl.textContent = "Camera unavailable (requires HTTPS or localhost). Use 'Paste link or code' instead.";
+    return;
+  }
+  try {
+    scanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+    video.srcObject = scanStream;
+    statusEl.textContent = "Point camera at a NetChat QR code...";
+    const detector = "BarcodeDetector" in window ? new window.BarcodeDetector({ formats: ["qr_code"] }) : null;
+    const tick = async () => {
+      if (!scanStream) return;
+      if (video.readyState === video.HAVE_ENOUGH_DATA) {
+        if (detector) {
+          try {
+            const codes = await detector.detect(video);
+            if (codes.length && codes[0].rawValue) {
+              stopScanCamera();
+              document.getElementById("scan-invite-modal").hidden = true;
+              resolveAndPreviewInvite(codes[0].rawValue);
+              return;
+            }
+          } catch {}
+        } else if (typeof window.jsQR === "function") {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const code = window.jsQR(imgData.data, imgData.width, imgData.height);
+          if (code && code.data) {
+            stopScanCamera();
+            document.getElementById("scan-invite-modal").hidden = true;
+            resolveAndPreviewInvite(code.data);
+            return;
+          }
+        }
+      }
+      scanRaf = requestAnimationFrame(tick);
+    };
+    scanRaf = requestAnimationFrame(tick);
+  } catch {
+    statusEl.textContent = "Camera permission denied or unavailable. Use 'Paste link or code'.";
+  }
+}
+
+function openScanModal() {
+  document.getElementById("scan-invite-modal").hidden = false;
+  document.getElementById("scan-tab-cam").classList.add("active");
+  document.getElementById("scan-tab-paste").classList.remove("active");
+  document.getElementById("scan-cam-panel").hidden = false;
+  document.getElementById("scan-paste-panel").hidden = true;
+  startScanCamera();
+}
+
+async function resolveAndPreviewInvite(rawInput) {
+  let code = String(rawInput || "").trim();
+  const match = code.match(/\/invite\/([A-Za-z0-9_-]+)/);
+  if (match) code = match[1];
+  if (!code) return;
+  const resp = await apiFetch(`/api/invites/${encodeURIComponent(code)}`);
+  if (!resp.ok) {
+    toast("Invite link is invalid or unavailable.", "error");
+    return;
+  }
+  const card = await resp.json();
+  showInvitePreview(card);
+}
+
+function showInvitePreview(card) {
+  const modal = document.getElementById("invite-preview-modal");
+  const body = document.getElementById("inv-prev-body");
+  body.replaceChildren();
+  const av = document.createElement("div");
+  av.className = "avatar-circle lg";
+  applyAvatarEl(av, card);
+  const name = document.createElement("h3");
+  name.style.margin = "4px 0 0";
+  name.textContent = card.display_label || card.display_name;
+  const uname = document.createElement("div");
+  uname.className = "muted";
+  uname.textContent = `@${card.username}`;
+  const ab = document.createElement("p");
+  ab.className = "muted";
+  ab.style.fontSize = "13px";
+  ab.textContent = card.about || "";
+
+  const btns = document.createElement("div");
+  btns.style.cssText = "display:flex;gap:8px;margin-top:8px;";
+  const addBtn = document.createElement("button");
+  addBtn.type = "button";
+  addBtn.className = "btn";
+  addBtn.textContent = card.is_contact ? "In Contacts" : "Add contact";
+  addBtn.disabled = Boolean(card.is_contact);
+  addBtn.onclick = async () => {
+    const r = await apiFetch("/api/contacts", { method: "POST", body: JSON.stringify({ user_id: card.id }) });
+    if (r.ok) {
+      addBtn.textContent = "In Contacts";
+      addBtn.disabled = true;
+      toast("Contact added", "success");
+      refreshContacts();
+    }
+  };
+  const msgBtn = document.createElement("button");
+  msgBtn.type = "button";
+  msgBtn.className = "btn btn-primary";
+  msgBtn.textContent = "Message";
+  msgBtn.onclick = async () => {
+    const r = await apiFetch("/api/conversations/dm", { method: "POST", body: JSON.stringify({ user_id: card.id }) });
+    if (r.ok) {
+      const dm = await r.json();
+      modal.hidden = true;
+      await refreshConversations();
+      openConversation(dm.id);
+    } else {
+      const err = await r.json().catch(() => ({}));
+      toast(err.detail || "Cannot message this user", "error");
+    }
+  };
+  btns.append(addBtn, msgBtn);
+  body.append(av, name, uname, ab, btns);
+  modal.hidden = false;
+}
+
+function openContactInfoModal(conv) {
+  if (!conv || conv.type !== "dm" || !conv.other_user) return;
+  const u = conv.other_user;
+  const modal = document.getElementById("contact-info-modal");
+  const body = document.getElementById("cinfo-body");
+  body.replaceChildren();
+
+  const av = document.createElement("div");
+  av.className = "avatar-circle lg";
+  av.style.margin = "0 auto";
+  applyAvatarEl(av, u);
+
+  const labelEl = document.createElement("h3");
+  labelEl.style.cssText = "margin:4px 0 0;text-align:center;";
+  labelEl.textContent = u.display_label;
+  const subEl = document.createElement("div");
+  subEl.className = "muted";
+  subEl.style.cssText = "text-align:center;font-size:12px;";
+  subEl.textContent = `@${u.username} · Name they set: ${u.display_name}`;
+  const abEl = document.createElement("p");
+  abEl.className = "muted";
+  abEl.style.cssText = "text-align:center;font-size:13px;";
+  abEl.textContent = u.about || "";
+
+  // Inline nickname edit
+  const nickRow = document.createElement("div");
+  nickRow.className = "pw-row";
+  const nickInp = document.createElement("input");
+  nickInp.type = "text";
+  nickInp.maxLength = 30;
+  nickInp.placeholder = "Private contact nickname...";
+  nickInp.value = u.nickname || "";
+  const saveNickBtn = document.createElement("button");
+  saveNickBtn.type = "button";
+  saveNickBtn.className = "btn btn-primary";
+  saveNickBtn.textContent = "Save";
+  saveNickBtn.onclick = async () => {
+    await apiFetch("/api/contacts", { method: "POST", body: JSON.stringify({ user_id: u.id }) });
+    const r = await apiFetch(`/api/contacts/${u.id}`, { method: "PATCH", body: JSON.stringify({ nickname: nickInp.value }) });
+    if (r.ok) {
+      toast("Nickname saved", "success");
+      await refreshContacts();
+      await refreshConversations();
+      modal.hidden = true;
+    }
+  };
+  nickRow.append(nickInp, saveNickBtn);
+
+  const reportChkLbl = document.createElement("label");
+  reportChkLbl.className = "checkbox-row";
+  const reportChk = document.createElement("input");
+  reportChk.type = "checkbox";
+  const reportTxt = document.createElement("span");
+  reportTxt.textContent = "Also report this user";
+  reportChkLbl.append(reportChk, reportTxt);
+
+  const blkBtn = document.createElement("button");
+  blkBtn.type = "button";
+  blkBtn.className = `btn ${u.is_blocked_by_me ? "btn-primary" : "btn-danger"}`;
+  blkBtn.textContent = u.is_blocked_by_me ? "Unblock User" : "Block User";
+  blkBtn.onclick = async () => {
+    if (u.is_blocked_by_me) {
+      await apiFetch(`/api/blocks/${u.id}`, { method: "DELETE" });
+      toast("User unblocked", "info");
+    } else {
+      await apiFetch("/api/blocks", { method: "POST", body: JSON.stringify({ user_id: u.id, also_report: reportChk.checked }) });
+      toast("User blocked", "info");
+    }
+    await refreshConversations();
+    modal.hidden = true;
+  };
+
+  const delChatBtn = document.createElement("button");
+  delChatBtn.type = "button";
+  delChatBtn.className = "btn";
+  delChatBtn.textContent = "Archive / Hide Chat";
+  delChatBtn.onclick = async () => {
+    await apiFetch(`/api/conversations/${conv.id}/me`, { method: "PATCH", body: JSON.stringify({ archived: true }) });
+    modal.hidden = true;
+    activeConvId = null;
+    showDetailPane("empty");
+    refreshConversations();
+  };
+
+  body.append(av, labelEl, subEl, abEl, nickRow);
+  if (!u.is_blocked_by_me) body.appendChild(reportChkLbl);
+  body.append(blkBtn, delChatBtn);
+  modal.hidden = false;
 }
 
 function initShellHandlers() {
@@ -1223,12 +1595,16 @@ function initShellHandlers() {
       document.querySelectorAll(".rail-btn[data-rail]").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       const r = btn.dataset.rail;
+      activeRail = r;
       if (r === "settings") {
         openSettingsView("settings");
       } else {
         document.getElementById("list-pane-title").textContent = r.charAt(0).toUpperCase() + r.slice(1);
         history.replaceState(null, "", `#${r}`);
         showDetailPane("empty");
+        document.getElementById("chat-filter-chips").hidden = (r === "contacts");
+        if (r === "contacts") renderContactsList();
+        else renderChatList();
       }
     };
   });
@@ -1249,7 +1625,11 @@ function initShellHandlers() {
   document.getElementById("menu-profile-btn").onclick = () => { avMenu.hidden = true; openSettingsView("profile"); };
   document.getElementById("menu-logout-btn").onclick = () => { avMenu.hidden = true; doLogout("Logged out."); };
 
-  document.getElementById("chat-list-search").oninput = (e) => { listQuery = e.target.value; renderChatList(); };
+  document.getElementById("chat-list-search").oninput = (e) => {
+    listQuery = e.target.value;
+    if (activeRail === "contacts") renderContactsList();
+    else renderChatList();
+  };
   document.getElementById("chat-filter-chips").addEventListener("click", (e) => {
     const chip = e.target.closest(".chip");
     if (!chip) return;
@@ -1283,32 +1663,65 @@ function initShellHandlers() {
     refreshConversations();
   });
 
-  // New DM modal
+  // New DM / Add Contact modal & + menu
   const dmModal = document.getElementById("new-dm-modal");
   const dmSearch = document.getElementById("new-dm-search");
   const dmResults = document.getElementById("new-dm-results");
+  let dmSearchTimer = null;
   async function searchDmUsers() {
-    const resp = await apiFetch(`/api/users/search?q=${encodeURIComponent(dmSearch.value.trim())}`);
+    const q = dmSearch.value.trim();
+    if (q.length < 2) {
+      dmResults.replaceChildren();
+      const hint = document.createElement("div");
+      hint.className = "muted";
+      hint.style.fontSize = "12px";
+      hint.textContent = "Type at least 2 characters to search.";
+      dmResults.appendChild(hint);
+      return;
+    }
+    const resp = await apiFetch(`/api/users/search?q=${encodeURIComponent(q)}`);
     if (!resp.ok) return;
     const users = await resp.json();
     dmResults.replaceChildren();
+    if (users.length === 0) {
+      const none = document.createElement("div");
+      none.className = "muted";
+      none.style.fontSize = "12px";
+      none.textContent = "No matching users found.";
+      dmResults.appendChild(none);
+      return;
+    }
     for (const u of users) {
-      const row = document.createElement("button");
-      row.type = "button";
+      const row = document.createElement("div");
       row.className = "chat-list-row";
       const av = document.createElement("span");
       av.className = "avatar-circle";
       applyAvatarEl(av, u);
       const info = document.createElement("div");
+      info.style.cssText = "flex:1;min-width:0;";
       const nm = document.createElement("strong");
-      nm.textContent = `${u.display_name} (@${u.username})`;
-      const ab = document.createElement("div");
-      ab.className = "muted";
-      ab.style.fontSize = "12px";
-      ab.textContent = u.about || "";
-      info.append(nm, ab);
-      row.append(av, info);
-      row.onclick = async () => {
+      nm.textContent = u.display_name;
+      const un = document.createElement("div");
+      un.className = "muted";
+      un.style.fontSize = "12px";
+      un.textContent = `@${u.username}`;
+      info.append(nm, un);
+
+      const addB = document.createElement("button");
+      addB.type = "button";
+      addB.className = "btn";
+      addB.textContent = u.is_contact ? "Added" : "Add";
+      addB.disabled = Boolean(u.is_contact);
+      addB.onclick = async () => {
+        const r = await apiFetch("/api/contacts", { method: "POST", body: JSON.stringify({ user_id: u.id }) });
+        if (r.ok) { addB.textContent = "Added"; addB.disabled = true; toast("Contact added", "success"); refreshContacts(); }
+      };
+
+      const msgB = document.createElement("button");
+      msgB.type = "button";
+      msgB.className = "btn btn-primary";
+      msgB.textContent = "Message";
+      msgB.onclick = async () => {
         const r = await apiFetch("/api/conversations/dm", {
           method: "POST",
           body: JSON.stringify({ user_id: u.id }),
@@ -1323,12 +1736,106 @@ function initShellHandlers() {
           toast(err.detail || "Cannot message this user", "error");
         }
       };
+      row.append(av, info, addB, msgB);
       dmResults.appendChild(row);
     }
   }
-  document.getElementById("new-chat-btn").onclick = () => { dmModal.hidden = false; searchDmUsers(); dmSearch.focus(); };
+  const newChatMenu = document.getElementById("new-chat-menu");
+  document.getElementById("new-chat-btn").onclick = (e) => {
+    e.stopPropagation();
+    newChatMenu.hidden = !newChatMenu.hidden;
+  };
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("#new-chat-menu") && !e.target.closest("#new-chat-btn")) {
+      newChatMenu.hidden = true;
+    }
+  });
+  newChatMenu.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-newact]");
+    if (!btn) return;
+    newChatMenu.hidden = true;
+    const act = btn.dataset.newact;
+    if (act === "chat" || act === "contact") {
+      document.getElementById("new-dm-title").textContent = act === "contact" ? "Add Contact" : "New Chat";
+      dmModal.hidden = false;
+      searchDmUsers();
+      dmSearch.focus();
+    } else if (act === "myqr") {
+      openMyInviteModal();
+    } else if (act === "scan") {
+      openScanModal();
+    }
+  });
   document.getElementById("new-dm-close").onclick = () => { dmModal.hidden = true; };
-  dmSearch.oninput = searchDmUsers;
+  dmSearch.oninput = () => { clearTimeout(dmSearchTimer); dmSearchTimer = setTimeout(searchDmUsers, 300); };
+
+  // My Invite & QR handlers
+  document.getElementById("my-qr-close").onclick = () => { document.getElementById("my-invite-modal").hidden = true; };
+  document.getElementById("my-qr-copy").onclick = () => {
+    navigator.clipboard?.writeText(document.getElementById("my-invite-link").value);
+    toast("Invite link copied", "info");
+  };
+  document.getElementById("my-qr-share").onclick = () => {
+    navigator.share?.({ title: "Join me on NetChat", url: document.getElementById("my-invite-link").value });
+  };
+  document.getElementById("my-qr-download").onclick = () => {
+    const a = document.createElement("a");
+    a.href = document.getElementById("my-qr-canvas").toDataURL("image/png");
+    a.download = `netchat-${currentUser?.username || "invite"}.png`;
+    a.click();
+  };
+  document.getElementById("my-qr-regen").onclick = async () => {
+    const r = await apiFetch("/api/me/invite/regenerate", { method: "POST" });
+    if (r.ok) {
+      const d = await r.json();
+      currentUser.invite_code = d.invite_code;
+      openMyInviteModal();
+      toast("Invite link regenerated", "success");
+    }
+  };
+
+  // Scan / Paste Invite handlers
+  document.getElementById("scan-close").onclick = () => {
+    stopScanCamera();
+    document.getElementById("scan-invite-modal").hidden = true;
+  };
+  document.getElementById("scan-tab-cam").onclick = () => {
+    document.getElementById("scan-tab-cam").classList.add("active");
+    document.getElementById("scan-tab-paste").classList.remove("active");
+    document.getElementById("scan-cam-panel").hidden = false;
+    document.getElementById("scan-paste-panel").hidden = true;
+    startScanCamera();
+  };
+  document.getElementById("scan-tab-paste").onclick = () => {
+    stopScanCamera();
+    document.getElementById("scan-tab-paste").classList.add("active");
+    document.getElementById("scan-tab-cam").classList.remove("active");
+    document.getElementById("scan-paste-panel").hidden = false;
+    document.getElementById("scan-cam-panel").hidden = true;
+  };
+  document.getElementById("scan-paste-panel").onsubmit = (e) => {
+    e.preventDefault();
+    const val = document.getElementById("scan-paste-input").value.trim();
+    if (val) {
+      document.getElementById("scan-invite-modal").hidden = true;
+      resolveAndPreviewInvite(val);
+    }
+  };
+
+  document.getElementById("inv-prev-close").onclick = () => { document.getElementById("invite-preview-modal").hidden = true; };
+  document.getElementById("cinfo-close").onclick = () => { document.getElementById("contact-info-modal").hidden = true; };
+  document.getElementById("conv-header-info-btn").onclick = () => {
+    const c = conversations.find((x) => x.id === activeConvId);
+    if (c && c.type === "dm") openContactInfoModal(c);
+  };
+  document.getElementById("conv-unblock-btn").onclick = async () => {
+    const c = conversations.find((x) => x.id === activeConvId);
+    if (c && c.other_user) {
+      await apiFetch(`/api/blocks/${c.other_user.id}`, { method: "DELETE" });
+      toast("User unblocked", "info");
+      refreshConversations();
+    }
+  };
 
   document.getElementById("conv-back-btn").onclick = () => { activeConvId = null; showDetailPane("empty"); };
   document.getElementById("settings-back-btn").onclick = () => showDetailPane("empty");
@@ -1553,6 +2060,11 @@ async function boot() {
   initAuthHandlers();
   initShellHandlers();
 
+  const invMatch = window.location.hash.match(/#\/?invite\/([A-Za-z0-9_-]+)/);
+  if (invMatch) {
+    pendingInviteCode = invMatch[1];
+    sessionStorage.setItem("netchat_pending_invite", pendingInviteCode);
+  }
   if (window.location.hash === "#signup") switchAuthTab("signup");
   else switchAuthTab("login");
 

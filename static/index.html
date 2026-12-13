@@ -135,9 +135,16 @@
     <section id="list-pane" class="list-pane" aria-label="Chat list">
       <div class="list-pane-header">
         <h1 id="list-pane-title" class="pane-title">Chats</h1>
-        <div class="list-header-actions">
+        <div class="list-header-actions" style="position:relative;">
           <span id="ws-conn-dot" class="conn-dot" title="WebSocket status"></span>
-          <button id="new-chat-btn" type="button" class="btn-icon touch-target" title="New chat" aria-label="New chat">+</button>
+          <button id="new-chat-btn" type="button" class="btn-icon touch-target" title="New" aria-label="New menu">+</button>
+          <div id="new-chat-menu" class="pop-menu" style="left:auto;right:0;top:44px;bottom:auto;min-width:190px;" hidden>
+            <button type="button" class="pop-menu-item" data-newact="chat">New chat</button>
+            <button type="button" class="pop-menu-item" data-newact="contact">Add contact</button>
+            <button type="button" class="pop-menu-item" data-newact="myqr">My invite and QR</button>
+            <button type="button" class="pop-menu-item" data-newact="scan">Scan or paste invite</button>
+            <button type="button" class="pop-menu-item" disabled>Create group (soon)</button>
+          </div>
         </div>
       </div>
 
@@ -172,15 +179,19 @@
         <header class="conv-header">
           <button id="conv-back-btn" type="button" class="btn-icon mobile-only touch-target" aria-label="Back to list">←</button>
           <span id="conv-avatar" class="avatar-circle"></span>
-          <div class="conv-header-info">
+          <button id="conv-header-info-btn" type="button" class="conv-header-info" style="background:none;border:none;color:inherit;text-align:left;cursor:pointer;padding:0;">
             <h2 id="conv-title" class="conv-title">Lobby</h2>
             <span id="conv-subtitle" class="muted" style="font-size:12px;">online</span>
-          </div>
+          </button>
           <span id="conv-users-pill" class="badge" hidden>0 members</span>
         </header>
         <div id="conv-messages" class="conv-messages" aria-live="polite"></div>
         <button id="scroll-latest-btn" type="button" class="btn btn-primary scroll-latest-btn" hidden>Latest</button>
-        <div class="conv-composer-wrap">
+        <div id="conv-blocked-banner" class="composer-banner" hidden>
+          <span class="muted">You blocked this user. Unblock to send messages.</span>
+          <button id="conv-unblock-btn" type="button" class="btn btn-primary">Unblock</button>
+        </div>
+        <div id="conv-composer-wrap" class="conv-composer-wrap">
           <div id="reply-bar" class="composer-banner" hidden>
             <div class="composer-banner-info">
               <strong id="reply-bar-sender"></strong>
@@ -342,7 +353,8 @@
         <h2 id="new-dm-title" class="section-title" style="margin:0;">Start a Direct Message</h2>
         <button id="new-dm-close" type="button" class="btn btn-ghost">Close</button>
       </div>
-      <input id="new-dm-search" type="search" placeholder="Search username or name..." />
+      <input id="new-dm-search" type="search" placeholder="Type at least 2 characters..." />
+      <p class="muted" style="font-size:11px;margin:6px 0 0;">Private accounts can only be added with an invite link or QR.</p>
       <div id="new-dm-results" class="stack-xs" style="margin-top:10px;max-height:260px;overflow-y:auto;"></div>
     </div>
   </div>
@@ -381,7 +393,74 @@
     </div>
   </div>
 
+  <!-- My Invite & QR Modal -->
+  <div id="my-invite-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="my-qr-title">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 id="my-qr-title" class="section-title" style="margin:0;">My Invite &amp; QR</h2>
+        <button id="my-qr-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <div style="display:flex;flex-direction:column;align-items:center;gap:12px;">
+        <canvas id="my-qr-canvas" width="220" height="220" style="background:#fff;padding:10px;border-radius:12px;"></canvas>
+        <input id="my-invite-link" type="text" readonly style="width:100%;" />
+        <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+          <button id="my-qr-copy" type="button" class="btn btn-primary">Copy link</button>
+          <button id="my-qr-share" type="button" class="btn" hidden>Share</button>
+          <button id="my-qr-download" type="button" class="btn">Download PNG</button>
+          <button id="my-qr-regen" type="button" class="btn btn-danger">Regenerate</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Scan or Paste Invite Modal -->
+  <div id="scan-invite-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="scan-title">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 id="scan-title" class="section-title" style="margin:0;">Add via Invite</h2>
+        <button id="scan-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <div class="auth-tabs" style="margin-bottom:12px;">
+        <button id="scan-tab-cam" type="button" class="auth-tab active">Scan QR</button>
+        <button id="scan-tab-paste" type="button" class="auth-tab">Paste link or code</button>
+      </div>
+      <div id="scan-cam-panel" class="stack-sm">
+        <video id="scan-video" autoplay playsinline muted style="width:100%;max-height:240px;border-radius:12px;background:#000;"></video>
+        <canvas id="scan-canvas" hidden></canvas>
+        <p id="scan-cam-status" class="muted" style="font-size:12px;margin:0;"></p>
+      </div>
+      <form id="scan-paste-panel" class="stack-sm" hidden>
+        <input id="scan-paste-input" type="text" placeholder="Paste invite link or 12-char code" required />
+        <button type="submit" class="btn btn-primary">Find User</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Invite / Profile Preview Modal -->
+  <div id="invite-preview-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="inv-prev-title">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 id="inv-prev-title" class="section-title" style="margin:0;">User Profile</h2>
+        <button id="inv-prev-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <div id="inv-prev-body" class="stack-sm" style="align-items:center;text-align:center;"></div>
+    </div>
+  </div>
+
+  <!-- Contact Info Modal -->
+  <div id="contact-info-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="cinfo-title">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 id="cinfo-title" class="section-title" style="margin:0;">Contact Info</h2>
+        <button id="cinfo-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <div id="cinfo-body" class="stack-sm"></div>
+    </div>
+  </div>
+
   <script src="/static/config.js"></script>
+  <script src="/static/vendor/qrcode.min.js"></script>
+  <script src="/static/vendor/jsQR.min.js"></script>
   <script type="module" src="/static/js/shell.js"></script>
 </body>
 </html>
