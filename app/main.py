@@ -16,8 +16,10 @@ import socket
 import threading
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -29,12 +31,13 @@ from app.config import (
     ENABLE_LAB,
     ENABLE_NETWORK_TOOLS,
     ENABLE_TCP_SERVER,
+    FRONTEND_ORIGINS,
     HOST,
     TCP_PORT,
     WEB_PORT,
 )
 from app.crypto import load_or_create_server_key
-from app.db import init_db
+from app.db import check_db, init_db
 from app.events import get_app_logs, get_events, log_app, subscribe, unsubscribe
 from app.filetransfer import file_manager
 from app.hub import DEFAULT_ROOM, Client, hub
@@ -143,14 +146,35 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="NetChat", lifespan=lifespan)
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=FRONTEND_ORIGINS,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+
+def _is_ws_origin_allowed(websocket: WebSocket) -> bool:
+    """Enforce FRONTEND_ORIGINS or same-host Origin on WebSocket handshakes."""
+    if not FRONTEND_ORIGINS:
+        return True
+    origin = (websocket.headers.get("origin") or "").strip().rstrip("/")
+    if not origin:
+        return False
+    if origin in FRONTEND_ORIGINS:
+        return True
+    host = (websocket.headers.get("host") or "").strip()
+    return bool(host and urlparse(origin).netloc == host)
+
+
 # Serve static assets (CSS, JS, HTML) from /static
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    """Health check endpoint for Render/Railway and uptime pings."""
-    return {"status": "ok"}
+    """Health check endpoint for Render/Railway and Neon DB connectivity."""
+    return {"status": "ok", "db": "ok" if check_db() else "error"}
 
 
 @app.get("/")
@@ -293,7 +317,7 @@ def start_backlog_lab(
 @app.websocket("/ws/lab")
 async def ws_backlog_lab(websocket: WebSocket) -> None:
     """Stream live backlog lab events to an authenticated admin."""
-    if not ENABLE_LAB:
+    if not ENABLE_LAB or not _is_ws_origin_allowed(websocket):
         await websocket.close(code=1008)
         return
     token = websocket.query_params.get("token")
@@ -334,7 +358,7 @@ async def ws_backlog_lab(websocket: WebSocket) -> None:
 @app.websocket("/ws/nettools")
 async def ws_nettools(websocket: WebSocket) -> None:
     """Stream whitelisted network tool output lines to an authenticated admin."""
-    if not ENABLE_NETWORK_TOOLS:
+    if not ENABLE_NETWORK_TOOLS or not _is_ws_origin_allowed(websocket):
         await websocket.close(code=1008)
         return
 
@@ -490,6 +514,9 @@ def admin_kick_user(
 @app.websocket("/ws/stats")
 async def ws_stats(websocket: WebSocket) -> None:
     """Push live connection stats and application logs every second (admin only)."""
+    if not _is_ws_origin_allowed(websocket):
+        await websocket.close(code=1008)
+        return
     token = websocket.query_params.get("token")
     if not _verify_admin_token(token):
         await websocket.close(code=1008)
@@ -509,6 +536,9 @@ async def ws_stats(websocket: WebSocket) -> None:
 @app.websocket("/ws/events")
 async def ws_events(websocket: WebSocket) -> None:
     """Stream socket lifecycle events live to the browser over WebSocket (admin only)."""
+    if not _is_ws_origin_allowed(websocket):
+        await websocket.close(code=1008)
+        return
     token = websocket.query_params.get("token")
     if not _verify_admin_token(token):
         await websocket.close(code=1008)
@@ -617,6 +647,9 @@ async def _ws_writer(
 @app.websocket("/ws")
 async def ws_chat(websocket: WebSocket) -> None:
     """WebSocket chat endpoint sharing the global ChatHub with the TCP server."""
+    if not _is_ws_origin_allowed(websocket):
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[str | None] = asyncio.Queue()
