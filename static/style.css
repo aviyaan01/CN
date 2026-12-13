@@ -700,3 +700,64 @@ input[type="password"] {
   height: 1px;
   background: var(--border);
 }
+
+
+/* ===== Phase 6: Network Dashboard & Navigation ===== */
+.nav-links {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.kind-ws {
+  background: rgba(56, 189, 248, 0.2);
+  color: #7dd3fc;
+}
+
+.kind-tcp {
+  background: rgba(34, 197, 94, 0.2);
+  color: #86efac;
+}
+
+.empty-cell {
+  text-align: center;
+  color: var(--muted);
+  padding: 16px;
+}
+
+.server-log {
+  max-height: 280px;
+  overflow-y: auto;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.84rem;
+}
+
+.log-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.log-level {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.log-info  { background: rgba(56, 189, 248, 0.2); color: #7dd3fc; }
+.log-warn  { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
+.log-error { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+
+.log-ts {
+  color: var(--muted);
+  font-size: 0.76rem;
+}

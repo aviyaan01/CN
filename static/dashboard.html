@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NetChat — Admin Network Dashboard</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <!-- Admin login gate -->
+  <div id="dash-login" class="join-screen" hidden>
+    <div class="card join-card">
+      <h2>Admin Dashboard Login</h2>
+      <p class="subtitle">Enter admin password to view live network stats</p>
+      <form id="dash-login-form" class="join-form">
+        <input
+          id="dash-password"
+          type="password"
+          placeholder="Admin password"
+          autocomplete="current-password"
+          required
+        />
+        <button type="submit" class="btn btn-primary">Unlock Dashboard</button>
+      </form>
+      <p id="dash-login-error" class="error-text" hidden></p>
+      <div class="nav-links">
+        <a href="/" class="link-muted">Chat</a>
+        <a href="/lifecycle" class="link-muted">Lifecycle</a>
+      </div>
+    </div>
+  </div>
+
+  <div id="dash-main" class="page" hidden>
+    <header class="topbar">
+      <div>
+        <h1>NetChat Network Dashboard</h1>
+        <p class="subtitle">Live per-connection throughput, latency &amp; server logs</p>
+      </div>
+      <div class="nav-links">
+        <a href="/" class="link-muted">Chat</a>
+        <a href="/lifecycle" class="link-muted">Lifecycle</a>
+        <a href="/dashboard" class="link-muted">Dashboard</a>
+        <span id="dash-ws-status" class="ws-badge ws-reconnecting">Connecting...</span>
+      </div>
+    </header>
+
+    <!-- Top summary cards -->
+    <section class="card server-info-card">
+      <div class="info-item">
+        <span class="info-label">Connected Clients</span>
+        <strong id="stat-clients">0</strong>
+      </div>
+      <div class="info-item">
+        <span class="info-label">Total Bytes (In / Out)</span>
+        <strong id="stat-bytes">0 / 0</strong>
+      </div>
+      <div class="info-item">
+        <span class="info-label">Server Uptime</span>
+        <strong id="stat-uptime">00:00:00</strong>
+      </div>
+      <div class="info-item">
+        <span class="info-label">Total Connections Ever</span>
+        <strong id="stat-total-conns">0</strong>
+      </div>
+    </section>
+
+    <!-- Active connections table -->
+    <section class="card">
+      <h2 class="section-title">Active Connections</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Nickname</th>
+              <th>Type</th>
+              <th>IP:Port</th>
+              <th>Connected For</th>
+              <th>Bytes In</th>
+              <th>Bytes Out</th>
+              <th>Latency (ms)</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="conn-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Server application log panel -->
+    <section class="card">
+      <h2 class="section-title">Server Log</h2>
+      <div id="server-log" class="server-log"></div>
+    </section>
+  </div>
+
+  <script src="/static/dashboard.js"></script>
+</body>
+</html>
