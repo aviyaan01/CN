@@ -28,6 +28,7 @@
   let joined = false;
   let isAdmin = false;
   let lastUsers = [];
+  let inHistoryBatch = false;
   const knownRooms = new Set(["general"]);
 
   function setStatus(text, connected) {
@@ -112,7 +113,15 @@
     }
   }
 
-  function appendMessageRow({ kind, sender, text, ts, isPrivate, isAnnouncement }) {
+  function appendHistoryDivider(labelText) {
+    const div = document.createElement("div");
+    div.className = "history-divider";
+    div.textContent = labelText;
+    messagesEl.appendChild(div);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  function appendMessageRow({ kind, sender, text, ts, isPrivate, isAnnouncement, isHistory }) {
     const row = document.createElement("div");
     if (kind === "system") {
       row.className = "msg-row msg-system";
@@ -135,7 +144,8 @@
       row.className =
         "msg-row " +
         (isOwn ? "msg-own" : "msg-other") +
-        (isPrivate ? " msg-private" : "");
+        (isPrivate ? " msg-private" : "") +
+        (isHistory ? " msg-history" : "");
 
       const meta = document.createElement("div");
       meta.className = "msg-meta";
@@ -237,6 +247,13 @@
         });
         return;
       }
+      const isHistory = Boolean(msg.history);
+      if (isHistory && !inHistoryBatch) {
+        inHistoryBatch = true;
+        appendHistoryDivider("earlier messages");
+      } else if (!isHistory && inHistoryBatch) {
+        inHistoryBatch = false;
+      }
       const sender = msg.from || "?";
       const label = msg.private && msg.to && sender === myNick
         ? `${sender} -> ${msg.to}`
@@ -247,6 +264,7 @@
         text: msg.text || "",
         ts: msg.ts,
         isPrivate: Boolean(msg.private),
+        isHistory,
       });
     }
   }

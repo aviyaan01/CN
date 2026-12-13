@@ -43,11 +43,12 @@ def _print_message(msg: dict) -> None:
     if mtype == "chat":
         sender = msg.get("from", "?")
         text = msg.get("text", "")
+        prefix = "[history] " if msg.get("history") else ""
         if msg.get("private"):
             to_user = msg.get("to", "?")
-            print(f"[{ts_str}] [{room}] (private {sender} -> {to_user}): {text}", flush=True)
+            print(f"{prefix}[{ts_str}] [{room}] (private {sender} -> {to_user}): {text}", flush=True)
         else:
-            print(f"[{ts_str}] [{room}] {sender}: {text}", flush=True)
+            print(f"{prefix}[{ts_str}] [{room}] {sender}: {text}", flush=True)
     elif mtype == "join":
         print(f"[{ts_str}] * {msg.get('user')} joined #{room}", flush=True)
     elif mtype == "leave":

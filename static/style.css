@@ -676,3 +676,27 @@ input[type="password"] {
   font-size: 0.95rem;
   font-family: inherit;
 }
+
+
+/* ===== Phase 5: Message History ===== */
+.msg-history {
+  opacity: 0.72;
+}
+
+.history-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 0.76rem;
+  text-transform: lowercase;
+  margin: 6px 0;
+}
+
+.history-divider::before,
+.history-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
