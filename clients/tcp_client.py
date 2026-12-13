@@ -8,13 +8,17 @@ Defaults to 127.0.0.1 and 55555.
 import argparse
 import base64
 from datetime import datetime
+import getpass
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
 import socket
 import sys
 import threading
+import urllib.error
+import urllib.request
 import zlib
 
 # Allow running directly as `python clients/tcp_client.py` from any directory
@@ -116,7 +120,13 @@ def _receive_loop(
                         continue
                     if mtype == "key":
                         if msg.get("ok"):
+                            crypto_state["key_ready"].set()
                             print("[encryption] AES-256-GCM key exchanged (/enc on | /enc off)", flush=True)
+                        continue
+                    if mtype == "ready":
+                        u = msg.get("user") or {}
+                        crypto_state["logged_in"].set()
+                        print(f"[Logged in as @{u.get('username', '?')} ({u.get('display_name', '')})]", flush=True)
                         continue
                     if mtype == "file_ack":
                         ack_state["seq"] = msg.get("seq")
@@ -221,12 +231,51 @@ def _send_file(
     print(f"[file] Sent {path.name} ({file_size} bytes, retries={retries})", flush=True)
 
 
-def run_client(host: str, port: int, corrupt_chunk: int | None = None) -> None:
-    """Connect to the TCP server, join with a nickname, and chat."""
+def _http_register(host: str, web_port: int) -> str | None:
+    """Register a new user via REST API and return the session token."""
+    username = input("New username (3-20 chars): ").strip()
+    full_name = input("Full name: ").strip()
+    display_name = input("Display name (optional): ").strip() or full_name
+    password = getpass.getpass("Password (8-72 chars): ")
+    payload = json.dumps(
+        {
+            "username": username,
+            "full_name": full_name,
+            "display_name": display_name,
+            "password": password,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://{host}:{web_port}/api/auth/register",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            print(f"[Registered @{data['user']['username']}]", flush=True)
+            return data.get("token")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        print(f"[Register failed] {body}", flush=True)
+        return None
+    except Exception as exc:
+        print(f"[Register failed] {exc}", flush=True)
+        return None
+
+
+def run_client(host: str, port: int, corrupt_chunk: int | None = None, web_port: int = 8000) -> None:
+    """Connect to the TCP server, perform key exchange + login/register, and chat."""
     _configure_utf8_stdio()
     stop_event = threading.Event()
     send_lock = threading.Lock()
-    crypto_state: dict = {"aes_key": None, "enc_on": False}
+    crypto_state: dict = {
+        "aes_key": None,
+        "enc_on": False,
+        "key_ready": threading.Event(),
+        "logged_in": threading.Event(),
+    }
     ack_state: dict = {"seq": None, "ok": False, "event": threading.Event()}
 
     # socket(AF_INET, SOCK_STREAM) creates an IPv4 TCP client socket
@@ -236,18 +285,39 @@ def run_client(host: str, port: int, corrupt_chunk: int | None = None) -> None:
         sock.connect((host, port))
         print(f"Connected to {host}:{port}", flush=True)
 
-        nickname = input("Enter nickname: ").strip()
-        join_wire = build("join", user=nickname)
-        # sendall() transmits the initial JSON join line
-        with send_lock:
-            sock.sendall(join_wire.encode("utf-8"))
-
         recv_thread = threading.Thread(
             target=_receive_loop,
             args=(sock, stop_event, send_lock, crypto_state, ack_state),
             daemon=True,
         )
         recv_thread.start()
+
+        if not crypto_state["key_ready"].wait(timeout=3.0):
+            print("[WARNING] Connection is NOT encrypted (RSA+AES handshake unavailable)!", flush=True)
+
+        choice = input("Press Enter or type /login to sign in, or /register to create account: ").strip().lower()
+        if choice == "/register":
+            token = _http_register(host, web_port)
+            if not token:
+                return
+            auth_wire = build("auth", token=token)
+            with send_lock:
+                sock.sendall(auth_wire.encode("utf-8"))
+        else:
+            username = input("Username: ").strip()
+            password = getpass.getpass("Password: ")
+            if crypto_state["aes_key"] is not None:
+                enc_pw = aes_encrypt(crypto_state["aes_key"], password)
+                login_wire = build("login", username=username, password=enc_pw, enc=True)
+            else:
+                print("[WARNING] Sending password without AES encryption!", flush=True)
+                login_wire = build("login", username=username, password=password, enc=False)
+            with send_lock:
+                sock.sendall(login_wire.encode("utf-8"))
+
+        if not crypto_state["logged_in"].wait(timeout=5.0):
+            print("[Authentication failed or timed out]", flush=True)
+            return
 
         print("Type messages, /enc on|off, /sendfile <path>, /corrupt, or /help (Ctrl+C to quit):", flush=True)
         corrupt_next = False

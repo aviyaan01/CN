@@ -55,11 +55,16 @@ def test_tcp_server_two_clients_bangla_and_coalesced_lines():
     b1, b2 = LineBuffer(), LineBuffer()
 
     try:
-        c1.sendall(build("join", user="TcpAlpha").encode("utf-8"))
-        _recv_until(c1, b1, lambda m: m.get("type") == "users")
+        u1 = db.create_user("tcpalpha", "Tcp Alpha", "TcpAlpha", "TcpPass123!")
+        t1, _ = db.create_session(u1["id"], "Test", "127.0.0.1")
+        u2 = db.create_user("tcpbeta", "Tcp Beta", "TcpBeta", "TcpPass123!")
+        t2, _ = db.create_session(u2["id"], "Test", "127.0.0.1")
 
-        c2.sendall(build("join", user="TcpBeta").encode("utf-8"))
-        _recv_until(c2, b2, lambda m: m.get("type") == "users")
+        c1.sendall(build("auth", token=t1).encode("utf-8"))
+        _recv_until(c1, b1, lambda m: m.get("type") == "ready")
+
+        c2.sendall(build("auth", token=t2).encode("utf-8"))
+        _recv_until(c2, b2, lambda m: m.get("type") == "ready")
 
         # Send two JSON lines in a single sendall() call, including Bangla text
         coalesced = (
@@ -74,8 +79,8 @@ def test_tcp_server_two_clients_bangla_and_coalesced_lines():
         m2 = _recv_until(
             c2, b2, lambda m: m.get("type") == "chat" and m.get("text") == "দ্বিতীয় বার্তা 👋"
         )
-        assert m1["from"] == "TcpAlpha"
-        assert m2["from"] == "TcpAlpha"
+        assert m1["from"] == "tcpalpha"
+        assert m2["from"] == "tcpalpha"
     finally:
         stop.set()
         c1.close()

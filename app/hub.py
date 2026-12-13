@@ -46,6 +46,8 @@ class Client:
     room: str = DEFAULT_ROOM
     is_admin: bool = False
     admin_role: str | None = None
+    user_id: int | None = None
+    session_id: int | None = None
     aes_key: bytes | None = None
     encryption_on: bool = False
     bucket: TokenBucket = field(default_factory=TokenBucket)
@@ -58,6 +60,8 @@ class ChatHub:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._clients: dict[str, Client] = {}
+        self._all_clients: dict[int, Client] = {}
+        self._user_clients: dict[int, list[Client]] = {}
         self._rooms: dict[str, set[str]] = {DEFAULT_ROOM: set()}
         self._pending_pings: dict[tuple[int, int], float] = {}
         self._ping_seq = 0
@@ -178,13 +182,11 @@ class ChatHub:
 
     def _room_targets(self, room: str, exclude: Client | None = None) -> list[Client]:
         """Return a snapshot list of clients in a room (caller must hold _lock)."""
-        members = self._rooms.get(room, set())
-        targets: list[Client] = []
-        for nick in members:
-            c = self._clients.get(nick)
-            if c is not None and c is not exclude:
-                targets.append(c)
-        return targets
+        return [
+            c
+            for c in self._all_clients.values()
+            if c.room == room and c is not exclude
+        ]
 
     def add_client(self, client: Client) -> None:
         """Validate and register a client in its initial room, then announce."""
@@ -208,15 +210,23 @@ class ChatHub:
         meta = db.ensure_room_meta(target_room, client.nickname)
 
         with self._lock:
-            if client.nickname in self._clients:
+            if client.user_id is None and client.nickname in self._clients:
                 raise ValueError(f"Nickname '{client.nickname}' is already taken.")
             if meta["locked"] and not client.is_admin:
                 raise ValueError(f"Room #{target_room} is locked.")
             current_members = self._rooms.get(target_room, set())
-            if meta["max_users"] > 0 and len(current_members) >= meta["max_users"] and not client.is_admin:
+            if (
+                meta["max_users"] > 0
+                and client.nickname not in current_members
+                and len(current_members) >= meta["max_users"]
+                and not client.is_admin
+            ):
                 raise ValueError(f"Room #{target_room} is full.")
             client.room = target_room
+            self._all_clients[id(client)] = client
             self._clients[client.nickname] = client
+            if client.user_id is not None:
+                self._user_clients.setdefault(client.user_id, []).append(client)
             self._rooms.setdefault(client.room, set()).add(client.nickname)
             room = client.room
             users_list = sorted(self._rooms[room])
@@ -269,17 +279,35 @@ class ChatHub:
         targets: list[Client] = []
 
         with self._lock:
-            if self._clients.get(client.nickname) is client:
-                del self._clients[client.nickname]
+            cid = id(client)
+            if cid in self._all_clients:
+                del self._all_clients[cid]
                 removed = True
-                room_members = self._rooms.get(room)
-                if room_members is not None:
-                    room_members.discard(client.nickname)
-                    if not room_members and room != DEFAULT_ROOM:
-                        del self._rooms[room]
+                still_in_room = any(
+                    c.nickname == client.nickname and c.room == room
+                    for c in self._all_clients.values()
+                )
+                still_anywhere = [
+                    c for c in self._all_clients.values() if c.nickname == client.nickname
+                ]
+                if client.user_id is not None and client.user_id in self._user_clients:
+                    self._user_clients[client.user_id] = [
+                        c for c in self._user_clients[client.user_id] if id(c) != cid
+                    ]
+                    if not self._user_clients[client.user_id]:
+                        del self._user_clients[client.user_id]
+                if still_anywhere:
+                    self._clients[client.nickname] = still_anywhere[0]
+                else:
+                    self._clients.pop(client.nickname, None)
+                if not still_in_room:
+                    room_members = self._rooms.get(room)
+                    if room_members is not None:
+                        room_members.discard(client.nickname)
+                        if not room_members and room != DEFAULT_ROOM:
+                            del self._rooms[room]
                 users_list = sorted(self._rooms.get(room, set()))
                 targets = self._room_targets(room)
-                cid = id(client)
                 for key in [k for k in self._pending_pings if k[0] == cid]:
                     del self._pending_pings[key]
 

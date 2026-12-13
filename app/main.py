@@ -28,7 +28,9 @@ from pydantic import BaseModel
 
 from app import backlog_lab, db, netstats, nettools
 from app.config import (
+    ADMIN_BOOTSTRAP,
     ADMIN_PASSWORD,
+    ADMIN_USERNAME,
     BACKLOG,
     ENABLE_LAB,
     ENABLE_NETWORK_TOOLS,
@@ -166,6 +168,88 @@ class AnnounceRequest(BaseModel):
     text: str
     room: str = "all"
     pinned: bool = False
+
+
+class RegisterRequest(BaseModel):
+    username: str
+    full_name: str
+    display_name: str = ""
+    password: str
+
+
+class UserLoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class ProfilePatchRequest(BaseModel):
+    display_name: str | None = None
+    full_name: str | None = None
+    about: str | None = None
+    avatar_color: int | None = None
+    avatar_data: str | None = None
+
+
+class ChangePasswordRequest(BaseModel):
+    old: str
+    new: str
+
+
+class DeleteAccountRequest(BaseModel):
+    password: str
+    username: str
+
+
+_user_auth_lock = threading.Lock()
+_user_avail_hits: dict[str, list[float]] = {}
+_register_hits: dict[str, list[float]] = {}
+_user_login_failures: dict[str, list[float]] = {}
+_user_login_locks: dict[str, float] = {}
+
+
+def _parse_device_label(ua: str) -> str:
+    s = (ua or "").lower()
+    browser = "Browser"
+    if "edg" in s:
+        browser = "Edge"
+    elif "chrome" in s:
+        browser = "Chrome"
+    elif "firefox" in s:
+        browser = "Firefox"
+    elif "safari" in s:
+        browser = "Safari"
+    elif "python" in s or "netchat-tcp" in s:
+        return "TCP Client"
+    os_name = "Unknown"
+    if "windows" in s:
+        os_name = "Windows"
+    elif "android" in s:
+        os_name = "Android"
+    elif "iphone" in s or "ipad" in s:
+        os_name = "iOS"
+    elif "mac" in s:
+        os_name = "macOS"
+    elif "linux" in s:
+        os_name = "Linux"
+    return f"{browser} / {os_name}"
+
+
+def require_user(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """Authenticate Bearer user session token."""
+    raw_token = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        raw_token = authorization[7:].strip()
+    res = db.get_session_by_token(raw_token)
+    if res is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired session")
+    sess, user = res
+    return {
+        "user": user,
+        "session": sess,
+        "token": raw_token,
+        "token_hash": db.hash_session_token(raw_token),
+    }
+
 
 
 def _validate_nick_param(nickname: str) -> str:
@@ -334,6 +418,204 @@ def network_lab_page() -> FileResponse:
 def admin_page() -> FileResponse:
     """Serve the NetChat Admin Panel HTML page."""
     return FileResponse(STATIC_DIR / "admin.html")
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+@app.get("/api/auth/username-available")
+def auth_username_available(request: Request, u: str = Query(default="")) -> dict[str, Any]:
+    """Check if username is valid and available (rate limited per IP)."""
+    ip = _client_ip(request)
+    now = time.monotonic()
+    with _user_auth_lock:
+        hits = [t for t in _user_avail_hits.get(ip, []) if now - t < 60]
+        if len(hits) >= 30:
+            raise HTTPException(status_code=429, detail="Too many requests")
+        hits.append(now)
+        _user_avail_hits[ip] = hits
+
+    try:
+        db.validate_username(u)
+    except ValueError as exc:
+        return {"available": False, "reason": str(exc)}
+    avail = db.is_username_available(u)
+    return {"available": avail, "reason": "" if avail else "Username is already taken."}
+
+
+@app.post("/api/auth/register")
+def auth_register(body: RegisterRequest, request: Request) -> dict[str, Any]:
+    """Register a new user account and return {token, user}."""
+    ip = _client_ip(request)
+    now = time.monotonic()
+    with _user_auth_lock:
+        hits = [t for t in _register_hits.get(ip, []) if now - t < 3600]
+        if len(hits) >= 5:
+            raise HTTPException(status_code=429, detail="Registration rate limit exceeded. Try again later.")
+
+    role = "user"
+    if (
+        ADMIN_BOOTSTRAP
+        and ADMIN_USERNAME
+        and body.username.strip().lower() == ADMIN_USERNAME.lower()
+    ):
+        role = "admin"
+
+    try:
+        user = db.create_user(
+            body.username,
+            body.full_name,
+            body.display_name,
+            body.password,
+            role=role,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    with _user_auth_lock:
+        hits = [t for t in _register_hits.get(ip, []) if now - t < 3600]
+        hits.append(now)
+        _register_hits[ip] = hits
+
+    ua = request.headers.get("user-agent", "")
+    token, _ = db.create_session(user["id"], _parse_device_label(ua), ip)
+    log_app("INFO", f"New user registered: {user['username']} (role={role})")
+    return {"token": token, "user": user}
+
+
+@app.post("/api/auth/login")
+def auth_login(body: UserLoginRequest, request: Request) -> dict[str, Any]:
+    """Authenticate a user and return {token, user}."""
+    ip = _client_ip(request)
+    u_key = f"user:{body.username.strip().lower()}"
+    ip_key = f"ip:{ip}"
+    now = time.monotonic()
+
+    with _user_auth_lock:
+        for k in (ip_key, u_key):
+            until = _user_login_locks.get(k, 0.0)
+            if until > now:
+                retry_after = int(until - now) + 1
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": "Too many failed login attempts.", "retry_after": retry_after},
+                )
+
+    user, err = db.authenticate_user(body.username, body.password)
+    if user is None:
+        time.sleep(0.2)
+        with _user_auth_lock:
+            for k in (ip_key, u_key):
+                fails = [t for t in _user_login_failures.get(k, []) if now - t < 900]
+                fails.append(now)
+                _user_login_failures[k] = fails
+                if len(fails) >= 10:
+                    _user_login_locks[k] = now + 900
+        if err in {"Account is inactive or deleted", "This account is banned"}:
+            raise HTTPException(status_code=403, detail=err)
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    with _user_auth_lock:
+        _user_login_failures.pop(ip_key, None)
+        _user_login_failures.pop(u_key, None)
+        _user_login_locks.pop(ip_key, None)
+        _user_login_locks.pop(u_key, None)
+
+    ua = request.headers.get("user-agent", "")
+    token, _ = db.create_session(user["id"], _parse_device_label(ua), ip)
+    return {"token": token, "user": user}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(ctx: dict[str, Any] = Depends(require_user)) -> dict[str, bool]:
+    """Revoke the current session token."""
+    db.delete_session_by_token(ctx["token"])
+    return {"ok": True}
+
+
+@app.post("/api/auth/logout-all")
+def auth_logout_all(ctx: dict[str, Any] = Depends(require_user)) -> dict[str, bool]:
+    """Revoke all sessions for the current user."""
+    db.delete_all_sessions(ctx["user"]["id"])
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def auth_me(ctx: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    """Return the authenticated user's profile."""
+    return ctx["user"]
+
+
+@app.get("/api/auth/sessions")
+def auth_sessions(ctx: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    """List active sessions for the authenticated user."""
+    return db.list_user_sessions(ctx["user"]["id"], current_token_hash=ctx["token_hash"])
+
+
+@app.delete("/api/auth/sessions/{session_id}")
+def auth_delete_session(session_id: int, ctx: dict[str, Any] = Depends(require_user)) -> dict[str, bool]:
+    """Revoke one of the current user's sessions."""
+    removed = db.delete_session(ctx["user"]["id"], session_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return {"ok": True}
+
+
+@app.patch("/api/me")
+def me_patch(body: ProfilePatchRequest, ctx: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    """Update current user's profile."""
+    try:
+        return db.update_user_profile(ctx["user"]["id"], body.model_dump(exclude_unset=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/me/change-password")
+def me_change_password(body: ChangePasswordRequest, ctx: dict[str, Any] = Depends(require_user)) -> dict[str, bool]:
+    """Change password and revoke all other sessions."""
+    try:
+        db.change_user_password(
+            ctx["user"]["id"],
+            body.old,
+            body.new,
+            keep_token_hash=ctx["token_hash"],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True}
+
+
+@app.get("/api/me/settings")
+def me_get_settings(ctx: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    """Return current user's privacy settings."""
+    return db.get_user_settings(ctx["user"]["id"])
+
+
+@app.put("/api/me/settings")
+def me_put_settings(body: dict[str, Any], ctx: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    """Update current user's privacy settings."""
+    try:
+        return db.update_user_settings(ctx["user"]["id"], body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/me/invite/regenerate")
+def me_regen_invite(ctx: dict[str, Any] = Depends(require_user)) -> dict[str, str]:
+    """Regenerate invite_code for current user."""
+    return {"invite_code": db.regenerate_invite_code(ctx["user"]["id"])}
+
+
+@app.delete("/api/me")
+def me_delete_account(body: DeleteAccountRequest, ctx: dict[str, Any] = Depends(require_user)) -> dict[str, bool]:
+    """Soft-delete and anonymize current user's account."""
+    try:
+        db.delete_user_account(ctx["user"]["id"], body.password, body.username)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True}
+
 
 
 @app.get("/api/nettools/interfaces")
@@ -1475,7 +1757,17 @@ async def ws_chat(websocket: WebSocket) -> None:
 
     try:
         while True:
-            raw_text = await websocket.receive_text()
+            if client is None:
+                try:
+                    raw_text = await asyncio.wait_for(websocket.receive_text(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    await websocket.send_text(
+                        build("error", text="Authentication timed out.").rstrip("\n")
+                    )
+                    await websocket.close(code=1008)
+                    return
+            else:
+                raw_text = await websocket.receive_text()
             raw_bytes = len(raw_text.encode("utf-8"))
             if raw_bytes > 65536:
                 log_app("WARN", f"WebSocket message exceeded 64 KB from {addr_str}")
@@ -1497,31 +1789,47 @@ async def ws_chat(websocket: WebSocket) -> None:
                 continue
 
             if client is None:
-                if msg.get("type") != "join" or not isinstance(msg.get("user"), str):
+                if msg.get("type") != "auth" or not isinstance(msg.get("token"), str):
                     await websocket.send_text(
                         build(
                             "error",
-                            text='First message must be {"type":"join","user":"name"}.',
+                            text='First message must be {"type":"auth","token":"..."}.',
                         ).rstrip("\n")
                     )
+                    await websocket.close(code=1008)
                     return
 
+                res = db.get_session_by_token(msg["token"].strip())
+                if res is None:
+                    await websocket.send_text(
+                        build("error", text="Invalid or expired session token.").rstrip("\n")
+                    )
+                    await websocket.close(code=1008)
+                    return
+                sess, user = res
+                role = user.get("role", "user")
                 candidate = WebClient(
-                    nickname=msg["user"].strip(),
+                    nickname=user["username"],
                     addr=addr_str,
                     loop=loop,
                     queue=queue,
                 )
+                candidate.user_id = user["id"]
+                candidate.session_id = sess["id"]
+                candidate.is_admin = role in {"admin", "moderator"}
+                candidate.admin_role = role if role in {"admin", "moderator"} else None
                 try:
                     hub.add_client(candidate)
                 except ValueError as exc:
                     await websocket.send_text(
                         build("error", text=str(exc)).rstrip("\n")
                     )
+                    await websocket.close(code=1008)
                     return
                 client = candidate
                 client_ref[0] = candidate
                 netstats.add_in(client, raw_bytes)
+                candidate.send({"type": "ready", "user": user})
                 continue
 
             netstats.add_in(client, raw_bytes)

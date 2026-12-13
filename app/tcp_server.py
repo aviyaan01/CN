@@ -9,8 +9,13 @@ import threading
 from typing import Any
 
 from app.config import BACKLOG, HOST, TCP_PORT
-from app import netstats
-from app.crypto import load_or_create_server_key
+from app import db, netstats
+from app.crypto import (
+    aes_decrypt,
+    get_public_pem,
+    load_or_create_server_key,
+    rsa_decrypt_key,
+)
 from app.db import init_db
 from app.events import log_app, log_event
 from app.hub import DEFAULT_ROOM, Client, hub
@@ -107,6 +112,13 @@ def handle(conn: socket.socket, addr: tuple[str, int]) -> None:
     line_buf = LineBuffer()
     client: TcpClient | None = None
     received_any = False
+    pending_aes_key: bytes | None = None
+
+    try:
+        hello_wire = build("hello", pubkey=get_public_pem())
+        conn.sendall(hello_wire.encode("utf-8"))
+    except OSError:
+        pass
 
     try:
         while True:
@@ -154,26 +166,80 @@ def handle(conn: socket.socket, addr: tuple[str, int]) -> None:
                     continue
 
                 if client is None:
-                    # First valid message from a new TCP client must be join
-                    if msg.get("type") != "join" or not isinstance(msg.get("user"), str):
-                        _send_raw_error(
-                            conn,
-                            addr_str,
-                            "First message must be {\"type\":\"join\",\"user\":\"name\"}.",
-                        )
-                        return
+                    mtype = msg.get("type")
+                    if mtype == "key":
+                        try:
+                            pending_aes_key = rsa_decrypt_key(str(msg.get("enc_key", "")))
+                            conn.sendall(build("key", ok=True).encode("utf-8"))
+                        except Exception as exc:
+                            _send_raw_error(conn, addr_str, f"Key exchange failed: {exc}")
+                            return
+                        continue
 
-                    candidate = TcpClient(
-                        nickname=msg["user"].strip(), conn=conn, addr=addr_str
+                    if mtype == "login":
+                        if pending_aes_key is None or msg.get("enc") is not True:
+                            _send_raw_error(
+                                conn,
+                                addr_str,
+                                "Encryption handshake (hello/key) required before login.",
+                            )
+                            return
+                        try:
+                            pw_plain = aes_decrypt(pending_aes_key, str(msg.get("password", "")))
+                        except Exception:
+                            _send_raw_error(conn, addr_str, "Failed to decrypt login password.")
+                            return
+                        user, err = db.authenticate_user(str(msg.get("username", "")), pw_plain)
+                        if user is None:
+                            _send_raw_error(conn, addr_str, err or "Invalid username or password")
+                            return
+                        raw_token, sess = db.create_session(user["id"], "TCP Client", addr[0])
+                        role = user.get("role", "user")
+                        candidate = TcpClient(nickname=user["username"], conn=conn, addr=addr_str)
+                        candidate.user_id = user["id"]
+                        candidate.session_id = sess["id"]
+                        candidate.aes_key = pending_aes_key
+                        candidate.is_admin = role in {"admin", "moderator"}
+                        candidate.admin_role = role if role in {"admin", "moderator"} else None
+                        try:
+                            hub.add_client(candidate)
+                        except ValueError as exc:
+                            _send_raw_error(conn, addr_str, str(exc))
+                            return
+                        client = candidate
+                        netstats.add_in(client, len(data), count_msg=True)
+                        client.send({"type": "ready", "user": user, "token": raw_token})
+                        continue
+
+                    if mtype == "auth" and isinstance(msg.get("token"), str):
+                        res = db.get_session_by_token(msg["token"].strip())
+                        if res is None:
+                            _send_raw_error(conn, addr_str, "Invalid or expired session token.")
+                            return
+                        sess, user = res
+                        role = user.get("role", "user")
+                        candidate = TcpClient(nickname=user["username"], conn=conn, addr=addr_str)
+                        candidate.user_id = user["id"]
+                        candidate.session_id = sess["id"]
+                        candidate.aes_key = pending_aes_key
+                        candidate.is_admin = role in {"admin", "moderator"}
+                        candidate.admin_role = role if role in {"admin", "moderator"} else None
+                        try:
+                            hub.add_client(candidate)
+                        except ValueError as exc:
+                            _send_raw_error(conn, addr_str, str(exc))
+                            return
+                        client = candidate
+                        netstats.add_in(client, len(data), count_msg=True)
+                        client.send({"type": "ready", "user": user})
+                        continue
+
+                    _send_raw_error(
+                        conn,
+                        addr_str,
+                        'First message must be "key", "login", or "auth".',
                     )
-                    try:
-                        hub.add_client(candidate)
-                    except ValueError as exc:
-                        _send_raw_error(conn, addr_str, str(exc))
-                        return
-                    client = candidate
-                    netstats.add_in(client, len(data), count_msg=True)
-                    continue
+                    return
 
                 netstats.add_in(client, 0, count_msg=True)
                 hub.handle_message(client, msg)

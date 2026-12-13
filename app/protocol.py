@@ -13,6 +13,9 @@ KNOWN_TYPES: frozenset[str] = frozenset(
     {
         "hello",
         "key",
+        "login",
+        "session",
+        "ready",
         "chat",
         "join",
         "leave",
