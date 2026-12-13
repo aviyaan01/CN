@@ -22,7 +22,7 @@ def _connect() -> sqlite3.Connection:
 
 
 def init_db() -> None:
-    """Create the bans table if it does not already exist."""
+    """Create the bans and messages tables if they do not already exist."""
     with _db_lock:
         with _connect() as conn:
             conn.execute(
@@ -34,6 +34,20 @@ def init_db() -> None:
                     last_addr TEXT NOT NULL
                 )
                 """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    room TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    text TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_room_id ON messages (room, id)"
             )
             conn.commit()
 
@@ -82,3 +96,31 @@ def list_bans() -> list[dict[str, Any]]:
                 "SELECT nickname, banned_at, banned_by, last_addr FROM bans ORDER BY banned_at DESC"
             ).fetchall()
             return [dict(row) for row in rows]
+
+
+def save_message(ts: int, room: str, sender: str, text: str) -> None:
+    """Persist one room chat message verbatim (UTF-8)."""
+    with _db_lock:
+        with _connect() as conn:
+            conn.execute(
+                "INSERT INTO messages (ts, room, sender, text) VALUES (?, ?, ?, ?)",
+                (ts, room, sender, text),
+            )
+            conn.commit()
+
+
+def get_history(room: str, limit: int = 50) -> list[dict[str, Any]]:
+    """Return up to `limit` most recent messages for `room`, oldest first."""
+    with _db_lock:
+        with _connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, ts, room, sender, text
+                FROM messages
+                WHERE room = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (room, limit),
+            ).fetchall()
+            return [dict(row) for row in reversed(rows)]

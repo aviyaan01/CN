@@ -49,6 +49,21 @@ class ChatHub:
         except Exception:
             pass
 
+    def _send_room_history(self, client: Client, room: str) -> None:
+        """Send up to the last 50 persisted messages of `room` to `client` only."""
+        for row in db.get_history(room, limit=50):
+            self._send_safe(
+                client,
+                {
+                    "type": "chat",
+                    "from": row["sender"],
+                    "room": row["room"],
+                    "text": row["text"],
+                    "ts": row["ts"],
+                    "history": True,
+                },
+            )
+
     def _room_targets(self, room: str, exclude: Client | None = None) -> list[Client]:
         """Return a snapshot list of clients in a room (caller must hold _lock)."""
         members = self._rooms.get(room, set())
@@ -82,6 +97,7 @@ class ChatHub:
         for target in targets:
             self._send_safe(target, join_msg)
             self._send_safe(target, users_msg)
+        self._send_room_history(client, room)
 
     def remove_client(self, client: Client) -> None:
         """Unregister a client and notify remaining room members."""
@@ -199,6 +215,7 @@ class ChatHub:
         for target in new_targets:
             self._send_safe(target, join_msg)
             self._send_safe(target, new_users_msg)
+        self._send_room_history(client, new_room)
 
     def list_users(self, room: str | None = None) -> list[str]:
         """Return sorted nicknames in a room, or across all rooms if room is None."""
@@ -239,6 +256,8 @@ class ChatHub:
 
             with self._lock:
                 room = client.room
+            now = int(time.time())
+            db.save_message(now, room, client.nickname, text)
             self.broadcast(
                 room,
                 {
@@ -246,7 +265,7 @@ class ChatHub:
                     "from": client.nickname,
                     "room": room,
                     "text": text,
-                    "ts": int(time.time()),
+                    "ts": now,
                 },
             )
             return
