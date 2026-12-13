@@ -1,4 +1,4 @@
-import { initAppShell, toast } from "/static/js/ui.js";
+import { apiUrl, initAppShell, toast, wsUrl } from "/static/js/ui.js";
 
 (() => {
   const TOKEN_KEY = "netchat_admin_token";
@@ -211,7 +211,7 @@ import { initAppShell, toast } from "/static/js/ui.js";
     const token = sessionStorage.getItem(TOKEN_KEY);
     if (!token) return;
     tableWarningEl.hidden = true;
-    const res = await fetch("/api/nettools/interfaces", {
+    const res = await fetch(apiUrl("/api/nettools/interfaces"), {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (res.status === 401) {
@@ -246,7 +246,7 @@ import { initAppShell, toast } from "/static/js/ui.js";
     const token = sessionStorage.getItem(TOKEN_KEY);
     if (!token) return;
     tableWarningEl.hidden = true;
-    const res = await fetch("/api/nettools/ports", {
+    const res = await fetch(apiUrl("/api/nettools/ports"), {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (res.status === 401) {
@@ -362,9 +362,7 @@ import { initAppShell, toast } from "/static/js/ui.js";
       showLogin();
       return;
     }
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const url = `${protocol}//${window.location.host}/ws/nettools?token=${encodeURIComponent(token)}`;
-    ws = new WebSocket(url);
+    ws = new WebSocket(wsUrl(`/ws/nettools?token=${encodeURIComponent(token)}`));
 
     ws.addEventListener("open", () => {
       setWsStatus(true);
@@ -461,7 +459,7 @@ import { initAppShell, toast } from "/static/js/ui.js";
     e.preventDefault();
     loginErrorEl.hidden = true;
     try {
-      const res = await fetch("/api/admin/login", {
+      const res = await fetch(apiUrl("/api/admin/login"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ password: passwordEl.value }),
@@ -567,7 +565,7 @@ import { initAppShell, toast } from "/static/js/ui.js";
   hsProbeBtn.addEventListener("click", async () => {
     const token = sessionStorage.getItem(TOKEN_KEY);
     if (!token) return;
-    const res = await fetch("/api/lab/handshake?runs=5", {
+    const res = await fetch(apiUrl("/api/lab/handshake?runs=5"), {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (res.status === 401) {
@@ -590,7 +588,7 @@ import { initAppShell, toast } from "/static/js/ui.js";
   async function loadWsUpgrades() {
     const token = sessionStorage.getItem(TOKEN_KEY);
     if (!token) return;
-    const res = await fetch("/api/lab/ws-upgrades", {
+    const res = await fetch(apiUrl("/api/lab/ws-upgrades"), {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (res.status === 401) {
@@ -637,7 +635,7 @@ import { initAppShell, toast } from "/static/js/ui.js";
     const httpTimes = [];
     for (let i = 0; i < 10; i++) {
       const t0 = performance.now();
-      await fetch("/health", { cache: "no-store" });
+      await fetch(apiUrl("/health"), { cache: "no-store" });
       httpTimes.push(performance.now() - t0);
     }
 
@@ -743,8 +741,7 @@ import { initAppShell, toast } from "/static/js/ui.js";
     }
     const token = sessionStorage.getItem(TOKEN_KEY);
     if (!token) return;
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    labWs = new WebSocket(`${protocol}//${window.location.host}/ws/lab?token=${encodeURIComponent(token)}`);
+    labWs = new WebSocket(wsUrl(`/ws/lab?token=${encodeURIComponent(token)}`));
     labWs.addEventListener("message", (msg) => {
       try {
         handleBacklogEvent(JSON.parse(msg.data));
@@ -765,7 +762,7 @@ import { initAppShell, toast } from "/static/js/ui.js";
     const clients = Number(blClientsSlider.value);
     const mode = blModeSelect.value;
 
-    const res = await fetch("/api/lab/backlog", {
+    const res = await fetch(apiUrl("/api/lab/backlog"), {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -895,7 +892,7 @@ import { initAppShell, toast } from "/static/js/ui.js";
   hsProbeBtn.addEventListener("click", async () => {
     const token = sessionStorage.getItem(TOKEN_KEY);
     if (!token) return;
-    const res = await fetch("/api/lab/handshake?runs=5", {
+    const res = await fetch(apiUrl("/api/lab/handshake?runs=5"), {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (res.status === 401) {
@@ -918,7 +915,7 @@ import { initAppShell, toast } from "/static/js/ui.js";
   async function loadWsUpgrades() {
     const token = sessionStorage.getItem(TOKEN_KEY);
     if (!token) return;
-    const res = await fetch("/api/lab/ws-upgrades", {
+    const res = await fetch(apiUrl("/api/lab/ws-upgrades"), {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (res.status === 401) {
@@ -965,7 +962,7 @@ import { initAppShell, toast } from "/static/js/ui.js";
     const httpTimes = [];
     for (let i = 0; i < 10; i++) {
       const t0 = performance.now();
-      await fetch("/health", { cache: "no-store" });
+      await fetch(apiUrl("/health"), { cache: "no-store" });
       httpTimes.push(performance.now() - t0);
     }
 
@@ -1071,8 +1068,7 @@ import { initAppShell, toast } from "/static/js/ui.js";
     }
     const token = sessionStorage.getItem(TOKEN_KEY);
     if (!token) return;
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    labWs = new WebSocket(`${protocol}//${window.location.host}/ws/lab?token=${encodeURIComponent(token)}`);
+    labWs = new WebSocket(wsUrl(`/ws/lab?token=${encodeURIComponent(token)}`));
     labWs.addEventListener("message", (msg) => {
       try {
         handleBacklogEvent(JSON.parse(msg.data));
@@ -1093,7 +1089,7 @@ import { initAppShell, toast } from "/static/js/ui.js";
     const clients = Number(blClientsSlider.value);
     const mode = blModeSelect.value;
 
-    const res = await fetch("/api/lab/backlog", {
+    const res = await fetch(apiUrl("/api/lab/backlog"), {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -1153,8 +1149,8 @@ import { initAppShell, toast } from "/static/js/ui.js";
     const token = sessionStorage.getItem(TOKEN_KEY);
     if (!token) return;
     const [infoRes, statsRes] = await Promise.all([
-      fetch("/api/lab/frame-info", { headers: { Authorization: `Bearer ${token}` } }),
-      fetch("/api/stats", { headers: { Authorization: `Bearer ${token}` } }),
+      fetch(apiUrl("/api/lab/frame-info"), { headers: { Authorization: `Bearer ${token}` } }),
+      fetch(apiUrl("/api/stats"), { headers: { Authorization: `Bearer ${token}` } }),
     ]);
     if (infoRes.status === 401 || statsRes.status === 401) {
       showLogin("Session expired. Please log in again.");
@@ -1214,7 +1210,7 @@ import { initAppShell, toast } from "/static/js/ui.js";
     }
     const token = sessionStorage.getItem(TOKEN_KEY);
     if (!token) return;
-    const res = await fetch(`/api/lab/arp-lookup?ip=${encodeURIComponent(ip)}`, {
+    const res = await fetch(apiUrl(`/api/lab/arp-lookup?ip=${encodeURIComponent(ip)}`), {
       headers: { Authorization: `Bearer ${token}` },
     });
     const data = await res.json();

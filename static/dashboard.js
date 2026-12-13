@@ -1,4 +1,4 @@
-import { confirmModal, initAppShell, toast } from "/static/js/ui.js";
+import { apiUrl, confirmModal, initAppShell, toast, wsUrl } from "/static/js/ui.js";
 
 (() => {
   const TOKEN_KEY = "netchat_admin_token";
@@ -82,7 +82,7 @@ import { confirmModal, initAppShell, toast } from "/static/js/ui.js";
     if (!ok) return;
     const token = sessionStorage.getItem(TOKEN_KEY);
     if (!token) return;
-    const res = await fetch(`/api/admin/kick/${encodeURIComponent(nickname)}`, {
+    const res = await fetch(apiUrl(`/api/admin/kick/${encodeURIComponent(nickname)}`), {
       method: "POST",
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -217,8 +217,7 @@ import { confirmModal, initAppShell, toast } from "/static/js/ui.js";
   function connectStatsWs() {
     const token = sessionStorage.getItem(TOKEN_KEY);
     if (!token) return showLogin();
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    ws = new WebSocket(`${protocol}//${window.location.host}/ws/stats?token=${encodeURIComponent(token)}`);
+    ws = new WebSocket(wsUrl(`/ws/stats?token=${encodeURIComponent(token)}`));
     ws.addEventListener("open", () => setWsStatus(true));
     ws.addEventListener("message", (ev) => {
       try {
@@ -239,7 +238,7 @@ import { confirmModal, initAppShell, toast } from "/static/js/ui.js";
   async function startDashboard() {
     const token = sessionStorage.getItem(TOKEN_KEY);
     if (!token) return showLogin();
-    const res = await fetch("/api/stats", { headers: { Authorization: `Bearer ${token}` } });
+    const res = await fetch(apiUrl("/api/stats"), { headers: { Authorization: `Bearer ${token}` } });
     if (res.status === 401) return showLogin("Session expired.");
     if (res.ok) renderStats(await res.json());
     loginGateEl.hidden = true;
@@ -250,7 +249,7 @@ import { confirmModal, initAppShell, toast } from "/static/js/ui.js";
   loginFormEl.addEventListener("submit", async (e) => {
     e.preventDefault();
     loginErrorEl.hidden = true;
-    const res = await fetch("/api/admin/login", {
+    const res = await fetch(apiUrl("/api/admin/login"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ password: passwordEl.value }),

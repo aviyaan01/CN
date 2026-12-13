@@ -1,4 +1,4 @@
-import { confirmModal, initAppShell, startGuidedTour, toast, toggleTheme } from "/static/js/ui.js";
+import { apiUrl, confirmModal, initAppShell, startGuidedTour, toast, toggleTheme, wsUrl } from "/static/js/ui.js";
 
 (() => {
   const joinScreen = document.getElementById("join-screen");
@@ -261,7 +261,7 @@ import { confirmModal, initAppShell, startGuidedTour, toast, toggleTheme } from 
         const card = document.createElement("div");
         card.className = "file-card";
         const link = document.createElement("a");
-        link.href = fileUrl;
+        link.href = apiUrl(fileUrl);
         link.download = fileName || "download";
         link.textContent = `Download ${fileName || "file"}`;
         card.appendChild(link);
@@ -478,7 +478,7 @@ import { confirmModal, initAppShell, startGuidedTour, toast, toggleTheme } from 
 
   async function loadLayerInfo() {
     try {
-      const res = await fetch("/api/layer-info");
+      const res = await fetch(apiUrl("/api/layer-info"));
       if (res.ok) layerInfo = await res.json();
     } catch {
       // Optional
@@ -681,9 +681,8 @@ import { confirmModal, initAppShell, startGuidedTour, toast, toggleTheme } from 
     aesKey = null;
     inHistoryBatch = false;
 
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     setStatus(isReconnect ? "Reconnecting..." : "Connecting...", "");
-    ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+    ws = new WebSocket(wsUrl("/ws"));
 
     ws.addEventListener("open", () => {
       reconnectAttempt = 0;

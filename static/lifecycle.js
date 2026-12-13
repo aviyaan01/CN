@@ -1,4 +1,4 @@
-import { initAppShell, toast } from "/static/js/ui.js";
+import { apiUrl, initAppShell, toast, wsUrl } from "/static/js/ui.js";
 
 (() => {
   const TOKEN_KEY = "netchat_admin_token";
@@ -172,7 +172,7 @@ import { initAppShell, toast } from "/static/js/ui.js";
   }
 
   async function loadServerInfo(token) {
-    const res = await fetch("/api/server-info", { headers: { Authorization: `Bearer ${token}` } });
+    const res = await fetch(apiUrl("/api/server-info"), { headers: { Authorization: `Bearer ${token}` } });
     if (res.status === 401) {
       showLogin("Session expired. Please log in again.");
       return false;
@@ -189,8 +189,7 @@ import { initAppShell, toast } from "/static/js/ui.js";
   function connectWebSocket() {
     const token = sessionStorage.getItem(TOKEN_KEY);
     if (!token) return showLogin();
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    ws = new WebSocket(`${protocol}//${window.location.host}/ws/events?token=${encodeURIComponent(token)}`);
+    ws = new WebSocket(wsUrl(`/ws/events?token=${encodeURIComponent(token)}`));
     ws.addEventListener("open", () => setWsStatus(true));
     ws.addEventListener("message", (msg) => {
       try {
@@ -218,7 +217,7 @@ import { initAppShell, toast } from "/static/js/ui.js";
   loginFormEl.addEventListener("submit", async (e) => {
     e.preventDefault();
     loginErrorEl.hidden = true;
-    const res = await fetch("/api/admin/login", {
+    const res = await fetch(apiUrl("/api/admin/login"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ password: passwordInputEl.value }),

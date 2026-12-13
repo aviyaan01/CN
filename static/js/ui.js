@@ -4,6 +4,18 @@ const THEME_KEY = "netchat_theme";
 const PRESENTER_KEY = "netchat_presenter";
 const TOUR_DONE_KEY = "netchat_tour_done";
 
+export function apiUrl(path) {
+  const base = (window.NETCHAT && window.NETCHAT.API_BASE) || "";
+  return base.replace(/\/+$/, "") + path;
+}
+
+export function wsUrl(path) {
+  const base = (window.NETCHAT && window.NETCHAT.WS_BASE) || "";
+  if (base) return base.replace(/\/+$/, "") + path;
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${protocol}//${window.location.host}${path}`;
+}
+
 export function applyTheme(theme) {
   const isLight = theme === "light";
   document.documentElement.setAttribute("data-theme", isLight ? "light" : "dark");
