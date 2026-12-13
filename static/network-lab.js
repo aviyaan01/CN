@@ -83,6 +83,22 @@
   let pendingWsPongResolve = null;
   let labWs = null;
 
+  // Frame Viewer elements
+  const framePanelEl = document.getElementById("lab-frame-panel");
+  const frameClientSelect = document.getElementById("frame-client-select");
+  const frameArpBtn = document.getElementById("frame-arp-btn");
+  const frameMediaToggle = document.getElementById("frame-media-toggle");
+  const frameArpNoteEl = document.getElementById("frame-arp-note");
+  const frameExplainEl = document.getElementById("frame-explain");
+  const fvDstMacEl = document.getElementById("fv-dst-mac");
+  const fvSrcMacEl = document.getElementById("fv-src-mac");
+  const fvSrcIpEl = document.getElementById("fv-src-ip");
+  const fvDstIpEl = document.getElementById("fv-dst-ip");
+  const fvSrcPortEl = document.getElementById("fv-src-port");
+  const fvDstPortEl = document.getElementById("fv-dst-port");
+  let frameMedia = "wired";
+  let frameClients = [];
+
   const HOW_TO_READ = {
     interfaces:
       "Shows each network adapter on the server, its IPv4 address, subnet mask, hardware MAC address, link status (Up/Down), and link speed.",
@@ -102,6 +118,8 @@
       "WebSocket starts as a standard HTTP/1.1 GET request with Upgrade: websocket, switches to 101 Switching Protocols, and then reuses one persistent TCP socket.",
     backlog:
       "Linux often queues up to backlog+1 connections and drops the rest (timeout), while Windows/macOS often refuse excess connections immediately.",
+    frame:
+      "An Ethernet frame wraps the IPv4 packet, which wraps the TCP segment, which carries your UTF-8 chat JSON payload. Fields marked '?' are handled by the OS kernel/NIC and visible in Wireshark.",
   };
 
   let activeTab = "interfaces";
@@ -275,6 +293,7 @@
       hsPanelEl.hidden = true;
       wsPanelEl.hidden = true;
       blPanelEl.hidden = true;
+      framePanelEl.hidden = true;
       tableTitleEl.textContent =
         tabName === "interfaces" ? "Network Interfaces" : "Listening Ports (LISTEN)";
       if (tabName === "interfaces") loadInterfaces();
@@ -285,12 +304,14 @@
       hsPanelEl.hidden = false;
       wsPanelEl.hidden = true;
       blPanelEl.hidden = true;
+      framePanelEl.hidden = true;
     } else if (tabName === "websocket") {
       tablePanelEl.hidden = true;
       termPanelEl.hidden = true;
       hsPanelEl.hidden = true;
       wsPanelEl.hidden = false;
       blPanelEl.hidden = true;
+      framePanelEl.hidden = true;
       loadWsUpgrades();
     } else if (tabName === "backlog") {
       tablePanelEl.hidden = true;
@@ -298,13 +319,23 @@
       hsPanelEl.hidden = true;
       wsPanelEl.hidden = true;
       blPanelEl.hidden = false;
+      framePanelEl.hidden = true;
       connectBacklogWs();
+    } else if (tabName === "frame") {
+      tablePanelEl.hidden = true;
+      termPanelEl.hidden = true;
+      hsPanelEl.hidden = true;
+      wsPanelEl.hidden = true;
+      blPanelEl.hidden = true;
+      framePanelEl.hidden = false;
+      loadFrameInfo();
     } else {
       tablePanelEl.hidden = true;
       termPanelEl.hidden = false;
       hsPanelEl.hidden = true;
       wsPanelEl.hidden = true;
       blPanelEl.hidden = true;
+      framePanelEl.hidden = true;
       const titles = {
         arp: "ARP Table",
         routes: "Routing Table",
@@ -756,7 +787,8 @@
     }
     loginGateEl.hidden = true;
     mainEl.hidden = false;
-    switchTab("interfaces");
+    const initialTab = window.location.hash === "#frame" ? "frame" : "interfaces";
+    switchTab(initialTab);
     connectWs();
   }
 
@@ -1067,6 +1099,140 @@
       blRunBtn.disabled = false;
     }
   });
+
+  // ===== Ethernet Frame Viewer =====
+  const FRAME_EXPLAINS = {
+    wired: {
+      preamble: "7-byte alternating 1/0 pattern + 1-byte SFD used by Ethernet NICs to synchronize clock timing.",
+      dst_mac: "Destination 48-bit MAC address on the local Ethernet LAN (or the default gateway router's MAC).",
+      src_mac: "Source 48-bit MAC address of the server's active Ethernet NIC.",
+      ethertype: "0x0800 tells the receiving NIC that the frame payload is an IPv4 packet.",
+      ip_ver: "IP version 4 (4-bit header field).",
+      ttl: "Time To Live decremented by each router hop to prevent routing loops (kernel-managed; see Wireshark).",
+      proto: "Protocol 6 identifies the IP payload as a TCP segment.",
+      src_ip: "Source IPv4 address of the NetChat server.",
+      dst_ip: "Destination IPv4 address of the selected chat client.",
+      src_port: "Source TCP port on the server (8000 for WebSocket, 55555 for raw TCP).",
+      dst_port: "Destination ephemeral TCP port assigned by the client's OS.",
+      seq: "32-bit TCP sequence number tracking byte order in the stream (kernel-managed; see Wireshark).",
+      ack: "32-bit TCP acknowledgment number confirming received bytes (kernel-managed; see Wireshark).",
+      flags: "TCP control flags such as PSH (push data to app) and ACK (see Wireshark).",
+      payload: "Application-layer UTF-8 JSON chat message carried inside the TCP stream.",
+      fcs: "4-byte Ethernet Frame Check Sequence (CRC-32) verified in hardware by the NIC (see Wireshark).",
+    },
+    wifi: {
+      preamble: "802.11 PLCP preamble and physical-layer header synchronize the Wi-Fi radio receiver before MAC bits.",
+      dst_mac: "802.11 Receiver/Destination MAC address (typically the Wi-Fi Access Point BSSID or LAN device).",
+      src_mac: "802.11 Transmitter/Source MAC address of the server's wireless adapter.",
+      ethertype: "SNAP/LLC header carries EtherType 0x0800 so the OS knows the payload is IPv4.",
+      ip_ver: "IP version 4 (4-bit header field).",
+      ttl: "Time To Live decremented by each router hop (kernel-managed; see Wireshark).",
+      proto: "Protocol 6 identifies the IP payload as a TCP segment.",
+      src_ip: "Source IPv4 address of the NetChat server.",
+      dst_ip: "Destination IPv4 address of the selected chat client.",
+      src_port: "Source TCP port on the server (8000 for WebSocket, 55555 for raw TCP).",
+      dst_port: "Destination ephemeral TCP port on the client.",
+      seq: "32-bit TCP sequence number for reliable in-order delivery over Wi-Fi (see Wireshark).",
+      ack: "32-bit TCP acknowledgment number (see Wireshark).",
+      flags: "TCP control flags (PSH, ACK) inside the encrypted 802.11 WPA2/WPA3 frame (see Wireshark).",
+      payload: "Application-layer UTF-8 JSON chat message carried inside the TCP stream.",
+      fcs: "4-byte 802.11 Frame Check Sequence (CRC-32) used to detect wireless bit errors (see Wireshark).",
+    },
+  };
+
+  async function loadFrameInfo() {
+    const token = sessionStorage.getItem(TOKEN_KEY);
+    if (!token) return;
+    const [infoRes, statsRes] = await Promise.all([
+      fetch("/api/lab/frame-info", { headers: { Authorization: `Bearer ${token}` } }),
+      fetch("/api/stats", { headers: { Authorization: `Bearer ${token}` } }),
+    ]);
+    if (infoRes.status === 401 || statsRes.status === 401) {
+      showLogin("Session expired. Please log in again.");
+      return;
+    }
+    const info = await infoRes.json();
+    const stats = await statsRes.json();
+
+    if (info.interface) {
+      fvSrcMacEl.textContent = info.interface.mac || "—";
+      fvSrcIpEl.textContent = info.interface.ipv4 || "—";
+    }
+    fvSrcPortEl.textContent = String(info.web_port || 8000);
+    frameArpNoteEl.textContent = info.default_gateway
+      ? `Default gateway: ${info.default_gateway}`
+      : "Default gateway: unavailable";
+
+    frameClients = stats.connections || [];
+    const prev = frameClientSelect.value;
+    frameClientSelect.replaceChildren();
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "Select connected client...";
+    frameClientSelect.appendChild(defOpt);
+    for (const c of frameClients) {
+      const opt = document.createElement("option");
+      opt.value = c.addr;
+      opt.textContent = `${c.nickname} (${c.kind}, ${c.addr})`;
+      frameClientSelect.appendChild(opt);
+    }
+    if (prev) frameClientSelect.value = prev;
+  }
+
+  frameClientSelect.addEventListener("change", () => {
+    const addr = frameClientSelect.value;
+    if (!addr) {
+      fvDstIpEl.textContent = "—";
+      fvDstPortEl.textContent = "?";
+      fvDstMacEl.textContent = "?";
+      return;
+    }
+    const parts = addr.split(":");
+    fvDstIpEl.textContent = parts[0] || "—";
+    fvDstPortEl.textContent = parts[1] || "?";
+    const match = frameClients.find((c) => c.addr === addr);
+    if (match) {
+      fvSrcPortEl.textContent = match.kind === "tcp" ? "55555" : "8000";
+    }
+    fvDstMacEl.textContent = "?";
+  });
+
+  frameArpBtn.addEventListener("click", async () => {
+    const ip = fvDstIpEl.textContent.trim();
+    if (!ip || ip === "—") {
+      frameArpNoteEl.textContent = "Select a connected client first.";
+      return;
+    }
+    const token = sessionStorage.getItem(TOKEN_KEY);
+    if (!token) return;
+    const res = await fetch(`/api/lab/arp-lookup?ip=${encodeURIComponent(ip)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await res.json();
+    if (res.ok && data.found && data.mac) {
+      fvDstMacEl.textContent = data.mac;
+      frameArpNoteEl.textContent = `ARP hit: ${data.ip} -> ${data.mac}`;
+    } else {
+      fvDstMacEl.textContent = "? (not in ARP)";
+      frameArpNoteEl.textContent = `No ARP entry for ${ip} (off-LAN or loopback).`;
+    }
+  });
+
+  frameMediaToggle.addEventListener("click", () => {
+    frameMedia = frameMedia === "wired" ? "wifi" : "wired";
+    frameMediaToggle.textContent =
+      frameMedia === "wired" ? "Wired (Ethernet)" : "Wi-Fi";
+  });
+
+  for (const fieldEl of document.querySelectorAll(".frame-field")) {
+    const showExplain = () => {
+      const key = fieldEl.dataset.field;
+      frameExplainEl.textContent =
+        (FRAME_EXPLAINS[frameMedia] && FRAME_EXPLAINS[frameMedia][key]) || "";
+    };
+    fieldEl.addEventListener("mouseenter", showExplain);
+    fieldEl.addEventListener("focus", showExplain);
+  }
 
   startLab();
 })();

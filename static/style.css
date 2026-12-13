@@ -1355,3 +1355,65 @@ input[type="password"] {
   color: #86efac;
   font-weight: 700;
 }
+
+
+/* ===== Phase 10D: Ethernet Frame Viewer ===== */
+.frame-diagram {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.frame-group {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.frame-fields {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.frame-field {
+  flex: 1 1 120px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-top: 3px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.frame-field:hover,
+.frame-field:focus {
+  outline: none;
+  border-color: var(--accent);
+  transform: translateY(-2px);
+}
+
+.f-l2 { border-top-color: #f59e0b; }
+.f-l3 { border-top-color: #22c55e; }
+.f-l4 { border-top-color: #38bdf8; }
+.f-l7 { border-top-color: #a855f7; }
+
+.f-name {
+  font-size: 0.72rem;
+  color: var(--muted);
+  text-transform: uppercase;
+}
+
+.f-val {
+  font-size: 0.8rem;
+  word-break: break-all;
+}

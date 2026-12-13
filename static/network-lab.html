@@ -65,6 +65,7 @@
       <button type="button" class="btn tab-btn" data-tab="handshake">Handshake</button>
       <button type="button" class="btn tab-btn" data-tab="websocket">WebSocket</button>
       <button type="button" class="btn tab-btn" data-tab="backlog">Backlog</button>
+      <button type="button" class="btn tab-btn" data-tab="frame">Frame</button>
     </div>
 
     <!-- Interfaces & Ports Table Panel -->
@@ -282,6 +283,114 @@
           listen(backlog) sets how many fully handshaked connections can wait for accept(). When the queue is full, extra connections are dropped or refused. This experiment uses a separate temporary socket, so the real chat server is not affected.
         </p>
       </div>
+    </section>
+
+    <!-- Ethernet Frame Viewer Panel -->
+    <section id="lab-frame-panel" class="card" hidden>
+      <div class="section-header">
+        <h2 class="section-title">Ethernet Frame &amp; Encapsulation Viewer</h2>
+        <div class="nav-links">
+          <select id="frame-client-select">
+            <option value="">Select connected client...</option>
+          </select>
+          <button id="frame-arp-btn" type="button" class="btn">ARP Lookup</button>
+          <button id="frame-media-toggle" type="button" class="btn">Wired (Ethernet)</button>
+        </div>
+      </div>
+
+      <p id="frame-arp-note" class="hint-text"></p>
+
+      <div class="frame-diagram">
+        <div class="frame-group">
+          <span class="info-label">Layer 2: Link Frame</span>
+          <div class="frame-fields">
+            <div class="frame-field f-l2" tabindex="0" data-field="preamble">
+              <span class="f-name">Preamble</span>
+              <span class="f-val mono">7+1 B</span>
+            </div>
+            <div class="frame-field f-l2" tabindex="0" data-field="dst_mac">
+              <span class="f-name">Dst MAC</span>
+              <span id="fv-dst-mac" class="f-val mono" title="see Wireshark">?</span>
+            </div>
+            <div class="frame-field f-l2" tabindex="0" data-field="src_mac">
+              <span class="f-name">Src MAC</span>
+              <span id="fv-src-mac" class="f-val mono">—</span>
+            </div>
+            <div class="frame-field f-l2" tabindex="0" data-field="ethertype">
+              <span class="f-name">EtherType</span>
+              <span class="f-val mono">0x0800 (IPv4)</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="frame-group">
+          <span class="info-label">Layer 3: IPv4 Header</span>
+          <div class="frame-fields">
+            <div class="frame-field f-l3" tabindex="0" data-field="ip_ver">
+              <span class="f-name">Version</span>
+              <span class="f-val mono">4</span>
+            </div>
+            <div class="frame-field f-l3" tabindex="0" data-field="ttl">
+              <span class="f-name">TTL</span>
+              <span class="f-val mono" title="see Wireshark">?</span>
+            </div>
+            <div class="frame-field f-l3" tabindex="0" data-field="proto">
+              <span class="f-name">Protocol</span>
+              <span class="f-val mono">6 (TCP)</span>
+            </div>
+            <div class="frame-field f-l3" tabindex="0" data-field="src_ip">
+              <span class="f-name">Src IP</span>
+              <span id="fv-src-ip" class="f-val mono">—</span>
+            </div>
+            <div class="frame-field f-l3" tabindex="0" data-field="dst_ip">
+              <span class="f-name">Dst IP</span>
+              <span id="fv-dst-ip" class="f-val mono">—</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="frame-group">
+          <span class="info-label">Layer 4: TCP Header</span>
+          <div class="frame-fields">
+            <div class="frame-field f-l4" tabindex="0" data-field="src_port">
+              <span class="f-name">Src Port</span>
+              <span id="fv-src-port" class="f-val mono">8000</span>
+            </div>
+            <div class="frame-field f-l4" tabindex="0" data-field="dst_port">
+              <span class="f-name">Dst Port</span>
+              <span id="fv-dst-port" class="f-val mono" title="see Wireshark">?</span>
+            </div>
+            <div class="frame-field f-l4" tabindex="0" data-field="seq">
+              <span class="f-name">Seq #</span>
+              <span class="f-val mono" title="see Wireshark">?</span>
+            </div>
+            <div class="frame-field f-l4" tabindex="0" data-field="ack">
+              <span class="f-name">Ack #</span>
+              <span class="f-val mono" title="see Wireshark">?</span>
+            </div>
+            <div class="frame-field f-l4" tabindex="0" data-field="flags">
+              <span class="f-name">Flags</span>
+              <span class="f-val mono" title="see Wireshark">PSH, ACK ?</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="frame-group">
+          <span class="info-label">Layer 7 Payload &amp; L2 Trailer</span>
+          <div class="frame-fields">
+            <div class="frame-field f-l7" tabindex="0" data-field="payload">
+              <span class="f-name">Payload (Chat JSON)</span>
+              <span id="fv-payload" class="f-val mono">{"type":"chat","from":"server","text":"hello"}</span>
+            </div>
+            <div class="frame-field f-l2" tabindex="0" data-field="fcs">
+              <span class="f-name">FCS</span>
+              <span class="f-val mono" title="see Wireshark">?</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <p id="frame-explain" class="hs-explain">Hover or focus any field in the frame to see what it does.</p>
     </section>
 
     <!-- How to read this card -->
