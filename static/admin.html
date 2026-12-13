@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NetChat — Admin Panel</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;600&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/theme.css" />
+  <link rel="stylesheet" href="/static/css/base.css" />
+  <link rel="stylesheet" href="/static/css/components.css" />
+  <link rel="stylesheet" href="/static/css/admin.css" />
+</head>
+<body>
+  <!-- Login View -->
+  <div id="admin-login-view" class="admin-login-wrap">
+    <div class="card admin-login-card">
+      <div class="brand-mark" style="margin-bottom:4px;">
+        <span class="brand-logo" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        </span>
+        <span>NetChat Admin</span>
+      </div>
+      <p class="muted" style="margin:0 0 14px;font-size:var(--fs-sm);">Sign in with your Admin or Moderator password.</p>
+      <form id="admin-login-form" class="stack-sm">
+        <label class="field-label" for="admin-password-input">Password</label>
+        <div class="password-wrap">
+          <input id="admin-password-input" type="password" placeholder="Enter password" autocomplete="current-password" required />
+          <button id="toggle-pw-btn" type="button" class="btn btn-ghost" aria-label="Show password">Show</button>
+        </div>
+        <button id="admin-login-btn" type="submit" class="btn btn-primary" style="width:100%;">Sign In</button>
+      </form>
+      <p id="admin-login-error" class="error-text" role="alert" hidden></p>
+      <div style="margin-top:14px;display:flex;justify-content:space-between;align-items:center;">
+        <a href="/" class="muted" style="font-size:var(--fs-xs);">Back to Chat</a>
+        <button id="login-theme-toggle" type="button" class="btn btn-ghost" style="font-size:var(--fs-xs);">Theme</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Admin Shell -->
+  <div id="admin-shell" class="admin-shell" hidden>
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+    <aside id="admin-sidebar" class="admin-sidebar" aria-label="Admin sections">
+      <div class="brand-mark">
+        <span class="brand-logo" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        </span>
+        <span>NetChat Admin</span>
+      </div>
+
+      <nav class="admin-nav" id="admin-nav">
+        <button type="button" class="admin-nav-item active" data-section="overview">Overview</button>
+        <button type="button" class="admin-nav-item" data-section="users">Users</button>
+        <button type="button" class="admin-nav-item" data-section="bans">Bans &amp; Mutes</button>
+        <button type="button" class="admin-nav-item" data-section="rooms" data-admin-only="true">Rooms</button>
+        <button type="button" class="admin-nav-item" data-section="messages">Messages</button>
+        <button type="button" class="admin-nav-item" data-section="reports">
+          <span>Reports</span>
+          <span id="reports-badge" class="badge badge-danger" hidden>0</span>
+        </button>
+        <button type="button" class="admin-nav-item" data-section="announcements">Announcements</button>
+        <button type="button" class="admin-nav-item" data-section="wordfilter" data-admin-only="true">Word Filter</button>
+        <button type="button" class="admin-nav-item" data-section="files">Files</button>
+        <button type="button" class="admin-nav-item" data-section="settings" data-admin-only="true">Settings</button>
+        <button type="button" class="admin-nav-item" data-section="audit" data-admin-only="true">Audit Log</button>
+        <button type="button" class="admin-nav-item" data-section="tools">Tools</button>
+      </nav>
+
+      <div class="admin-sidebar-footer">
+        <a href="/" class="btn" style="width:100%;justify-content:center;">Back to Chat</a>
+      </div>
+    </aside>
+
+    <div class="admin-main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="mobile-menu-btn" type="button" class="btn mobile-only" aria-label="Open menu">Menu</button>
+          <h1 id="section-heading" class="page-title">Overview</h1>
+        </div>
+        <div class="topbar-right">
+          <div id="admin-ws-pill" class="status-pill"><span class="status-dot"></span><span id="admin-ws-text">Connecting...</span></div>
+          <span id="admin-role-badge" class="badge badge-primary">ADMIN</span>
+          <button id="presenter-toggle" type="button" class="btn">Presenter</button>
+          <button id="theme-toggle" type="button" class="btn">Light</button>
+          <button id="admin-logout-btn" type="button" class="btn btn-danger">Logout</button>
+        </div>
+      </header>
+
+      <main class="page-content" id="admin-content">
+        <!-- Overview Section -->
+        <section id="sec-overview" class="admin-section">
+          <div class="kpi-grid" id="overview-kpis"></div>
+          <div class="overview-grid">
+            <div class="card">
+              <div class="card-header-row">
+                <h2 class="section-title">Messages (Last 24 Hours)</h2>
+                <span class="muted" id="overview-24h-label"></span>
+              </div>
+              <div id="overview-chart" class="chart-box"></div>
+            </div>
+            <div class="card">
+              <div class="card-header-row">
+                <h2 class="section-title">System Status</h2>
+                <span id="overview-db-badge" class="badge">SQLite</span>
+              </div>
+              <div id="overview-system" class="kv-list"></div>
+              <h3 class="section-subtitle" style="margin-top:14px;">Top Active Rooms</h3>
+              <div id="overview-top-rooms" class="stack-xs"></div>
+            </div>
+          </div>
+          <div class="card" style="margin-top:16px;">
+            <div class="card-header-row">
+              <h2 class="section-title">Live Activity Feed</h2>
+              <span class="muted" style="font-size:var(--fs-xs);">Real-time via /ws/admin</span>
+            </div>
+            <div id="overview-feed" class="feed-list" aria-live="polite"></div>
+          </div>
+        </section>
+
+        <!-- Users Section -->
+        <section id="sec-users" class="admin-section" hidden>
+          <div class="toolbar-row">
+            <input id="users-search" type="search" placeholder="Search nickname, room, IP..." aria-label="Search users" />
+            <div class="chip-group" id="users-filter-chips">
+              <button type="button" class="chip active" data-filter="all">All</button>
+              <button type="button" class="chip" data-filter="tcp">TCP</button>
+              <button type="button" class="chip" data-filter="web">WebSocket</button>
+              <button type="button" class="chip" data-filter="muted">Muted</button>
+            </div>
+            <div class="toolbar-actions" id="users-bulk-bar" hidden>
+              <span id="users-selected-count" class="muted">0 selected</span>
+              <button id="bulk-mute-btn" type="button" class="btn">Mute Selected</button>
+              <button id="bulk-kick-btn" type="button" class="btn btn-danger">Kick Selected</button>
+            </div>
+          </div>
+          <div class="card table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th><input id="users-select-all" type="checkbox" aria-label="Select all users" /></th>
+                  <th data-sort="nickname" class="sortable">Nickname</th>
+                  <th data-sort="kind" class="sortable">Type</th>
+                  <th>IP:Port</th>
+                  <th data-sort="room" class="sortable">Room</th>
+                  <th data-sort="latency_ms" class="sortable">Latency</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="users-tbody"></tbody>
+            </table>
+            <div id="users-empty" class="empty-state" hidden></div>
+          </div>
+        </section>
+
+        <!-- Bans & Mutes Section -->
+        <section id="sec-bans" class="admin-section" hidden>
+          <div class="toolbar-row">
+            <div class="chip-group" id="bans-tabs">
+              <button type="button" class="chip active" data-tab="bans">Bans</button>
+              <button type="button" class="chip" data-tab="mutes">Mutes</button>
+            </div>
+            <button id="open-ban-modal-btn" type="button" class="btn btn-danger" data-admin-only="true">+ Ban User</button>
+          </div>
+          <div id="bans-panel" class="card table-wrap">
+            <table>
+              <thead><tr><th>Nickname</th><th>Reason</th><th>By</th><th>When</th><th>Expires</th><th>Action</th></tr></thead>
+              <tbody id="bans-tbody"></tbody>
+            </table>
+            <div id="bans-empty" class="empty-state" hidden></div>
+          </div>
+          <div id="mutes-panel" class="card table-wrap" hidden>
+            <table>
+              <thead><tr><th>Nickname</th><th>Reason</th><th>By</th><th>Remaining</th><th>Action</th></tr></thead>
+              <tbody id="mutes-tbody"></tbody>
+            </table>
+            <div id="mutes-empty" class="empty-state" hidden></div>
+          </div>
+        </section>
+
+        <!-- Rooms Section -->
+        <section id="sec-rooms" class="admin-section" hidden>
+          <div class="toolbar-row">
+            <span class="muted">Manage chat rooms, topics, locks, read-only mode, and capacity.</span>
+            <button id="open-create-room-btn" type="button" class="btn btn-primary">+ Create Room</button>
+          </div>
+          <div class="card table-wrap">
+            <table>
+              <thead><tr><th>Room</th><th>Topic</th><th>Members</th><th>Messages</th><th>Locked</th><th>Read-Only</th><th>Max Users</th><th>Actions</th></tr></thead>
+              <tbody id="rooms-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Messages Section -->
+        <section id="sec-messages" class="admin-section" hidden>
+          <div class="toolbar-row wrap">
+            <input id="msg-filter-room" type="text" placeholder="Room" style="max-width:130px;" />
+            <input id="msg-filter-sender" type="text" placeholder="Sender" style="max-width:130px;" />
+            <input id="msg-filter-q" type="search" placeholder="Search message text..." style="min-width:190px;" />
+            <input id="msg-filter-from" type="date" aria-label="From date" />
+            <input id="msg-filter-to" type="date" aria-label="To date" />
+            <button id="msg-search-btn" type="button" class="btn btn-primary">Filter</button>
+            <button id="msg-export-btn" type="button" class="btn" data-admin-only="true">Export CSV</button>
+          </div>
+          <div class="card table-wrap">
+            <table>
+              <thead><tr><th>ID</th><th>Time</th><th>Room</th><th>Sender</th><th>Text</th><th>Actions</th></tr></thead>
+              <tbody id="messages-tbody"></tbody>
+            </table>
+            <div id="messages-empty" class="empty-state" hidden></div>
+          </div>
+          <div class="pagination-row">
+            <button id="msg-prev-btn" type="button" class="btn">Prev</button>
+            <span id="msg-page-info" class="muted">Page 1</span>
+            <button id="msg-next-btn" type="button" class="btn">Next</button>
+          </div>
+        </section>
+
+        <!-- Reports Section -->
+        <section id="sec-reports" class="admin-section" hidden>
+          <div class="toolbar-row">
+            <div class="chip-group" id="reports-tabs">
+              <button type="button" class="chip active" data-status="open">Open</button>
+              <button type="button" class="chip" data-status="resolved">Resolved</button>
+              <button type="button" class="chip" data-status="dismissed">Dismissed</button>
+              <button type="button" class="chip" data-status="">All</button>
+            </div>
+          </div>
+          <div id="reports-list" class="stack-sm"></div>
+          <div id="reports-empty" class="empty-state card" hidden></div>
+        </section>
+
+        <!-- Announcements Section -->
+        <section id="sec-announcements" class="admin-section" hidden>
+          <div class="card" data-admin-only="true" style="margin-bottom:16px;">
+            <h2 class="section-title">New Announcement</h2>
+            <form id="announce-form" class="toolbar-row wrap" style="margin-top:10px;">
+              <input id="announce-text" type="text" maxlength="300" placeholder="Announcement text (max 300 chars)" style="flex:1;min-width:220px;" required />
+              <input id="announce-room" type="text" value="all" placeholder="Room or 'all'" style="max-width:140px;" />
+              <label class="checkbox-inline"><input id="announce-pinned" type="checkbox" checked /> Pinned</label>
+              <button type="submit" class="btn btn-primary">Send Announcement</button>
+            </form>
+          </div>
+          <div id="announcements-list" class="stack-sm"></div>
+          <div id="announcements-empty" class="empty-state card" hidden></div>
+        </section>
+
+        <!-- Word Filter Section -->
+        <section id="sec-wordfilter" class="admin-section" hidden>
+          <div class="card" style="margin-bottom:16px;">
+            <h2 class="section-title">Add Filtered Word (English &amp; Bangla supported)</h2>
+            <form id="wordfilter-form" class="toolbar-row wrap" style="margin-top:10px;">
+              <input id="wf-word" type="text" maxlength="64" placeholder="Word to block or mask" required />
+              <select id="wf-action">
+                <option value="mask">Mask (***)</option>
+                <option value="block">Block message</option>
+              </select>
+              <button type="submit" class="btn btn-primary">Add Rule</button>
+            </form>
+          </div>
+          <div class="card table-wrap">
+            <table>
+              <thead><tr><th>Word</th><th>Action</th><th>Added By</th><th>Action</th></tr></thead>
+              <tbody id="wordfilter-tbody"></tbody>
+            </table>
+            <div id="wordfilter-empty" class="empty-state" hidden></div>
+          </div>
+        </section>
+
+        <!-- Files Section -->
+        <section id="sec-files" class="admin-section" hidden>
+          <div class="toolbar-row">
+            <span class="muted">Total storage used: <strong id="files-total-size">0 B</strong></span>
+          </div>
+          <div class="card table-wrap">
+            <table>
+              <thead><tr><th>Name</th><th>Size</th><th>Uploader</th><th>Room</th><th>Time</th><th>Actions</th></tr></thead>
+              <tbody id="files-tbody"></tbody>
+            </table>
+            <div id="files-empty" class="empty-state" hidden></div>
+          </div>
+        </section>
+
+        <!-- Settings Section -->
+        <section id="sec-settings" class="admin-section" hidden>
+          <div id="settings-grid" class="settings-grid"></div>
+          <div class="card danger-zone" style="margin-top:20px;">
+            <h2 class="section-title" style="color:var(--danger);">Danger Zone</h2>
+            <p class="muted" style="font-size:var(--fs-sm);margin:6px 0 12px;">These actions affect all users immediately and require typed confirmation. Audit logs can never be cleared.</p>
+            <div class="toolbar-row wrap">
+              <button id="danger-disconnect-btn" type="button" class="btn btn-danger">Disconnect All Users</button>
+              <button id="danger-clear-history-btn" type="button" class="btn btn-danger">Clear All Message History</button>
+            </div>
+          </div>
+          <div id="settings-save-bar" class="save-bar" hidden>
+            <span>Unsaved changes</span>
+            <div style="display:flex;gap:8px;">
+              <button id="settings-reset-btn" type="button" class="btn">Discard</button>
+              <button id="settings-save-btn" type="button" class="btn btn-primary">Save Settings</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Audit Log Section -->
+        <section id="sec-audit" class="admin-section" hidden>
+          <div class="toolbar-row wrap">
+            <input id="audit-filter-actor" type="text" placeholder="Actor (admin/moderator)" style="max-width:170px;" />
+            <input id="audit-filter-action" type="text" placeholder="Action (kick, ban...)" style="max-width:170px;" />
+            <input id="audit-filter-from" type="date" aria-label="From date" />
+            <input id="audit-filter-to" type="date" aria-label="To date" />
+            <button id="audit-search-btn" type="button" class="btn btn-primary">Filter</button>
+            <button id="audit-export-btn" type="button" class="btn">Export CSV</button>
+          </div>
+          <div class="card table-wrap">
+            <table>
+              <thead><tr><th>ID</th><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>IP</th><th>Detail</th></tr></thead>
+              <tbody id="audit-tbody"></tbody>
+            </table>
+            <div id="audit-empty" class="empty-state" hidden></div>
+          </div>
+          <div class="pagination-row">
+            <button id="audit-prev-btn" type="button" class="btn">Prev</button>
+            <span id="audit-page-info" class="muted">Page 1</span>
+            <button id="audit-next-btn" type="button" class="btn">Next</button>
+          </div>
+        </section>
+
+        <!-- Tools Section -->
+        <section id="sec-tools" class="admin-section" hidden>
+          <div class="card" style="margin-bottom:16px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+            <div>
+              <h2 class="section-title">Presenter Mode</h2>
+              <p class="muted" style="margin:4px 0 0;font-size:var(--fs-sm);">Masks IP addresses (e.g. 127.0.x.x) and sensitive fields for screen recording.</p>
+            </div>
+            <button id="tools-presenter-btn" type="button" class="btn btn-primary">Toggle Presenter Mode</button>
+          </div>
+          <div class="tools-grid">
+            <a href="/" class="card tool-card"><h3>Chat App</h3><p class="muted">Live WebSocket + TCP chat rooms</p></a>
+            <a href="/lifecycle" class="card tool-card"><h3>Socket Lifecycle</h3><p class="muted">socket, bind, listen, accept, recv, send, close</p></a>
+            <a href="/dashboard" class="card tool-card"><h3>Network Dashboard</h3><p class="muted">Live throughput, latency, and server logs</p></a>
+            <a href="/network-lab" class="card tool-card"><h3>Network Lab</h3><p class="muted">Handshake, WebSocket upgrade, Backlog, Frame</p></a>
+            <a href="/architecture" class="card tool-card"><h3>Architecture</h3><p class="muted">System diagram of ChatHub &amp; transports</p></a>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Generic Input / Action Modal -->
+  <div id="action-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="action-modal-title">
+      <h2 id="action-modal-title" class="section-title">Action</h2>
+      <p id="action-modal-desc" class="muted" style="margin:0;font-size:var(--fs-sm);"></p>
+      <form id="action-modal-form" class="stack-sm"></form>
+    </div>
+  </div>
+
+  <script src="/static/config.js"></script>
+  <script type="module" src="/static/js/admin.js"></script>
+</body>
+</html>

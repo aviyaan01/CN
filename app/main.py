@@ -330,6 +330,12 @@ def network_lab_page() -> FileResponse:
     return FileResponse(STATIC_DIR / "network-lab.html")
 
 
+@app.get("/admin")
+def admin_page() -> FileResponse:
+    """Serve the NetChat Admin Panel HTML page."""
+    return FileResponse(STATIC_DIR / "admin.html")
+
+
 @app.get("/api/nettools/interfaces")
 def nettools_interfaces(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     """Return server network interfaces (admin only)."""
