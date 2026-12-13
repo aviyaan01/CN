@@ -62,6 +62,8 @@
       <button type="button" class="btn tab-btn" data-tab="routes">Routes</button>
       <button type="button" class="btn tab-btn" data-tab="ping">Ping</button>
       <button type="button" class="btn tab-btn" data-tab="trace">Trace</button>
+      <button type="button" class="btn tab-btn" data-tab="handshake">Handshake</button>
+      <button type="button" class="btn tab-btn" data-tab="websocket">WebSocket</button>
     </div>
 
     <!-- Interfaces & Ports Table Panel -->
@@ -112,6 +114,111 @@
       </div>
 
       <pre id="term-output" class="term-output"></pre>
+    </section>
+
+    <!-- TCP 3-Way Handshake Lab Panel -->
+    <section id="lab-handshake-panel" class="card" hidden>
+      <div class="section-header">
+        <h2 class="section-title">TCP Three-Way Handshake &amp; Teardown</h2>
+        <div class="nav-links">
+          <button id="hs-play-btn" type="button" class="btn btn-primary">Play</button>
+          <button id="hs-pause-btn" type="button" class="btn">Pause</button>
+          <button id="hs-step-btn" type="button" class="btn">Step</button>
+          <button id="hs-reset-btn" type="button" class="btn">Reset</button>
+          <button id="hs-probe-btn" type="button" class="btn btn-primary">Run real probe</button>
+        </div>
+      </div>
+
+      <p class="hint-text">
+        Animation explains the concept, the timing is real. Use Wireshark (<code>tcp.port == 55555</code>) to see the actual SYN and ACK flags.
+      </p>
+
+      <div class="hs-diagram">
+        <div class="hs-lifelines-header">
+          <div class="hs-actor">
+            <strong>Client</strong>
+            <span id="hs-client-state" class="pill">CLOSED</span>
+          </div>
+          <div class="hs-actor">
+            <strong>Server</strong>
+            <span id="hs-server-state" class="pill">LISTEN</span>
+          </div>
+        </div>
+
+        <div id="hs-steps" class="hs-steps">
+          <div class="hs-step" data-hs="0">
+            <span class="hs-arrow right">SYN (seq=x) &rarr;</span>
+          </div>
+          <div class="hs-step" data-hs="1">
+            <span class="hs-arrow left">&larr; SYN-ACK (seq=y, ack=x+1) <span id="hs-rtt-badge" class="pill" hidden></span></span>
+          </div>
+          <div class="hs-step" data-hs="2">
+            <span class="hs-arrow right">ACK (ack=y+1) &rarr;</span>
+          </div>
+          <div class="hs-step" data-hs="3">
+            <span class="hs-arrow both">&harr; DATA (UTF-8 JSON chat)</span>
+          </div>
+          <div class="hs-step" data-hs="4">
+            <span class="hs-arrow right">FIN &rarr;</span>
+          </div>
+          <div class="hs-step" data-hs="5">
+            <span class="hs-arrow left">&larr; ACK</span>
+          </div>
+          <div class="hs-step" data-hs="6">
+            <span class="hs-arrow left">&larr; FIN</span>
+          </div>
+          <div class="hs-step" data-hs="7">
+            <span class="hs-arrow right">ACK &rarr;</span>
+          </div>
+        </div>
+      </div>
+
+      <p id="hs-explain" class="hs-explain">Press Play or Step to walk through the TCP handshake.</p>
+
+      <div id="hs-probe-results" class="hs-probe-results" hidden>
+        <div id="hs-probe-summary" class="ping-summary"></div>
+        <div id="hs-probe-chart" class="bar-chart"></div>
+      </div>
+    </section>
+
+    <!-- WebSocket Upgrade Inspector & Experiment Panel -->
+    <section id="lab-ws-panel" class="card" hidden>
+      <div class="section-header">
+        <h2 class="section-title">WebSocket HTTP/1.1 Upgrade Inspector</h2>
+        <button id="ws-refresh-btn" type="button" class="btn">Refresh Upgrades</button>
+      </div>
+
+      <div class="ws-upgrade-grid">
+        <div class="card ws-box">
+          <h3>HTTP Request</h3>
+          <pre id="ws-req-pre" class="term-output ws-pre"></pre>
+        </div>
+        <div class="card ws-box">
+          <h3>HTTP Response</h3>
+          <pre id="ws-res-pre" class="term-output ws-pre"></pre>
+        </div>
+      </div>
+      <p id="ws-accept-formula" class="hint-text mono"></p>
+
+      <hr class="lab-divider" />
+
+      <div class="section-header">
+        <h2 class="section-title">HTTP vs WebSocket Latency Experiment (10x)</h2>
+        <button id="ws-exp-btn" type="button" class="btn btn-primary">Run Experiment</button>
+      </div>
+      <p class="hint-text">
+        Each HTTP request opens or re-sends a full HTTP request/response header cycle, whereas a WebSocket keeps one persistent TCP connection open for instant frames. This removes per-message handshake and header overhead, making real-time chat faster.
+      </p>
+      <div id="ws-exp-results" class="ws-exp-grid" hidden>
+        <div>
+          <h4 id="exp-http-avg">HTTP fetch(/health): —</h4>
+          <div id="exp-http-chart" class="bar-chart"></div>
+        </div>
+        <div>
+          <h4 id="exp-ws-avg">WebSocket ping/pong: —</h4>
+          <div id="exp-ws-chart" class="bar-chart"></div>
+        </div>
+      </div>
     </section>
 
     <!-- How to read this card -->

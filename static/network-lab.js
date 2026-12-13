@@ -37,6 +37,36 @@
   const pingRttEl = document.getElementById("ping-rtt");
   const howToReadEl = document.getElementById("how-to-read");
 
+  // Handshake Lab elements
+  const hsPanelEl = document.getElementById("lab-handshake-panel");
+  const hsPlayBtn = document.getElementById("hs-play-btn");
+  const hsPauseBtn = document.getElementById("hs-pause-btn");
+  const hsStepBtn = document.getElementById("hs-step-btn");
+  const hsResetBtn = document.getElementById("hs-reset-btn");
+  const hsProbeBtn = document.getElementById("hs-probe-btn");
+  const hsClientStateEl = document.getElementById("hs-client-state");
+  const hsServerStateEl = document.getElementById("hs-server-state");
+  const hsExplainEl = document.getElementById("hs-explain");
+  const hsRttBadgeEl = document.getElementById("hs-rtt-badge");
+  const hsProbeResultsEl = document.getElementById("hs-probe-results");
+  const hsProbeSummaryEl = document.getElementById("hs-probe-summary");
+  const hsProbeChartEl = document.getElementById("hs-probe-chart");
+
+  // WebSocket Inspector & Experiment elements
+  const wsPanelEl = document.getElementById("lab-ws-panel");
+  const wsRefreshBtn = document.getElementById("ws-refresh-btn");
+  const wsReqPreEl = document.getElementById("ws-req-pre");
+  const wsResPreEl = document.getElementById("ws-res-pre");
+  const wsAcceptFormulaEl = document.getElementById("ws-accept-formula");
+  const wsExpBtn = document.getElementById("ws-exp-btn");
+  const wsExpResultsEl = document.getElementById("ws-exp-results");
+  const expHttpAvgEl = document.getElementById("exp-http-avg");
+  const expWsAvgEl = document.getElementById("exp-ws-avg");
+  const expHttpChartEl = document.getElementById("exp-http-chart");
+  const expWsChartEl = document.getElementById("exp-ws-chart");
+
+  let pendingWsPongResolve = null;
+
   const HOW_TO_READ = {
     interfaces:
       "Shows each network adapter on the server, its IPv4 address, subnet mask, hardware MAC address, link status (Up/Down), and link speed.",
@@ -50,6 +80,10 @@
       "Ping sends ICMP Echo Requests. Time (ms) is the round-trip latency; TTL (Time To Live) limits how many router hops a packet can cross before being dropped.",
     trace:
       "Traceroute lists each router hop on the path to the target. A '*' means that hop did not reply with ICMP Time Exceeded within the timeout (often firewall-filtered).",
+    handshake:
+      "TCP establishes a reliable connection with SYN, SYN-ACK, and ACK before any data flows, and tears it down cleanly with FIN and ACK.",
+    websocket:
+      "WebSocket starts as a standard HTTP/1.1 GET request with Upgrade: websocket, switches to 101 Switching Protocols, and then reuses one persistent TCP socket.",
   };
 
   let activeTab = "interfaces";
@@ -220,13 +254,28 @@
     if (tabName === "interfaces" || tabName === "ports") {
       tablePanelEl.hidden = false;
       termPanelEl.hidden = true;
+      hsPanelEl.hidden = true;
+      wsPanelEl.hidden = true;
       tableTitleEl.textContent =
         tabName === "interfaces" ? "Network Interfaces" : "Listening Ports (LISTEN)";
       if (tabName === "interfaces") loadInterfaces();
       else loadPorts();
+    } else if (tabName === "handshake") {
+      tablePanelEl.hidden = true;
+      termPanelEl.hidden = true;
+      hsPanelEl.hidden = false;
+      wsPanelEl.hidden = true;
+    } else if (tabName === "websocket") {
+      tablePanelEl.hidden = true;
+      termPanelEl.hidden = true;
+      hsPanelEl.hidden = true;
+      wsPanelEl.hidden = false;
+      loadWsUpgrades();
     } else {
       tablePanelEl.hidden = true;
       termPanelEl.hidden = false;
+      hsPanelEl.hidden = true;
+      wsPanelEl.hidden = true;
       const titles = {
         arp: "ARP Table",
         routes: "Routing Table",
@@ -256,6 +305,14 @@
     ws.addEventListener("message", (ev) => {
       try {
         const msg = JSON.parse(ev.data);
+        if (msg.type === "pong") {
+          if (pendingWsPongResolve) {
+            const resolve = pendingWsPongResolve;
+            pendingWsPongResolve = null;
+            resolve();
+          }
+          return;
+        }
         if (typeof msg.line === "string") {
           currentLines.push(msg.line);
           termOutputEl.textContent = currentLines.join("\n");
@@ -348,7 +405,195 @@
       const data = await res.json();
       sessionStorage.setItem(TOKEN_KEY, data.token);
       passwordEl.value = "";
-      startLab();
+      // ===== Handshake Lab Animation & Real Probe =====
+  const HS_STEPS = [
+    { client: "SYN_SENT", server: "SYN_RECEIVED", text: "1. Client calls connect() and sends SYN (seq=x) to the server's listening port." },
+    { client: "SYN_SENT", server: "SYN_RECEIVED", text: "2. Server replies SYN-ACK (seq=y, ack=x+1), acknowledging the client's SYN." },
+    { client: "ESTABLISHED", server: "ESTABLISHED", text: "3. Client sends ACK (ack=y+1). The 3-way handshake is complete (ESTABLISHED)." },
+    { client: "ESTABLISHED", server: "ESTABLISHED", text: "4. Both sides exchange UTF-8 JSON chat messages over the TCP stream." },
+    { client: "FIN_WAIT", server: "CLOSE_WAIT", text: "5. Client closes its socket and sends FIN to start teardown." },
+    { client: "FIN_WAIT", server: "LAST_ACK", text: "6. Server acknowledges the client's FIN with ACK." },
+    { client: "TIME_WAIT", server: "LAST_ACK", text: "7. Server closes its socket and sends its own FIN." },
+    { client: "CLOSED (TIME_WAIT)", server: "CLOSED", text: "8. Client sends final ACK and enters TIME_WAIT before returning to CLOSED." },
+  ];
+
+  let hsIndex = -1;
+  let hsTimer = null;
+
+  function renderHsStep(idx) {
+    hsIndex = idx;
+    const rows = document.querySelectorAll(".hs-step");
+    rows.forEach((el, i) => el.classList.toggle("active", i === idx));
+    if (idx < 0) {
+      hsClientStateEl.textContent = "CLOSED";
+      hsServerStateEl.textContent = "LISTEN";
+      hsExplainEl.textContent = "Press Play or Step to walk through the TCP handshake.";
+      return;
+    }
+    const step = HS_STEPS[idx];
+    hsClientStateEl.textContent = step.client;
+    hsServerStateEl.textContent = step.server;
+    hsExplainEl.textContent = step.text;
+  }
+
+  function stopHsPlay() {
+    if (hsTimer) {
+      clearInterval(hsTimer);
+      hsTimer = null;
+    }
+  }
+
+  hsPlayBtn.addEventListener("click", () => {
+    stopHsPlay();
+    if (hsIndex >= HS_STEPS.length - 1) renderHsStep(-1);
+    hsTimer = setInterval(() => {
+      if (hsIndex >= HS_STEPS.length - 1) {
+        stopHsPlay();
+        return;
+      }
+      renderHsStep(hsIndex + 1);
+    }, 900);
+  });
+
+  hsPauseBtn.addEventListener("click", stopHsPlay);
+
+  hsStepBtn.addEventListener("click", () => {
+    stopHsPlay();
+    renderHsStep((hsIndex + 1) % HS_STEPS.length);
+  });
+
+  hsResetBtn.addEventListener("click", () => {
+    stopHsPlay();
+    renderHsStep(-1);
+  });
+
+  function renderBarChart(container, values, unit) {
+    container.replaceChildren();
+    const maxVal = Math.max(...values, 0.01);
+    values.forEach((val, idx) => {
+      const row = document.createElement("div");
+      row.className = "bar-row";
+
+      const lbl = document.createElement("span");
+      lbl.className = "bar-label mono";
+      lbl.textContent = `#${idx + 1}`;
+
+      const track = document.createElement("div");
+      track.className = "bar-track";
+      const fill = document.createElement("div");
+      fill.className = "bar-fill";
+      fill.style.width = `${Math.max(4, Math.round((val / maxVal) * 100))}%`;
+      track.appendChild(fill);
+
+      const valSpan = document.createElement("span");
+      valSpan.className = "bar-val mono";
+      valSpan.textContent = `${val.toFixed(2)} ${unit}`;
+
+      row.appendChild(lbl);
+      row.appendChild(track);
+      row.appendChild(valSpan);
+      container.appendChild(row);
+    });
+  }
+
+  hsProbeBtn.addEventListener("click", async () => {
+    const token = sessionStorage.getItem(TOKEN_KEY);
+    if (!token) return;
+    const res = await fetch("/api/lab/handshake?runs=5", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.status === 401) {
+      showLogin("Session expired. Please log in again.");
+      return;
+    }
+    const data = await res.json();
+    hsRttBadgeEl.textContent = `${data.avg_ms} ms`;
+    hsRttBadgeEl.hidden = false;
+    hsProbeResultsEl.hidden = false;
+    hsProbeSummaryEl.textContent = `Min: ${data.min_ms} ms | Avg: ${data.avg_ms} ms | Max: ${data.max_ms} ms`;
+    renderBarChart(
+      hsProbeChartEl,
+      (data.runs || []).map((r) => r.connect_ms),
+      "ms"
+    );
+  });
+
+  // ===== WebSocket Upgrade Inspector & HTTP vs WS Experiment =====
+  async function loadWsUpgrades() {
+    const token = sessionStorage.getItem(TOKEN_KEY);
+    if (!token) return;
+    const res = await fetch("/api/lab/ws-upgrades", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.status === 401) {
+      showLogin("Session expired. Please log in again.");
+      return;
+    }
+    const list = await res.json();
+    if (!Array.isArray(list) || list.length === 0) {
+      wsReqPreEl.textContent = "No /ws upgrades recorded yet. Open Chat (/) in another tab to record one.";
+      wsResPreEl.textContent = "—";
+      wsAcceptFormulaEl.textContent = "";
+      return;
+    }
+    const latest = list[0];
+    const reqLines = [`GET ${latest.path} HTTP/1.1`];
+    for (const [k, v] of Object.entries(latest.headers || {})) {
+      reqLines.push(`${k}: ${v}`);
+    }
+    wsReqPreEl.textContent = reqLines.join("\n");
+
+    const resLines = [
+      `HTTP/1.1 ${latest.status}`,
+      "Upgrade: websocket",
+      "Connection: Upgrade",
+      `Sec-WebSocket-Accept: ${latest.sec_websocket_accept || "—"}`,
+    ];
+    wsResPreEl.textContent = resLines.join("\n");
+    wsAcceptFormulaEl.textContent =
+      `Derived: base64(SHA-1("${latest.sec_websocket_key}" + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")) = ${latest.sec_websocket_accept}`;
+  }
+
+  wsRefreshBtn.addEventListener("click", loadWsUpgrades);
+
+  function waitWsPong() {
+    return new Promise((resolve) => {
+      pendingWsPongResolve = resolve;
+    });
+  }
+
+  wsExpBtn.addEventListener("click", async () => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    wsExpBtn.disabled = true;
+
+    const httpTimes = [];
+    for (let i = 0; i < 10; i++) {
+      const t0 = performance.now();
+      await fetch("/health", { cache: "no-store" });
+      httpTimes.push(performance.now() - t0);
+    }
+
+    const wsTimes = [];
+    for (let i = 0; i < 10; i++) {
+      const t0 = performance.now();
+      const p = waitWsPong();
+      ws.send(JSON.stringify({ type: "ping", id: i }));
+      await p;
+      wsTimes.push(performance.now() - t0);
+    }
+
+    const httpAvg = httpTimes.reduce((a, b) => a + b, 0) / httpTimes.length;
+    const wsAvg = wsTimes.reduce((a, b) => a + b, 0) / wsTimes.length;
+
+    wsExpResultsEl.hidden = false;
+    expHttpAvgEl.textContent = `HTTP fetch(/health) avg: ${httpAvg.toFixed(2)} ms`;
+    expWsAvgEl.textContent = `WebSocket ping/pong avg: ${wsAvg.toFixed(2)} ms`;
+    renderBarChart(expHttpChartEl, httpTimes, "ms");
+    renderBarChart(expWsChartEl, wsTimes, "ms");
+    wsExpBtn.disabled = false;
+  });
+
+  startLab();
     } catch {
       showLogin("Could not reach server.");
     }
@@ -365,6 +610,194 @@
     switchTab("interfaces");
     connectWs();
   }
+
+  // ===== Handshake Lab Animation & Real Probe =====
+  const HS_STEPS = [
+    { client: "SYN_SENT", server: "SYN_RECEIVED", text: "1. Client calls connect() and sends SYN (seq=x) to the server's listening port." },
+    { client: "SYN_SENT", server: "SYN_RECEIVED", text: "2. Server replies SYN-ACK (seq=y, ack=x+1), acknowledging the client's SYN." },
+    { client: "ESTABLISHED", server: "ESTABLISHED", text: "3. Client sends ACK (ack=y+1). The 3-way handshake is complete (ESTABLISHED)." },
+    { client: "ESTABLISHED", server: "ESTABLISHED", text: "4. Both sides exchange UTF-8 JSON chat messages over the TCP stream." },
+    { client: "FIN_WAIT", server: "CLOSE_WAIT", text: "5. Client closes its socket and sends FIN to start teardown." },
+    { client: "FIN_WAIT", server: "LAST_ACK", text: "6. Server acknowledges the client's FIN with ACK." },
+    { client: "TIME_WAIT", server: "LAST_ACK", text: "7. Server closes its socket and sends its own FIN." },
+    { client: "CLOSED (TIME_WAIT)", server: "CLOSED", text: "8. Client sends final ACK and enters TIME_WAIT before returning to CLOSED." },
+  ];
+
+  let hsIndex = -1;
+  let hsTimer = null;
+
+  function renderHsStep(idx) {
+    hsIndex = idx;
+    const rows = document.querySelectorAll(".hs-step");
+    rows.forEach((el, i) => el.classList.toggle("active", i === idx));
+    if (idx < 0) {
+      hsClientStateEl.textContent = "CLOSED";
+      hsServerStateEl.textContent = "LISTEN";
+      hsExplainEl.textContent = "Press Play or Step to walk through the TCP handshake.";
+      return;
+    }
+    const step = HS_STEPS[idx];
+    hsClientStateEl.textContent = step.client;
+    hsServerStateEl.textContent = step.server;
+    hsExplainEl.textContent = step.text;
+  }
+
+  function stopHsPlay() {
+    if (hsTimer) {
+      clearInterval(hsTimer);
+      hsTimer = null;
+    }
+  }
+
+  hsPlayBtn.addEventListener("click", () => {
+    stopHsPlay();
+    if (hsIndex >= HS_STEPS.length - 1) renderHsStep(-1);
+    hsTimer = setInterval(() => {
+      if (hsIndex >= HS_STEPS.length - 1) {
+        stopHsPlay();
+        return;
+      }
+      renderHsStep(hsIndex + 1);
+    }, 900);
+  });
+
+  hsPauseBtn.addEventListener("click", stopHsPlay);
+
+  hsStepBtn.addEventListener("click", () => {
+    stopHsPlay();
+    renderHsStep((hsIndex + 1) % HS_STEPS.length);
+  });
+
+  hsResetBtn.addEventListener("click", () => {
+    stopHsPlay();
+    renderHsStep(-1);
+  });
+
+  function renderBarChart(container, values, unit) {
+    container.replaceChildren();
+    const maxVal = Math.max(...values, 0.01);
+    values.forEach((val, idx) => {
+      const row = document.createElement("div");
+      row.className = "bar-row";
+
+      const lbl = document.createElement("span");
+      lbl.className = "bar-label mono";
+      lbl.textContent = `#${idx + 1}`;
+
+      const track = document.createElement("div");
+      track.className = "bar-track";
+      const fill = document.createElement("div");
+      fill.className = "bar-fill";
+      fill.style.width = `${Math.max(4, Math.round((val / maxVal) * 100))}%`;
+      track.appendChild(fill);
+
+      const valSpan = document.createElement("span");
+      valSpan.className = "bar-val mono";
+      valSpan.textContent = `${val.toFixed(2)} ${unit}`;
+
+      row.appendChild(lbl);
+      row.appendChild(track);
+      row.appendChild(valSpan);
+      container.appendChild(row);
+    });
+  }
+
+  hsProbeBtn.addEventListener("click", async () => {
+    const token = sessionStorage.getItem(TOKEN_KEY);
+    if (!token) return;
+    const res = await fetch("/api/lab/handshake?runs=5", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.status === 401) {
+      showLogin("Session expired. Please log in again.");
+      return;
+    }
+    const data = await res.json();
+    hsRttBadgeEl.textContent = `${data.avg_ms} ms`;
+    hsRttBadgeEl.hidden = false;
+    hsProbeResultsEl.hidden = false;
+    hsProbeSummaryEl.textContent = `Min: ${data.min_ms} ms | Avg: ${data.avg_ms} ms | Max: ${data.max_ms} ms`;
+    renderBarChart(
+      hsProbeChartEl,
+      (data.runs || []).map((r) => r.connect_ms),
+      "ms"
+    );
+  });
+
+  // ===== WebSocket Upgrade Inspector & HTTP vs WS Experiment =====
+  async function loadWsUpgrades() {
+    const token = sessionStorage.getItem(TOKEN_KEY);
+    if (!token) return;
+    const res = await fetch("/api/lab/ws-upgrades", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.status === 401) {
+      showLogin("Session expired. Please log in again.");
+      return;
+    }
+    const list = await res.json();
+    if (!Array.isArray(list) || list.length === 0) {
+      wsReqPreEl.textContent = "No /ws upgrades recorded yet. Open Chat (/) in another tab to record one.";
+      wsResPreEl.textContent = "—";
+      wsAcceptFormulaEl.textContent = "";
+      return;
+    }
+    const latest = list[0];
+    const reqLines = [`GET ${latest.path} HTTP/1.1`];
+    for (const [k, v] of Object.entries(latest.headers || {})) {
+      reqLines.push(`${k}: ${v}`);
+    }
+    wsReqPreEl.textContent = reqLines.join("\n");
+
+    const resLines = [
+      `HTTP/1.1 ${latest.status}`,
+      "Upgrade: websocket",
+      "Connection: Upgrade",
+      `Sec-WebSocket-Accept: ${latest.sec_websocket_accept || "—"}`,
+    ];
+    wsResPreEl.textContent = resLines.join("\n");
+    wsAcceptFormulaEl.textContent =
+      `Derived: base64(SHA-1("${latest.sec_websocket_key}" + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")) = ${latest.sec_websocket_accept}`;
+  }
+
+  wsRefreshBtn.addEventListener("click", loadWsUpgrades);
+
+  function waitWsPong() {
+    return new Promise((resolve) => {
+      pendingWsPongResolve = resolve;
+    });
+  }
+
+  wsExpBtn.addEventListener("click", async () => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    wsExpBtn.disabled = true;
+
+    const httpTimes = [];
+    for (let i = 0; i < 10; i++) {
+      const t0 = performance.now();
+      await fetch("/health", { cache: "no-store" });
+      httpTimes.push(performance.now() - t0);
+    }
+
+    const wsTimes = [];
+    for (let i = 0; i < 10; i++) {
+      const t0 = performance.now();
+      const p = waitWsPong();
+      ws.send(JSON.stringify({ type: "ping", id: i }));
+      await p;
+      wsTimes.push(performance.now() - t0);
+    }
+
+    const httpAvg = httpTimes.reduce((a, b) => a + b, 0) / httpTimes.length;
+    const wsAvg = wsTimes.reduce((a, b) => a + b, 0) / wsTimes.length;
+
+    wsExpResultsEl.hidden = false;
+    expHttpAvgEl.textContent = `HTTP fetch(/health) avg: ${httpAvg.toFixed(2)} ms`;
+    expWsAvgEl.textContent = `WebSocket ping/pong avg: ${wsAvg.toFixed(2)} ms`;
+    renderBarChart(expHttpChartEl, httpTimes, "ms");
+    renderBarChart(expWsChartEl, wsTimes, "ms");
+    wsExpBtn.disabled = false;
+  });
 
   startLab();
 })();
