@@ -42,6 +42,7 @@ def register(client: Any) -> None:
             "msgs_out": 0,
             "last_seen": now,
             "latency_ms": None,
+            "violations": 0,
         }
 
 
@@ -94,6 +95,14 @@ def set_latency(client: Any, latency_ms: float) -> None:
             entry["latency_ms"] = round(latency_ms, 1)
 
 
+def add_violation(client: Any) -> None:
+    """Increment the rate-limit violation counter for a client."""
+    with _lock:
+        entry = _connections.get(id(client))
+        if entry is not None:
+            entry["violations"] += 1
+
+
 def get_stale_clients(timeout_seconds: float) -> list[Any]:
     """Return clients whose last_seen is older than timeout_seconds."""
     now = time.time()
@@ -123,6 +132,7 @@ def snapshot() -> dict[str, Any]:
                 "msgs_out": e["msgs_out"],
                 "last_seen": e["last_seen"],
                 "latency_ms": e["latency_ms"],
+                "violations": e["violations"],
             }
             for e in _connections.values()
         ]

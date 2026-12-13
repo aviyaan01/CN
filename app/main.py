@@ -305,6 +305,14 @@ async def ws_chat(websocket: WebSocket) -> None:
         while True:
             raw_text = await websocket.receive_text()
             raw_bytes = len(raw_text.encode("utf-8"))
+            if raw_bytes > 65536:
+                log_app("WARN", f"WebSocket message exceeded 64 KB from {addr_str}")
+                err_wire = build("error", text="Message exceeds maximum line length").rstrip("\n")
+                if client is not None:
+                    client.send({"type": "error", "text": "Message exceeds maximum line length"})
+                else:
+                    await websocket.send_text(err_wire)
+                continue
             try:
                 msg = parse(raw_text)
             except ProtocolError as exc:
