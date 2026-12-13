@@ -22,10 +22,11 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import netstats, nettools
+from app import backlog_lab, netstats, nettools
 from app.config import (
     ADMIN_PASSWORD,
     BACKLOG,
+    ENABLE_LAB,
     ENABLE_NETWORK_TOOLS,
     ENABLE_TCP_SERVER,
     HOST,
@@ -92,6 +93,12 @@ def _record_ws_upgrade(websocket: WebSocket, addr_str: str) -> None:
 
 class AdminLoginRequest(BaseModel):
     password: str
+
+
+class BacklogLabRequest(BaseModel):
+    backlog: int
+    clients: int
+    mode: str
 
 
 def _verify_admin_token(token: str | None) -> bool:
@@ -239,6 +246,65 @@ def lab_ws_upgrades(authorization: str | None = Header(default=None)) -> list[di
     _require_admin_header(authorization)
     with _ws_upgrades_lock:
         return list(reversed(_ws_upgrades))
+
+
+@app.post("/api/lab/backlog")
+def start_backlog_lab(
+    body: BacklogLabRequest,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Start an isolated listen(backlog) lab experiment (admin only)."""
+    if not ENABLE_LAB:
+        raise HTTPException(status_code=404, detail="Lab disabled")
+    _require_admin_header(authorization)
+    try:
+        backlog_lab.start_experiment(body.backlog, body.clients, body.mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except backlog_lab.LabBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"started": True}
+
+
+@app.websocket("/ws/lab")
+async def ws_backlog_lab(websocket: WebSocket) -> None:
+    """Stream live backlog lab events to an authenticated admin."""
+    if not ENABLE_LAB:
+        await websocket.close(code=1008)
+        return
+    token = websocket.query_params.get("token")
+    if not _verify_admin_token(token):
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    def on_lab_event(ev: dict[str, Any]) -> None:
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, ev)
+        except RuntimeError:
+            pass
+
+    backlog_lab.subscribe(on_lab_event)
+    disconnect_task = asyncio.create_task(websocket.receive())
+    try:
+        while True:
+            queue_task = asyncio.create_task(queue.get())
+            done, _ = await asyncio.wait(
+                {queue_task, disconnect_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if disconnect_task in done:
+                queue_task.cancel()
+                break
+            await websocket.send_json(queue_task.result())
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        disconnect_task.cancel()
+        backlog_lab.unsubscribe(on_lab_event)
 
 
 @app.websocket("/ws/nettools")
