@@ -5,12 +5,21 @@ otherwise falls back to local SQLite (DB_PATH). Never logs DATABASE_URL.
 """
 
 import atexit
+from datetime import datetime, timezone
 import sqlite3
 import threading
 import time
 from typing import Any
 
-from app.config import DATABASE_URL, DB_PATH
+from app.config import (
+    DATABASE_URL,
+    DB_PATH,
+    HEARTBEAT_TIMEOUT,
+    MAX_FILE_SIZE_MB,
+    MAX_MESSAGE_LENGTH,
+    RATE_BURST,
+    RATE_LIMIT_PER_SEC,
+)
 
 _db_lock = threading.Lock()
 _pg_pool: Any = None
@@ -300,6 +309,30 @@ def init_db() -> None:
             """
         )
     _run_query("CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log (ts DESC)")
+    _run_query(
+        f"""
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_by TEXT NOT NULL,
+            updated_at {int_type} NOT NULL
+        )
+        """
+    )
+    _run_query(
+        f"""
+        CREATE TABLE IF NOT EXISTS files (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            size {int_type} NOT NULL,
+            uploader TEXT NOT NULL,
+            room TEXT NOT NULL,
+            ts {int_type} NOT NULL,
+            path TEXT NOT NULL
+        )
+        """
+    )
+    invalidate_settings_cache()
 
 
 def check_db() -> bool:
@@ -623,6 +656,270 @@ def list_messages(
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
+# --- Runtime settings (Phase 13 Part E) ---
+
+_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
+    "rate_limit_per_sec": {"type": "int", "min": 1, "max": 50, "default": RATE_LIMIT_PER_SEC},
+    "rate_burst": {"type": "int", "min": 1, "max": 100, "default": RATE_BURST},
+    "max_message_length": {"type": "int", "min": 50, "max": 2000, "default": MAX_MESSAGE_LENGTH},
+    "max_file_size_mb": {"type": "int", "min": 1, "max": 50, "default": MAX_FILE_SIZE_MB},
+    "maintenance_mode": {"type": "bool", "default": False},
+    "global_read_only": {"type": "bool", "default": False},
+    "require_encryption": {"type": "bool", "default": False},
+    "welcome_message": {"type": "str", "max": 200, "default": ""},
+    "heartbeat_timeout": {"type": "int", "min": 10, "max": 120, "default": HEARTBEAT_TIMEOUT},
+}
+
+_settings_lock = threading.Lock()
+_settings_cache: dict[str, Any] | None = None
+
+
+def invalidate_settings_cache() -> None:
+    """Clear the in-memory settings cache so the next read reloads from DB."""
+    global _settings_cache
+    with _settings_lock:
+        _settings_cache = None
+
+
+def _parse_setting_value(key: str, raw: Any) -> Any:
+    """Validate and coerce a setting value against _SETTINGS_SCHEMA."""
+    spec = _SETTINGS_SCHEMA.get(key)
+    if spec is None:
+        raise ValueError(f"Unknown setting key: {key}")
+    kind = spec["type"]
+    if kind == "int":
+        if isinstance(raw, bool):
+            raise ValueError(f"{key} must be an integer")
+        try:
+            val = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key} must be an integer") from exc
+        if val < spec["min"] or val > spec["max"]:
+            raise ValueError(f"{key} must be between {spec['min']} and {spec['max']}")
+        return val
+    if kind == "bool":
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, (int, float)) and raw in (0, 1):
+            return bool(raw)
+        if isinstance(raw, str):
+            low = raw.strip().lower()
+            if low in {"1", "true", "yes", "on"}:
+                return True
+            if low in {"0", "false", "no", "off"}:
+                return False
+        raise ValueError(f"{key} must be a boolean")
+    if kind == "str":
+        val_str = str(raw if raw is not None else "")
+        if len(val_str) > spec["max"]:
+            raise ValueError(f"{key} must be at most {spec['max']} characters")
+        return val_str
+    raise ValueError(f"Unsupported setting type for {key}")
+
+
+def _serialize_setting_value(key: str, val: Any) -> str:
+    spec = _SETTINGS_SCHEMA[key]
+    if spec["type"] == "bool":
+        return "true" if val else "false"
+    return str(val)
+
+
+def reload_settings_cache() -> dict[str, Any]:
+    """Load settings from DB merged with config defaults into the in-memory cache."""
+    global _settings_cache
+    merged = {k: spec["default"] for k, spec in _SETTINGS_SCHEMA.items()}
+    try:
+        rows = _run_query("SELECT key, value FROM settings", fetch="all")
+    except Exception:
+        rows = []
+    for row in rows:
+        k = row["key"]
+        if k in _SETTINGS_SCHEMA:
+            try:
+                merged[k] = _parse_setting_value(k, row["value"])
+            except ValueError:
+                pass
+    with _settings_lock:
+        _settings_cache = dict(merged)
+    return dict(merged)
+
+
+def get_runtime_settings() -> dict[str, Any]:
+    """Return a copy of the cached runtime settings (reloading if needed)."""
+    with _settings_lock:
+        if _settings_cache is not None:
+            return dict(_settings_cache)
+    return reload_settings_cache()
+
+
+def get_setting(key: str) -> Any:
+    """Return a single runtime setting value from cache."""
+    return get_runtime_settings()[key]
+
+
+def update_settings(
+    updates: dict[str, Any], updated_by: str
+) -> tuple[dict[str, Any], dict[str, tuple[Any, Any]]]:
+    """Validate, persist, and cache updated settings; return (new_settings, changes)."""
+    if not isinstance(updates, dict) or not updates:
+        raise ValueError("Settings payload must be a non-empty object")
+    current = get_runtime_settings()
+    validated: dict[str, Any] = {}
+    for k, v in updates.items():
+        if k not in _SETTINGS_SCHEMA:
+            raise ValueError(f"Unknown or non-editable setting: {k}")
+        validated[k] = _parse_setting_value(k, v)
+
+    now = int(time.time())
+    changes: dict[str, tuple[Any, Any]] = {}
+    for k, new_val in validated.items():
+        old_val = current[k]
+        if old_val != new_val:
+            changes[k] = (old_val, new_val)
+            _run_query(
+                """
+                INSERT INTO settings (key, value, updated_by, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = EXCLUDED.value,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (k, _serialize_setting_value(k, new_val), updated_by, now),
+            )
+            current[k] = new_val
+
+    with _settings_lock:
+        _settings_cache = dict(current)
+    return dict(current), changes
+
+
+# --- File manager persistence (Phase 13 Part E) ---
+
+
+def record_file(
+    file_id: str, name: str, size: int, uploader: str, room: str, path: str
+) -> dict[str, Any]:
+    """Persist metadata for a completed file upload."""
+    now = int(time.time())
+    _run_query(
+        """
+        INSERT INTO files (id, name, size, uploader, room, ts, path)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = EXCLUDED.name,
+            size = EXCLUDED.size,
+            uploader = EXCLUDED.uploader,
+            room = EXCLUDED.room,
+            ts = EXCLUDED.ts,
+            path = EXCLUDED.path
+        """,
+        (file_id, name, size, uploader, room, now, path),
+    )
+    return {
+        "id": file_id,
+        "name": name,
+        "size": size,
+        "uploader": uploader,
+        "room": room,
+        "ts": now,
+        "path": path,
+    }
+
+
+def list_files() -> list[dict[str, Any]]:
+    """Return uploaded files newest first."""
+    return _run_query(
+        "SELECT id, name, size, uploader, room, ts, path FROM files ORDER BY ts DESC",
+        fetch="all",
+    )
+
+
+def get_file_record(file_id: str) -> dict[str, Any] | None:
+    """Return a single file record by transfer id."""
+    return _run_query(
+        "SELECT id, name, size, uploader, room, ts, path FROM files WHERE id = ?",
+        (file_id,),
+        fetch="one",
+    )
+
+
+def delete_file_record(file_id: str) -> dict[str, Any] | None:
+    """Delete a file record by id and return the deleted row."""
+    row = get_file_record(file_id)
+    if row is None:
+        return None
+    _run_query("DELETE FROM files WHERE id = ?", (file_id,))
+    return row
+
+
+def clear_all_messages() -> int:
+    """Delete all stored chat messages (Danger Zone action)."""
+    cnt = _run_query("DELETE FROM messages", fetch="rowcount")
+    return int(cnt or 0)
+
+
+def get_db_overview_stats(now_ts: int | None = None) -> dict[str, Any]:
+    """Return 24h message metrics, top rooms, open reports, active bans/mutes, and DB mode."""
+    now = int(now_ts if now_ts is not None else time.time())
+    since_24h = now - 86400
+
+    msg_rows = _run_query(
+        "SELECT ts, room FROM messages WHERE deleted = 0 AND ts >= ?",
+        (since_24h,),
+        fetch="all",
+    )
+    current_hour_start = (now // 3600) * 3600
+    hour_starts = [current_hour_start - (23 - i) * 3600 for i in range(24)]
+    hour_counts: dict[int, int] = {h: 0 for h in hour_starts}
+    room_counts: dict[str, int] = {}
+
+    for r in msg_rows:
+        ts_val = int(r["ts"])
+        bucket = (ts_val // 3600) * 3600
+        if bucket in hour_counts:
+            hour_counts[bucket] += 1
+        rm = r["room"]
+        room_counts[rm] = room_counts.get(rm, 0) + 1
+
+    messages_per_hour = [
+        {
+            "hour_ts": h,
+            "label": datetime.fromtimestamp(h, tz=timezone.utc).strftime("%H:00"),
+            "count": hour_counts[h],
+        }
+        for h in hour_starts
+    ]
+    top_rooms = [
+        {"room": rm, "messages": cnt}
+        for rm, cnt in sorted(room_counts.items(), key=lambda item: (-item[1], item[0]))[:5]
+    ]
+
+    rep_row = _run_query(
+        "SELECT COUNT(*) AS cnt FROM reports WHERE status = 'open'", fetch="one"
+    )
+    ban_row = _run_query(
+        "SELECT COUNT(*) AS cnt FROM bans WHERE expires_at IS NULL OR expires_at > ?",
+        (now,),
+        fetch="one",
+    )
+    mute_row = _run_query(
+        "SELECT COUNT(*) AS cnt FROM mutes WHERE until_ts > ?",
+        (now,),
+        fetch="one",
+    )
+
+    return {
+        "messages_24h": len(msg_rows),
+        "messages_per_hour": messages_per_hour,
+        "top_rooms": top_rooms,
+        "open_reports": int(rep_row["cnt"]) if rep_row else 0,
+        "active_bans": int(ban_row["cnt"]) if ban_row else 0,
+        "active_mutes": int(mute_row["cnt"]) if mute_row else 0,
+        "deployment_mode": "Postgres" if _use_postgres() else "SQLite",
+    }
+
+
 def create_report(message_id: int, reporter: str, reason: str) -> dict[str, Any]:
     """Create a message report enforcing duplicate and 5/hour rate limits."""
     msg = _run_query(
@@ -868,3 +1165,267 @@ def list_audit(
         fetch="all",
     )
     return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
+# --- Runtime settings (Phase 13 Part E) ---
+
+_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
+    "rate_limit_per_sec": {"type": "int", "min": 1, "max": 50, "default": RATE_LIMIT_PER_SEC},
+    "rate_burst": {"type": "int", "min": 1, "max": 100, "default": RATE_BURST},
+    "max_message_length": {"type": "int", "min": 50, "max": 2000, "default": MAX_MESSAGE_LENGTH},
+    "max_file_size_mb": {"type": "int", "min": 1, "max": 50, "default": MAX_FILE_SIZE_MB},
+    "maintenance_mode": {"type": "bool", "default": False},
+    "global_read_only": {"type": "bool", "default": False},
+    "require_encryption": {"type": "bool", "default": False},
+    "welcome_message": {"type": "str", "max": 200, "default": ""},
+    "heartbeat_timeout": {"type": "int", "min": 10, "max": 120, "default": HEARTBEAT_TIMEOUT},
+}
+
+_settings_lock = threading.Lock()
+_settings_cache: dict[str, Any] | None = None
+
+
+def invalidate_settings_cache() -> None:
+    """Clear the in-memory settings cache so the next read reloads from DB."""
+    global _settings_cache
+    with _settings_lock:
+        _settings_cache = None
+
+
+def _parse_setting_value(key: str, raw: Any) -> Any:
+    """Validate and coerce a setting value against _SETTINGS_SCHEMA."""
+    spec = _SETTINGS_SCHEMA.get(key)
+    if spec is None:
+        raise ValueError(f"Unknown setting key: {key}")
+    kind = spec["type"]
+    if kind == "int":
+        if isinstance(raw, bool):
+            raise ValueError(f"{key} must be an integer")
+        try:
+            val = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key} must be an integer") from exc
+        if val < spec["min"] or val > spec["max"]:
+            raise ValueError(f"{key} must be between {spec['min']} and {spec['max']}")
+        return val
+    if kind == "bool":
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, (int, float)) and raw in (0, 1):
+            return bool(raw)
+        if isinstance(raw, str):
+            low = raw.strip().lower()
+            if low in {"1", "true", "yes", "on"}:
+                return True
+            if low in {"0", "false", "no", "off"}:
+                return False
+        raise ValueError(f"{key} must be a boolean")
+    if kind == "str":
+        val_str = str(raw if raw is not None else "")
+        if len(val_str) > spec["max"]:
+            raise ValueError(f"{key} must be at most {spec['max']} characters")
+        return val_str
+    raise ValueError(f"Unsupported setting type for {key}")
+
+
+def _serialize_setting_value(key: str, val: Any) -> str:
+    spec = _SETTINGS_SCHEMA[key]
+    if spec["type"] == "bool":
+        return "true" if val else "false"
+    return str(val)
+
+
+def reload_settings_cache() -> dict[str, Any]:
+    """Load settings from DB merged with config defaults into the in-memory cache."""
+    global _settings_cache
+    merged = {k: spec["default"] for k, spec in _SETTINGS_SCHEMA.items()}
+    try:
+        rows = _run_query("SELECT key, value FROM settings", fetch="all")
+    except Exception:
+        rows = []
+    for row in rows:
+        k = row["key"]
+        if k in _SETTINGS_SCHEMA:
+            try:
+                merged[k] = _parse_setting_value(k, row["value"])
+            except ValueError:
+                pass
+    with _settings_lock:
+        _settings_cache = dict(merged)
+    return dict(merged)
+
+
+def get_runtime_settings() -> dict[str, Any]:
+    """Return a copy of the cached runtime settings (reloading if needed)."""
+    with _settings_lock:
+        if _settings_cache is not None:
+            return dict(_settings_cache)
+    return reload_settings_cache()
+
+
+def get_setting(key: str) -> Any:
+    """Return a single runtime setting value from cache."""
+    return get_runtime_settings()[key]
+
+
+def update_settings(
+    updates: dict[str, Any], updated_by: str
+) -> tuple[dict[str, Any], dict[str, tuple[Any, Any]]]:
+    """Validate, persist, and cache updated settings; return (new_settings, changes)."""
+    if not isinstance(updates, dict) or not updates:
+        raise ValueError("Settings payload must be a non-empty object")
+    current = get_runtime_settings()
+    validated: dict[str, Any] = {}
+    for k, v in updates.items():
+        if k not in _SETTINGS_SCHEMA:
+            raise ValueError(f"Unknown or non-editable setting: {k}")
+        validated[k] = _parse_setting_value(k, v)
+
+    now = int(time.time())
+    changes: dict[str, tuple[Any, Any]] = {}
+    for k, new_val in validated.items():
+        old_val = current[k]
+        if old_val != new_val:
+            changes[k] = (old_val, new_val)
+            _run_query(
+                """
+                INSERT INTO settings (key, value, updated_by, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = EXCLUDED.value,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (k, _serialize_setting_value(k, new_val), updated_by, now),
+            )
+            current[k] = new_val
+
+    with _settings_lock:
+        _settings_cache = dict(current)
+    return dict(current), changes
+
+
+# --- File manager persistence (Phase 13 Part E) ---
+
+
+def record_file(
+    file_id: str, name: str, size: int, uploader: str, room: str, path: str
+) -> dict[str, Any]:
+    """Persist metadata for a completed file upload."""
+    now = int(time.time())
+    _run_query(
+        """
+        INSERT INTO files (id, name, size, uploader, room, ts, path)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = EXCLUDED.name,
+            size = EXCLUDED.size,
+            uploader = EXCLUDED.uploader,
+            room = EXCLUDED.room,
+            ts = EXCLUDED.ts,
+            path = EXCLUDED.path
+        """,
+        (file_id, name, size, uploader, room, now, path),
+    )
+    return {
+        "id": file_id,
+        "name": name,
+        "size": size,
+        "uploader": uploader,
+        "room": room,
+        "ts": now,
+        "path": path,
+    }
+
+
+def list_files() -> list[dict[str, Any]]:
+    """Return uploaded files newest first."""
+    return _run_query(
+        "SELECT id, name, size, uploader, room, ts, path FROM files ORDER BY ts DESC",
+        fetch="all",
+    )
+
+
+def get_file_record(file_id: str) -> dict[str, Any] | None:
+    """Return a single file record by transfer id."""
+    return _run_query(
+        "SELECT id, name, size, uploader, room, ts, path FROM files WHERE id = ?",
+        (file_id,),
+        fetch="one",
+    )
+
+
+def delete_file_record(file_id: str) -> dict[str, Any] | None:
+    """Delete a file record by id and return the deleted row."""
+    row = get_file_record(file_id)
+    if row is None:
+        return None
+    _run_query("DELETE FROM files WHERE id = ?", (file_id,))
+    return row
+
+
+def clear_all_messages() -> int:
+    """Delete all stored chat messages (Danger Zone action)."""
+    cnt = _run_query("DELETE FROM messages", fetch="rowcount")
+    return int(cnt or 0)
+
+
+def get_db_overview_stats(now_ts: int | None = None) -> dict[str, Any]:
+    """Return 24h message metrics, top rooms, open reports, active bans/mutes, and DB mode."""
+    now = int(now_ts if now_ts is not None else time.time())
+    since_24h = now - 86400
+
+    msg_rows = _run_query(
+        "SELECT ts, room FROM messages WHERE deleted = 0 AND ts >= ?",
+        (since_24h,),
+        fetch="all",
+    )
+    current_hour_start = (now // 3600) * 3600
+    hour_starts = [current_hour_start - (23 - i) * 3600 for i in range(24)]
+    hour_counts: dict[int, int] = {h: 0 for h in hour_starts}
+    room_counts: dict[str, int] = {}
+
+    for r in msg_rows:
+        ts_val = int(r["ts"])
+        bucket = (ts_val // 3600) * 3600
+        if bucket in hour_counts:
+            hour_counts[bucket] += 1
+        rm = r["room"]
+        room_counts[rm] = room_counts.get(rm, 0) + 1
+
+    messages_per_hour = [
+        {
+            "hour_ts": h,
+            "label": datetime.fromtimestamp(h, tz=timezone.utc).strftime("%H:00"),
+            "count": hour_counts[h],
+        }
+        for h in hour_starts
+    ]
+    top_rooms = [
+        {"room": rm, "messages": cnt}
+        for rm, cnt in sorted(room_counts.items(), key=lambda item: (-item[1], item[0]))[:5]
+    ]
+
+    rep_row = _run_query(
+        "SELECT COUNT(*) AS cnt FROM reports WHERE status = 'open'", fetch="one"
+    )
+    ban_row = _run_query(
+        "SELECT COUNT(*) AS cnt FROM bans WHERE expires_at IS NULL OR expires_at > ?",
+        (now,),
+        fetch="one",
+    )
+    mute_row = _run_query(
+        "SELECT COUNT(*) AS cnt FROM mutes WHERE until_ts > ?",
+        (now,),
+        fetch="one",
+    )
+
+    return {
+        "messages_24h": len(msg_rows),
+        "messages_per_hour": messages_per_hour,
+        "top_rooms": top_rooms,
+        "open_reports": int(rep_row["cnt"]) if rep_row else 0,
+        "active_bans": int(ban_row["cnt"]) if ban_row else 0,
+        "active_mutes": int(mute_row["cnt"]) if mute_row else 0,
+        "deployment_mode": "Postgres" if _use_postgres() else "SQLite",
+    }
