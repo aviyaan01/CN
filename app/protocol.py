@@ -28,6 +28,8 @@ KNOWN_TYPES: frozenset[str] = frozenset(
         "receipt",
         "presence",
         "typing",
+        "contact_updated",
+        "block_updated",
         "chat",
         "join",
         "leave",

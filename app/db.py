@@ -526,6 +526,27 @@ def init_db() -> None:
         )
         """
     )
+    _run_query(
+        f"""
+        CREATE TABLE IF NOT EXISTS contacts (
+            owner_id {int_type} NOT NULL,
+            contact_user_id {int_type} NOT NULL,
+            nickname TEXT,
+            created_at {int_type} NOT NULL,
+            PRIMARY KEY (owner_id, contact_user_id)
+        )
+        """
+    )
+    _run_query(
+        f"""
+        CREATE TABLE IF NOT EXISTS blocks (
+            blocker_id {int_type} NOT NULL,
+            blocked_id {int_type} NOT NULL,
+            created_at {int_type} NOT NULL,
+            PRIMARY KEY (blocker_id, blocked_id)
+        )
+        """
+    )
     invalidate_settings_cache()
     ensure_lobby_conversation()
 
@@ -1319,7 +1340,8 @@ def _public_user(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _gen_invite_code() -> str:
-    return secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:10]
+    alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz"
+    return "".join(secrets.choice(alphabet) for _ in range(12))
 
 
 def is_username_available(username: str) -> bool:
@@ -2208,6 +2230,14 @@ def list_user_conversations(user_id: int, online_user_ids: set[int] | None = Non
             fetch="one",
         )
         other_user = None
+        nick_map = get_contact_nickname_map(user_id)
+        if last_msg is not None:
+            sid = last_msg["sender_id"]
+            last_msg["sender_display_label"] = (
+                nick_map.get(sid)
+                or last_msg.get("sender_display_name")
+                or last_msg["sender_username"]
+            )
         if r["type"] == "dm":
             other_ids = [uid for uid in member_ids if uid != user_id]
             if other_ids:
@@ -2218,11 +2248,14 @@ def list_user_conversations(user_id: int, online_user_ids: set[int] | None = Non
                         "id": ou["id"],
                         "username": ou["username"],
                         "display_name": ou["display_name"],
+                        "display_label": nick_map.get(ou["id"]) or ou["display_name"] or f"@{ou['username']}",
+                        "nickname": nick_map.get(ou["id"]) or "",
                         "about": ou["about"],
                         "avatar_color": ou["avatar_color"],
                         "avatar_data": ou["avatar_data"],
                         "online": (ou["id"] in online_set) if vis else False,
                         "last_seen_at": ou["last_seen_at"] if vis else None,
+                        "is_blocked_by_me": is_blocked(user_id, ou["id"]),
                     }
 
         out.append(
@@ -2276,26 +2309,33 @@ def get_conversation_messages(
     )
     member_ids = get_conversation_member_ids(conversation_id)
     my_rr = get_user_settings(user_id)["read_receipts"]
+    nick_map = get_contact_nickname_map(user_id)
+    blocked_ids = get_blocked_user_ids(user_id)
     out = []
     for r in rows:
         mid = int(r["id"])
+        sid = int(r["sender_id"])
         tick = None
-        if int(r["sender_id"]) == user_id:
+        if sid == user_id:
             tick = get_message_tick_status(mid, user_id, member_ids, allow_read_ticks=my_rr)
         is_del = r["deleted_at"] is not None
+        uname = r["sender_username"] or "system"
+        dname = r["sender_display_name"] or uname
         out.append(
             {
                 "id": mid,
                 "conversation_id": int(r["conversation_id"]),
-                "sender_id": int(r["sender_id"]),
-                "sender_username": r["sender_username"] or "system",
-                "sender_display_name": r["sender_display_name"] or r["sender_username"] or "system",
+                "sender_id": sid,
+                "sender_username": uname,
+                "sender_display_name": dname,
+                "sender_display_label": nick_map.get(sid) or dname or f"@{uname}",
                 "sender_avatar_color": int(r["sender_avatar_color"] or 0),
                 "sender_avatar_data": r["sender_avatar_data"],
                 "client_msg_id": r["client_msg_id"],
                 "kind": r["kind"],
                 "text": "This message was deleted" if is_del else r["text"],
                 "deleted": is_del,
+                "blocked_sender": sid in blocked_ids,
                 "reply_to_id": r["reply_to_id"],
                 "reply_preview": get_reply_preview(r["reply_to_id"], conversation_id) if r["reply_to_id"] else None,
                 "reactions": get_message_reactions(mid, viewer_id=user_id),
@@ -2333,35 +2373,247 @@ def update_conversation_member_prefs(
 
 
 def search_discoverable_users(query: str, exclude_user_id: int, limit: int = 20) -> list[dict[str, Any]]:
-    """Search active, discoverable users by username or display_name."""
+    """Search active, discoverable users (min 2 chars, prefix match, exact username first, excludes blockers)."""
     q = query.strip()
-    if not q:
-        return _run_query(
-            """
-            SELECT u.id, u.username, u.display_name, u.about, u.avatar_color, u.avatar_data
-            FROM users u
-            LEFT JOIN user_settings s ON s.user_id = u.id
-            WHERE u.is_active = 1 AND u.id != ? AND COALESCE(s.discoverable, 1) = 1
-            ORDER BY u.username_lower ASC
-            LIMIT ?
-            """,
-            (exclude_user_id, limit),
-            fetch="all",
-        )
-    like = f"%{q}%"
-    return _run_query(
+    if len(q) < 2:
+        return []
+    prefix = f"{q}%"
+    exact = q.lower()
+    rows = _run_query(
         """
-        SELECT u.id, u.username, u.display_name, u.about, u.avatar_color, u.avatar_data
+        SELECT u.id, u.username, u.display_name, u.avatar_color, u.avatar_data,
+               (CASE WHEN ct.contact_user_id IS NOT NULL THEN 1 ELSE 0 END) AS is_contact
         FROM users u
         LEFT JOIN user_settings s ON s.user_id = u.id
-        WHERE u.is_active = 1 AND u.id != ? AND COALESCE(s.discoverable, 1) = 1
+        LEFT JOIN contacts ct ON ct.owner_id = ? AND ct.contact_user_id = u.id
+        WHERE u.is_active = 1
+              AND u.id != ?
+              AND COALESCE(s.discoverable, 1) = 1
+              AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.blocker_id = u.id AND b.blocked_id = ?)
               AND (LOWER(u.username) LIKE LOWER(?) OR LOWER(u.display_name) LIKE LOWER(?))
-        ORDER BY u.username_lower ASC
+        ORDER BY (CASE WHEN u.username_lower = ? THEN 0 ELSE 1 END), u.username_lower ASC
         LIMIT ?
         """,
-        (exclude_user_id, like, like, limit),
+        (exclude_user_id, exclude_user_id, exclude_user_id, prefix, prefix, exact, limit),
         fetch="all",
     )
+    for r in rows:
+        r["is_contact"] = bool(r["is_contact"])
+    return rows
+
+
+# --- Phase 14D: Contacts, Nicknames, Blocking & Invite Resolution ---
+
+
+def is_blocked(blocker_id: int, blocked_id: int) -> bool:
+    """Return True if blocker_id has blocked blocked_id."""
+    row = _run_query(
+        "SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = ?",
+        (blocker_id, blocked_id),
+        fetch="one",
+    )
+    return row is not None
+
+
+def get_blocked_user_ids(blocker_id: int) -> set[int]:
+    """Return set of user_ids blocked by blocker_id."""
+    rows = _run_query(
+        "SELECT blocked_id FROM blocks WHERE blocker_id = ?",
+        (blocker_id,),
+        fetch="all",
+    )
+    return {int(r["blocked_id"]) for r in rows}
+
+
+def get_contact_nickname_map(owner_id: int) -> dict[int, str]:
+    """Return {contact_user_id: nickname} for contacts that have a non-empty private nickname."""
+    rows = _run_query(
+        "SELECT contact_user_id, nickname FROM contacts WHERE owner_id = ? AND nickname IS NOT NULL AND nickname != ''",
+        (owner_id,),
+        fetch="all",
+    )
+    return {int(r["contact_user_id"]): str(r["nickname"]) for r in rows}
+
+
+def list_contacts(owner_id: int) -> list[dict[str, Any]]:
+    """Return contacts for owner_id sorted by display_label."""
+    rows = _run_query(
+        """
+        SELECT ct.contact_user_id AS user_id, ct.nickname, ct.created_at,
+               u.username, u.display_name, u.about, u.avatar_color, u.avatar_data
+        FROM contacts ct
+        JOIN users u ON u.id = ct.contact_user_id
+        WHERE ct.owner_id = ? AND u.is_active = 1
+        """,
+        (owner_id,),
+        fetch="all",
+    )
+    out = []
+    for r in rows:
+        nick = r["nickname"] or ""
+        label = nick or r["display_name"] or f"@{r['username']}"
+        out.append(
+            {
+                "user_id": int(r["user_id"]),
+                "username": r["username"],
+                "display_name": r["display_name"],
+                "nickname": nick,
+                "display_label": label,
+                "about": r["about"],
+                "avatar_color": int(r["avatar_color"]),
+                "avatar_data": r["avatar_data"],
+                "created_at": int(r["created_at"]),
+            }
+        )
+    out.sort(key=lambda x: x["display_label"].lower())
+    return out
+
+
+def add_contact(owner_id: int, contact_user_id: int) -> dict[str, Any]:
+    """Add contact_user_id to owner_id's contacts."""
+    if owner_id == contact_user_id:
+        raise ValueError("Cannot add yourself as a contact.")
+    target = get_user_by_id(contact_user_id)
+    if target is None or not target["is_active"]:
+        raise ValueError("User not found.")
+    _run_query(
+        """
+        INSERT INTO contacts (owner_id, contact_user_id, nickname, created_at)
+        VALUES (?, ?, NULL, ?)
+        ON CONFLICT(owner_id, contact_user_id) DO NOTHING
+        """,
+        (owner_id, contact_user_id, int(time.time())),
+    )
+    return {
+        "user_id": target["id"],
+        "username": target["username"],
+        "display_name": target["display_name"],
+        "nickname": "",
+        "display_label": target["display_name"] or f"@{target['username']}",
+    }
+
+
+def update_contact_nickname(owner_id: int, contact_user_id: int, nickname: str) -> dict[str, Any]:
+    """Set or clear (empty string) a private contact nickname (max 30 chars)."""
+    clean = clean_unicode_name(nickname)
+    if len(clean) > 30:
+        raise ValueError("Nickname must be at most 30 characters.")
+    val = clean if clean else None
+    cnt = _run_query(
+        "UPDATE contacts SET nickname = ? WHERE owner_id = ? AND contact_user_id = ?",
+        (val, owner_id, contact_user_id),
+        fetch="rowcount",
+    )
+    if not cnt:
+        raise ValueError("Contact not found.")
+    target = get_user_by_id(contact_user_id)
+    assert target is not None
+    return {
+        "user_id": contact_user_id,
+        "nickname": clean,
+        "display_label": clean or target["display_name"] or f"@{target['username']}",
+    }
+
+
+def remove_contact(owner_id: int, contact_user_id: int) -> bool:
+    """Remove a contact."""
+    cnt = _run_query(
+        "DELETE FROM contacts WHERE owner_id = ? AND contact_user_id = ?",
+        (owner_id, contact_user_id),
+        fetch="rowcount",
+    )
+    return bool(cnt and cnt > 0)
+
+
+def add_block(blocker_id: int, blocked_id: int) -> None:
+    """Block a user (keeps contacts & chat history intact)."""
+    if blocker_id == blocked_id:
+        raise ValueError("Cannot block yourself.")
+    target = get_user_by_id(blocked_id)
+    if target is None:
+        raise ValueError("User not found.")
+    _run_query(
+        """
+        INSERT INTO blocks (blocker_id, blocked_id, created_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(blocker_id, blocked_id) DO NOTHING
+        """,
+        (blocker_id, blocked_id, int(time.time())),
+    )
+
+
+def remove_block(blocker_id: int, blocked_id: int) -> bool:
+    """Unblock a user."""
+    cnt = _run_query(
+        "DELETE FROM blocks WHERE blocker_id = ? AND blocked_id = ?",
+        (blocker_id, blocked_id),
+        fetch="rowcount",
+    )
+    return bool(cnt and cnt > 0)
+
+
+def list_blocks(blocker_id: int) -> list[dict[str, Any]]:
+    """List users blocked by blocker_id."""
+    return _run_query(
+        """
+        SELECT b.blocked_id AS user_id, b.created_at, u.username, u.display_name, u.avatar_color, u.avatar_data
+        FROM blocks b
+        JOIN users u ON u.id = b.blocked_id
+        WHERE b.blocker_id = ?
+        ORDER BY b.created_at DESC
+        """,
+        (blocker_id,),
+        fetch="all",
+    )
+
+
+def _profile_card(row: dict[str, Any], viewer_id: int) -> dict[str, Any]:
+    uid = int(row["id"])
+    nick_map = get_contact_nickname_map(viewer_id)
+    is_ct = _is_in_contacts(viewer_id, uid)
+    return {
+        "id": uid,
+        "username": row["username"],
+        "display_name": row["display_name"],
+        "display_label": nick_map.get(uid) or row["display_name"] or f"@{row['username']}",
+        "about": row["about"],
+        "avatar_color": int(row["avatar_color"]),
+        "avatar_data": row["avatar_data"],
+        "is_contact": is_ct,
+        "is_blocked": is_blocked(viewer_id, uid),
+    }
+
+
+def get_public_profile_by_username(username: str, viewer_id: int) -> dict[str, Any] | None:
+    """Resolve username to public profile card, respecting discoverable and blocks."""
+    row = _run_query(
+        "SELECT * FROM users WHERE username_lower = ? AND is_active = 1",
+        (username.strip().lower(),),
+        fetch="one",
+    )
+    if row is None:
+        return None
+    uid = int(row["id"])
+    if is_blocked(uid, viewer_id):
+        return None
+    if not get_user_settings(uid)["discoverable"] and not _is_in_contacts(viewer_id, uid):
+        return None
+    return _profile_card(row, viewer_id)
+
+
+def resolve_invite_code(code: str, viewer_id: int) -> dict[str, Any] | None:
+    """Resolve a user invite code to a public profile card (never reveals full_name or secrets)."""
+    row = _run_query(
+        "SELECT * FROM users WHERE invite_code = ? AND is_active = 1",
+        (code.strip(),),
+        fetch="one",
+    )
+    if row is None:
+        return None
+    uid = int(row["id"])
+    if is_blocked(uid, viewer_id):
+        return None
+    return _profile_card(row, viewer_id)
 
 
 # --- Phase 14C: Edit, Delete, Reply, Reactions & Message Info ---
@@ -3211,7 +3463,8 @@ def _public_user(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _gen_invite_code() -> str:
-    return secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:10]
+    alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz"
+    return "".join(secrets.choice(alphabet) for _ in range(12))
 
 
 def is_username_available(username: str) -> bool:
@@ -4100,6 +4353,14 @@ def list_user_conversations(user_id: int, online_user_ids: set[int] | None = Non
             fetch="one",
         )
         other_user = None
+        nick_map = get_contact_nickname_map(user_id)
+        if last_msg is not None:
+            sid = last_msg["sender_id"]
+            last_msg["sender_display_label"] = (
+                nick_map.get(sid)
+                or last_msg.get("sender_display_name")
+                or last_msg["sender_username"]
+            )
         if r["type"] == "dm":
             other_ids = [uid for uid in member_ids if uid != user_id]
             if other_ids:
@@ -4110,11 +4371,14 @@ def list_user_conversations(user_id: int, online_user_ids: set[int] | None = Non
                         "id": ou["id"],
                         "username": ou["username"],
                         "display_name": ou["display_name"],
+                        "display_label": nick_map.get(ou["id"]) or ou["display_name"] or f"@{ou['username']}",
+                        "nickname": nick_map.get(ou["id"]) or "",
                         "about": ou["about"],
                         "avatar_color": ou["avatar_color"],
                         "avatar_data": ou["avatar_data"],
                         "online": (ou["id"] in online_set) if vis else False,
                         "last_seen_at": ou["last_seen_at"] if vis else None,
+                        "is_blocked_by_me": is_blocked(user_id, ou["id"]),
                     }
 
         out.append(
@@ -4168,26 +4432,33 @@ def get_conversation_messages(
     )
     member_ids = get_conversation_member_ids(conversation_id)
     my_rr = get_user_settings(user_id)["read_receipts"]
+    nick_map = get_contact_nickname_map(user_id)
+    blocked_ids = get_blocked_user_ids(user_id)
     out = []
     for r in rows:
         mid = int(r["id"])
+        sid = int(r["sender_id"])
         tick = None
-        if int(r["sender_id"]) == user_id:
+        if sid == user_id:
             tick = get_message_tick_status(mid, user_id, member_ids, allow_read_ticks=my_rr)
         is_del = r["deleted_at"] is not None
+        uname = r["sender_username"] or "system"
+        dname = r["sender_display_name"] or uname
         out.append(
             {
                 "id": mid,
                 "conversation_id": int(r["conversation_id"]),
-                "sender_id": int(r["sender_id"]),
-                "sender_username": r["sender_username"] or "system",
-                "sender_display_name": r["sender_display_name"] or r["sender_username"] or "system",
+                "sender_id": sid,
+                "sender_username": uname,
+                "sender_display_name": dname,
+                "sender_display_label": nick_map.get(sid) or dname or f"@{uname}",
                 "sender_avatar_color": int(r["sender_avatar_color"] or 0),
                 "sender_avatar_data": r["sender_avatar_data"],
                 "client_msg_id": r["client_msg_id"],
                 "kind": r["kind"],
                 "text": "This message was deleted" if is_del else r["text"],
                 "deleted": is_del,
+                "blocked_sender": sid in blocked_ids,
                 "reply_to_id": r["reply_to_id"],
                 "reply_preview": get_reply_preview(r["reply_to_id"], conversation_id) if r["reply_to_id"] else None,
                 "reactions": get_message_reactions(mid, viewer_id=user_id),
@@ -4225,35 +4496,247 @@ def update_conversation_member_prefs(
 
 
 def search_discoverable_users(query: str, exclude_user_id: int, limit: int = 20) -> list[dict[str, Any]]:
-    """Search active, discoverable users by username or display_name."""
+    """Search active, discoverable users (min 2 chars, prefix match, exact username first, excludes blockers)."""
     q = query.strip()
-    if not q:
-        return _run_query(
-            """
-            SELECT u.id, u.username, u.display_name, u.about, u.avatar_color, u.avatar_data
-            FROM users u
-            LEFT JOIN user_settings s ON s.user_id = u.id
-            WHERE u.is_active = 1 AND u.id != ? AND COALESCE(s.discoverable, 1) = 1
-            ORDER BY u.username_lower ASC
-            LIMIT ?
-            """,
-            (exclude_user_id, limit),
-            fetch="all",
-        )
-    like = f"%{q}%"
-    return _run_query(
+    if len(q) < 2:
+        return []
+    prefix = f"{q}%"
+    exact = q.lower()
+    rows = _run_query(
         """
-        SELECT u.id, u.username, u.display_name, u.about, u.avatar_color, u.avatar_data
+        SELECT u.id, u.username, u.display_name, u.avatar_color, u.avatar_data,
+               (CASE WHEN ct.contact_user_id IS NOT NULL THEN 1 ELSE 0 END) AS is_contact
         FROM users u
         LEFT JOIN user_settings s ON s.user_id = u.id
-        WHERE u.is_active = 1 AND u.id != ? AND COALESCE(s.discoverable, 1) = 1
+        LEFT JOIN contacts ct ON ct.owner_id = ? AND ct.contact_user_id = u.id
+        WHERE u.is_active = 1
+              AND u.id != ?
+              AND COALESCE(s.discoverable, 1) = 1
+              AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.blocker_id = u.id AND b.blocked_id = ?)
               AND (LOWER(u.username) LIKE LOWER(?) OR LOWER(u.display_name) LIKE LOWER(?))
-        ORDER BY u.username_lower ASC
+        ORDER BY (CASE WHEN u.username_lower = ? THEN 0 ELSE 1 END), u.username_lower ASC
         LIMIT ?
         """,
-        (exclude_user_id, like, like, limit),
+        (exclude_user_id, exclude_user_id, exclude_user_id, prefix, prefix, exact, limit),
         fetch="all",
     )
+    for r in rows:
+        r["is_contact"] = bool(r["is_contact"])
+    return rows
+
+
+# --- Phase 14D: Contacts, Nicknames, Blocking & Invite Resolution ---
+
+
+def is_blocked(blocker_id: int, blocked_id: int) -> bool:
+    """Return True if blocker_id has blocked blocked_id."""
+    row = _run_query(
+        "SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = ?",
+        (blocker_id, blocked_id),
+        fetch="one",
+    )
+    return row is not None
+
+
+def get_blocked_user_ids(blocker_id: int) -> set[int]:
+    """Return set of user_ids blocked by blocker_id."""
+    rows = _run_query(
+        "SELECT blocked_id FROM blocks WHERE blocker_id = ?",
+        (blocker_id,),
+        fetch="all",
+    )
+    return {int(r["blocked_id"]) for r in rows}
+
+
+def get_contact_nickname_map(owner_id: int) -> dict[int, str]:
+    """Return {contact_user_id: nickname} for contacts that have a non-empty private nickname."""
+    rows = _run_query(
+        "SELECT contact_user_id, nickname FROM contacts WHERE owner_id = ? AND nickname IS NOT NULL AND nickname != ''",
+        (owner_id,),
+        fetch="all",
+    )
+    return {int(r["contact_user_id"]): str(r["nickname"]) for r in rows}
+
+
+def list_contacts(owner_id: int) -> list[dict[str, Any]]:
+    """Return contacts for owner_id sorted by display_label."""
+    rows = _run_query(
+        """
+        SELECT ct.contact_user_id AS user_id, ct.nickname, ct.created_at,
+               u.username, u.display_name, u.about, u.avatar_color, u.avatar_data
+        FROM contacts ct
+        JOIN users u ON u.id = ct.contact_user_id
+        WHERE ct.owner_id = ? AND u.is_active = 1
+        """,
+        (owner_id,),
+        fetch="all",
+    )
+    out = []
+    for r in rows:
+        nick = r["nickname"] or ""
+        label = nick or r["display_name"] or f"@{r['username']}"
+        out.append(
+            {
+                "user_id": int(r["user_id"]),
+                "username": r["username"],
+                "display_name": r["display_name"],
+                "nickname": nick,
+                "display_label": label,
+                "about": r["about"],
+                "avatar_color": int(r["avatar_color"]),
+                "avatar_data": r["avatar_data"],
+                "created_at": int(r["created_at"]),
+            }
+        )
+    out.sort(key=lambda x: x["display_label"].lower())
+    return out
+
+
+def add_contact(owner_id: int, contact_user_id: int) -> dict[str, Any]:
+    """Add contact_user_id to owner_id's contacts."""
+    if owner_id == contact_user_id:
+        raise ValueError("Cannot add yourself as a contact.")
+    target = get_user_by_id(contact_user_id)
+    if target is None or not target["is_active"]:
+        raise ValueError("User not found.")
+    _run_query(
+        """
+        INSERT INTO contacts (owner_id, contact_user_id, nickname, created_at)
+        VALUES (?, ?, NULL, ?)
+        ON CONFLICT(owner_id, contact_user_id) DO NOTHING
+        """,
+        (owner_id, contact_user_id, int(time.time())),
+    )
+    return {
+        "user_id": target["id"],
+        "username": target["username"],
+        "display_name": target["display_name"],
+        "nickname": "",
+        "display_label": target["display_name"] or f"@{target['username']}",
+    }
+
+
+def update_contact_nickname(owner_id: int, contact_user_id: int, nickname: str) -> dict[str, Any]:
+    """Set or clear (empty string) a private contact nickname (max 30 chars)."""
+    clean = clean_unicode_name(nickname)
+    if len(clean) > 30:
+        raise ValueError("Nickname must be at most 30 characters.")
+    val = clean if clean else None
+    cnt = _run_query(
+        "UPDATE contacts SET nickname = ? WHERE owner_id = ? AND contact_user_id = ?",
+        (val, owner_id, contact_user_id),
+        fetch="rowcount",
+    )
+    if not cnt:
+        raise ValueError("Contact not found.")
+    target = get_user_by_id(contact_user_id)
+    assert target is not None
+    return {
+        "user_id": contact_user_id,
+        "nickname": clean,
+        "display_label": clean or target["display_name"] or f"@{target['username']}",
+    }
+
+
+def remove_contact(owner_id: int, contact_user_id: int) -> bool:
+    """Remove a contact."""
+    cnt = _run_query(
+        "DELETE FROM contacts WHERE owner_id = ? AND contact_user_id = ?",
+        (owner_id, contact_user_id),
+        fetch="rowcount",
+    )
+    return bool(cnt and cnt > 0)
+
+
+def add_block(blocker_id: int, blocked_id: int) -> None:
+    """Block a user (keeps contacts & chat history intact)."""
+    if blocker_id == blocked_id:
+        raise ValueError("Cannot block yourself.")
+    target = get_user_by_id(blocked_id)
+    if target is None:
+        raise ValueError("User not found.")
+    _run_query(
+        """
+        INSERT INTO blocks (blocker_id, blocked_id, created_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(blocker_id, blocked_id) DO NOTHING
+        """,
+        (blocker_id, blocked_id, int(time.time())),
+    )
+
+
+def remove_block(blocker_id: int, blocked_id: int) -> bool:
+    """Unblock a user."""
+    cnt = _run_query(
+        "DELETE FROM blocks WHERE blocker_id = ? AND blocked_id = ?",
+        (blocker_id, blocked_id),
+        fetch="rowcount",
+    )
+    return bool(cnt and cnt > 0)
+
+
+def list_blocks(blocker_id: int) -> list[dict[str, Any]]:
+    """List users blocked by blocker_id."""
+    return _run_query(
+        """
+        SELECT b.blocked_id AS user_id, b.created_at, u.username, u.display_name, u.avatar_color, u.avatar_data
+        FROM blocks b
+        JOIN users u ON u.id = b.blocked_id
+        WHERE b.blocker_id = ?
+        ORDER BY b.created_at DESC
+        """,
+        (blocker_id,),
+        fetch="all",
+    )
+
+
+def _profile_card(row: dict[str, Any], viewer_id: int) -> dict[str, Any]:
+    uid = int(row["id"])
+    nick_map = get_contact_nickname_map(viewer_id)
+    is_ct = _is_in_contacts(viewer_id, uid)
+    return {
+        "id": uid,
+        "username": row["username"],
+        "display_name": row["display_name"],
+        "display_label": nick_map.get(uid) or row["display_name"] or f"@{row['username']}",
+        "about": row["about"],
+        "avatar_color": int(row["avatar_color"]),
+        "avatar_data": row["avatar_data"],
+        "is_contact": is_ct,
+        "is_blocked": is_blocked(viewer_id, uid),
+    }
+
+
+def get_public_profile_by_username(username: str, viewer_id: int) -> dict[str, Any] | None:
+    """Resolve username to public profile card, respecting discoverable and blocks."""
+    row = _run_query(
+        "SELECT * FROM users WHERE username_lower = ? AND is_active = 1",
+        (username.strip().lower(),),
+        fetch="one",
+    )
+    if row is None:
+        return None
+    uid = int(row["id"])
+    if is_blocked(uid, viewer_id):
+        return None
+    if not get_user_settings(uid)["discoverable"] and not _is_in_contacts(viewer_id, uid):
+        return None
+    return _profile_card(row, viewer_id)
+
+
+def resolve_invite_code(code: str, viewer_id: int) -> dict[str, Any] | None:
+    """Resolve a user invite code to a public profile card (never reveals full_name or secrets)."""
+    row = _run_query(
+        "SELECT * FROM users WHERE invite_code = ? AND is_active = 1",
+        (code.strip(),),
+        fetch="one",
+    )
+    if row is None:
+        return None
+    uid = int(row["id"])
+    if is_blocked(uid, viewer_id):
+        return None
+    return _profile_card(row, viewer_id)
 
 
 # --- Phase 14C: Edit, Delete, Reply, Reactions & Message Info ---

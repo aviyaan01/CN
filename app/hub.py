@@ -1514,8 +1514,16 @@ class ChatHub:
             return
 
         payload = self._format_msg_new(saved)
+        conv_row = db._run_query("SELECT type FROM conversations WHERE id = ?", (conv_id,), fetch="one")
+        conv_type = conv_row["type"] if conv_row else "group"
         for m_uid in member_ids:
-            delivered = self.send_to_user(m_uid, payload)
+            if m_uid != uid and conv_type == "dm" and db.is_blocked(m_uid, uid):
+                # Silently do not deliver DM to blocker (sender only ever sees single tick)
+                continue
+            out_p = payload
+            if m_uid != uid and db.is_blocked(m_uid, uid):
+                out_p = {**payload, "blocked_sender": True}
+            delivered = self.send_to_user(m_uid, out_p)
             if m_uid != uid and delivered:
                 db.mark_message_delivered(int(saved["id"]), m_uid)
 
@@ -1572,7 +1580,7 @@ class ChatHub:
             "on": bool(msg.get("on", True)),
         }
         for m_uid in db.get_conversation_member_ids(conv_id):
-            if m_uid != client.user_id:
+            if m_uid != client.user_id and not db._is_blocked_between(client.user_id, m_uid):
                 self.send_to_user(m_uid, ev)
 
     def _handle_msg_edit(self, client: Client, msg: dict[str, Any]) -> None:

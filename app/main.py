@@ -625,13 +625,136 @@ class ReadUpToRequest(BaseModel):
     up_to_id: int
 
 
+_user_search_hits: dict[int, list[float]] = {}
+
+
+class UserIdRequest(BaseModel):
+    user_id: int
+
+
+class NicknameRequest(BaseModel):
+    nickname: str = ""
+
+
+class BlockRequest(BaseModel):
+    user_id: int
+    also_report: bool = False
+
+
 @app.get("/api/users/search")
 def users_search(
     q: str = Query(default=""),
     ctx: dict[str, Any] = Depends(require_user),
 ) -> list[dict[str, Any]]:
-    """Search discoverable active users to start a DM."""
-    return db.search_discoverable_users(q, ctx["user"]["id"])
+    """Search discoverable active users (min 2 chars, rate limited 30/min per user)."""
+    uid = ctx["user"]["id"]
+    now = time.monotonic()
+    with _user_auth_lock:
+        hits = [t for t in _user_search_hits.get(uid, []) if now - t < 60]
+        if len(hits) >= 30:
+            raise HTTPException(status_code=429, detail="Search rate limit exceeded")
+        hits.append(now)
+        _user_search_hits[uid] = hits
+    return db.search_discoverable_users(q, uid)
+
+
+@app.get("/api/users/by-username/{username}")
+def users_by_username(
+    username: str,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Return public profile card for username respecting discoverable and blocks."""
+    card = db.get_public_profile_by_username(username, ctx["user"]["id"])
+    if card is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    return card
+
+
+@app.get("/api/invites/{code}")
+def invites_resolve(
+    code: str,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Resolve an invite code to a public profile card."""
+    card = db.resolve_invite_code(code, ctx["user"]["id"])
+    if card is None:
+        raise HTTPException(status_code=404, detail="Invite link is invalid or expired")
+    return card
+
+
+@app.get("/api/contacts")
+def contacts_list(ctx: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    """List contacts for the current user."""
+    return db.list_contacts(ctx["user"]["id"])
+
+
+@app.post("/api/contacts")
+def contacts_add(body: UserIdRequest, ctx: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    """Add a user to contacts and notify open sessions."""
+    uid = ctx["user"]["id"]
+    try:
+        ct = db.add_contact(uid, body.user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    hub.send_to_user(uid, {"type": "contact_updated", "user_id": body.user_id})
+    return ct
+
+
+@app.patch("/api/contacts/{contact_user_id}")
+def contacts_patch_nickname(
+    contact_user_id: int,
+    body: NicknameRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Edit private contact nickname."""
+    uid = ctx["user"]["id"]
+    try:
+        res = db.update_contact_nickname(uid, contact_user_id, body.nickname)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    hub.send_to_user(uid, {"type": "contact_updated", "user_id": contact_user_id})
+    return res
+
+
+@app.delete("/api/contacts/{contact_user_id}")
+def contacts_delete(contact_user_id: int, ctx: dict[str, Any] = Depends(require_user)) -> dict[str, bool]:
+    """Remove a contact."""
+    uid = ctx["user"]["id"]
+    ok = db.remove_contact(uid, contact_user_id)
+    hub.send_to_user(uid, {"type": "contact_updated", "user_id": contact_user_id})
+    return {"ok": ok}
+
+
+@app.get("/api/blocks")
+def blocks_list(ctx: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    """List users blocked by the current user."""
+    return db.list_blocks(ctx["user"]["id"])
+
+
+@app.post("/api/blocks")
+def blocks_add(body: BlockRequest, ctx: dict[str, Any] = Depends(require_user)) -> dict[str, bool]:
+    """Block a user (optionally also create a moderation report)."""
+    uid = ctx["user"]["id"]
+    try:
+        db.add_block(uid, body.user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if body.also_report:
+        target = db.get_user_by_id(body.user_id)
+        if target is not None:
+            db.add_audit("user", ctx["user"]["username"], "user_report", target=target["username"], detail="Reported during block")
+            hub.emit_admin_event("report_created", reported_nick=target["username"], reporter=ctx["user"]["username"], reason="blocked_and_reported")
+    hub.send_to_user(uid, {"type": "block_updated", "user_id": body.user_id, "blocked": True})
+    return {"ok": True}
+
+
+@app.delete("/api/blocks/{blocked_id}")
+def blocks_remove(blocked_id: int, ctx: dict[str, Any] = Depends(require_user)) -> dict[str, bool]:
+    """Unblock a user."""
+    uid = ctx["user"]["id"]
+    ok = db.remove_block(uid, blocked_id)
+    hub.send_to_user(uid, {"type": "block_updated", "user_id": blocked_id, "blocked": False})
+    return {"ok": ok}
 
 
 @app.post("/api/conversations/dm")
