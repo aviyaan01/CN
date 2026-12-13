@@ -62,3 +62,43 @@ cp .env.example .env
    ```powershell
    python clients/tcp_client.py
    ```
+
+## Deployment (Render / Railway + ngrok TCP Demo)
+
+### 1. Cloud Web Deployment (Render or Railway)
+
+Use a single worker because `ChatHub` and active WebSocket/stats registries live in memory:
+
+```bash
+uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+```
+
+Set these environment variables in your host dashboard (never commit secrets):
+
+- `ADMIN_PASSWORD` — strong admin password (required)
+- `ENABLE_TCP_SERVER=false` — cloud HTTP hosts only expose the web `$PORT`
+- `DB_PATH=netchat.db`
+- `KEYS_DIR=keys`
+
+`PORT` is injected by the platform and automatically overrides `WEB_PORT`. On first boot, the app auto-creates `keys/server_private.pem` if missing, and the browser automatically uses `wss://` over `https://` with `location.host`.
+
+> **Free Plan Warnings:**
+> - Free instances sleep after inactivity. **Wake the server 5 minutes before your demo** by opening `https://<your-app-url>/health` (should return `{"status":"ok"}`).
+> - Free-tier disks are ephemeral and wiped on redeploy, so SQLite (`bans` and `messages`) resets and a new RSA keypair is generated automatically.
+
+### 2. Raw TCP Demo Over the Internet (Laptop + ngrok)
+
+To demonstrate the raw TCP socket server (`:55555`) alongside the browser UI across networks:
+
+1. Start the full server locally on your laptop (with `ENABLE_TCP_SERVER=true`):
+   ```powershell
+   uvicorn app.main:app --host 0.0.0.0 --port 8000
+   ```
+2. Expose TCP port `55555` using ngrok:
+   ```powershell
+   ngrok tcp 55555
+   ```
+3. Note the forwarding address ngrok prints (for example `0.tcp.ap.ngrok.io:12345`), then connect from any terminal client:
+   ```powershell
+   python clients/tcp_client.py 0.tcp.ap.ngrok.io 12345
+   ```
