@@ -254,3 +254,57 @@ Open `/admin` to access the role-based administration and moderation console (pr
 | `require_encryption` | `true` / `false` | Requires AES-GCM encryption for non-admin chat |
 | `welcome_message` | `0–200` chars (string) | System welcome message sent on join |
 | `heartbeat_timeout` | `10–120` (int, sec) | Disconnect idle clients after N seconds |
+| `auto_join_lobby` | `true` / `false` | Automatically add new accounts to Lobby |
+| `edit_window_minutes` | `1–2880` (int, min) | Window after send during which a user can edit (default `15`) |
+| `delete_for_everyone_window_minutes` | `1–2880` (int, min) | Window after send for delete-for-everyone (default `60`) |
+| `max_group_members` | `2–500` (int) | Maximum members per group (default `50`) |
+
+## Accounts & Messaging System (Phase 14)
+
+### Account System Overview
+- **Passwords:** Hashed with `argon2-cffi` (salted `hashlib.scrypt` fallback). Rules: 8–72 chars, cannot match username, common passwords rejected.
+- **Sessions & Tokens:** `POST /api/auth/register` and `POST /api/auth/login` issue 32-byte URL-safe tokens (`Authorization: Bearer <token>`), stored only as SHA-256 hashes in `sessions` (30-day TTL). Multiple concurrent tabs/devices are keyed by `user_id`.
+- **Admin Bootstrap:** Set `ADMIN_USERNAME` and `ADMIN_BOOTSTRAP=true` in `.env` to grant `admin` role when that username registers.
+- **Migration Note:** In development, any legacy room-based `messages` table is automatically dropped on startup and replaced by `conversations`, `conversation_members`, `messages`, `message_receipts`, `contacts`, and `blocks` with a default **Lobby** group.
+
+### Protocol Additions (Phase 14)
+
+| Type | Direction | Purpose |
+|------|-----------|---------|
+| `login` | Client -> Server | TCP login (`username`, AES-encrypted `password`, `enc: true`) |
+| `auth` | Client -> Server | WebSocket/TCP first-message token auth (`{"type":"auth","token":"..."}`) |
+| `ready` | Server -> Client | Auth succeeded; returns public `user` object |
+| `msg_send` | Client -> Server | Send message (`conversation_id`, `client_msg_id`, `text`, optional `reply_to`) |
+| `msg_new` | Server -> Client | Deliver new or offline-queued message to conversation members |
+| `msg_ack` | Server -> Client | Idempotent acknowledgement (`client_msg_id`, `id`, `ts`, `status`) |
+| `receipt` | Both | `delivered` / `read` receipt updates |
+| `presence` | Server -> Client | Online/offline + `last_seen` updates |
+| `typing` | Both | Throttled (1/2s) typing indicator per conversation |
+| `msg_edit` / `msg_edited` | Both | Edit text message within `edit_window_minutes` |
+| `msg_delete` / `msg_deleted` | Both | Delete for me (`scope:"me"`) or everyone (`scope:"all"`) |
+| `msg_react` / `reaction_update` | Both | Toggle one of 6 allowed emoji reactions (`👍 ❤️ 😂 😮 😢 🙏`) |
+
+### Delivery Tick Rules
+
+| Status | Icon | DM Rule | Group Rule |
+|--------|------|---------|------------|
+| `sent` | Single grey tick | Saved in DB; recipient offline (or blocked sender) | Saved in DB; not all members received yet |
+| `delivered` | Double grey ticks | Recipient has an active session that received `msg_new` | Every current member (except sender) received `msg_new` |
+| `read` | Double blue ticks | Recipient read up to `id` and both sides have `read_receipts` on | Every member read up to `id` (respecting `read_receipts`) |
+
+### Privacy Rules
+- **Discovery:** Users with `discoverable = false` are excluded from `/api/users/search` and can only be added via invite link/QR (`#/invite/CODE`).
+- **Messaging:** `who_can_message = "contacts"` restricts new DMs to users in the recipient's contacts.
+- **Mutual Last Seen:** Hiding `last_seen_visibility = "nobody"` also hides others' online/last-seen status from you.
+- **Blocking:** Blocked users cannot start DMs; messages sent in existing DMs are silently kept at a single `sent` tick; group messages from blocked users collapse to `"Blocked user message, tap to show"`.
+- **Private Nicknames:** Contact nicknames are stored per owner and never sent to the contact.
+
+### Updated Networking Demo Story
+1. Connect a terminal TCP client (`python clients/tcp_client.py`): it receives `hello` (RSA-2048 public key), sends `key` (RSA-OAEP wrapped AES-256 key), and sends `login` with the password **AES-GCM encrypted** (`enc: true`).
+2. Send a message from Browser A while Browser B is offline: Browser A sees a **single grey tick (`sent`)**.
+3. Log in Browser B: the server pushes the queued message in batches of 200, writes `delivered_at`, and Browser A's tick **upgrades live to double grey ticks (`delivered`)**, then **blue ticks (`read`)** when Browser B opens the chat.
+
+### Phase 14 Screenshots (Placeholders)
+- `docs/screenshots/auth-and-shell.png` — Auth card & 3-pane WhatsApp-style chat shell
+- `docs/screenshots/ticks-and-actions.png` — Delivery ticks, replies, reactions & edit/delete dialog
+- `docs/screenshots/qr-and-groups.png` — Invite QR modal, scanner & 3-step Create Group wizard
