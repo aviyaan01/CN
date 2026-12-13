@@ -37,6 +37,7 @@ WEB_PORT: int = _get_int("PORT", _get_int("WEB_PORT", 8000))
 TCP_PORT: int = _get_int("TCP_PORT", 55555)
 BACKLOG: int = _get_int("BACKLOG", 5)
 ENABLE_TCP_SERVER: bool = _get_bool("ENABLE_TCP_SERVER", True)
+ENABLE_NETWORK_TOOLS: bool = _get_bool("ENABLE_NETWORK_TOOLS", True)
 
 # Admin authentication secret (never hardcode a fallback)
 ADMIN_PASSWORD: str = os.getenv("ADMIN_PASSWORD", "").strip()
