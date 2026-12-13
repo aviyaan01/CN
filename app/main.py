@@ -831,6 +831,187 @@ def message_delivery_info(
     return info
 
 
+class GroupCreateRequest(BaseModel):
+    name: str
+    description: str = ""
+    member_ids: list[int] = []
+    avatar_color: int = 0
+
+
+class GroupMembersRequest(BaseModel):
+    user_ids: list[int]
+
+
+@app.post("/api/groups")
+def groups_create(
+    body: GroupCreateRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Create a new group conversation."""
+    uid = ctx["user"]["id"]
+    try:
+        res = db.create_group_conversation(
+            uid,
+            body.name,
+            body.description,
+            body.member_ids,
+            avatar_color=body.avatar_color,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    gid = res["group"]["id"]
+    hub.broadcast_to_conv(gid, {"type": "conversation_updated", "conversation_id": gid})
+    return res
+
+
+@app.get("/api/groups/{group_id}")
+def groups_get(
+    group_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Return group metadata and members (404 if not a member)."""
+    grp = db.get_group_details(group_id, ctx["user"]["id"], online_user_ids=hub.online_user_ids())
+    if grp is None:
+        raise HTTPException(status_code=404, detail="Group not found")
+    return grp
+
+
+@app.patch("/api/groups/{group_id}")
+def groups_patch(
+    group_id: int,
+    body: dict[str, Any],
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Update group name, description, avatar_color, or admin toggles."""
+    uid = ctx["user"]["id"]
+    if not db.is_conversation_member(group_id, uid):
+        raise HTTPException(status_code=404, detail="Group not found")
+    try:
+        grp, _ = db.update_group_info(group_id, uid, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=403 if "Only group admins" in str(exc) else 400, detail=str(exc)) from exc
+    hub.broadcast_to_conv(group_id, {"type": "conversation_updated", "conversation_id": group_id})
+    return grp
+
+
+@app.post("/api/groups/{group_id}/members")
+def groups_add_members(
+    group_id: int,
+    body: GroupMembersRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Add members to a group (group admins only)."""
+    uid = ctx["user"]["id"]
+    if not db.is_conversation_member(group_id, uid):
+        raise HTTPException(status_code=404, detail="Group not found")
+    try:
+        added, skipped, _ = db.add_group_members(group_id, uid, body.user_ids)
+    except ValueError as exc:
+        raise HTTPException(status_code=403 if "Only group admins" in str(exc) else 400, detail=str(exc)) from exc
+    hub.broadcast_to_conv(group_id, {"type": "member_added", "conversation_id": group_id, "user_ids": added})
+    return {"added": added, "skipped": skipped}
+
+
+@app.delete("/api/groups/{group_id}/members/{target_user_id}")
+def groups_remove_member(
+    group_id: int,
+    target_user_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Remove a member (admin) or leave group (self)."""
+    uid = ctx["user"]["id"]
+    if not db.is_conversation_member(group_id, uid):
+        raise HTTPException(status_code=404, detail="Group not found")
+    try:
+        _, promoted_id = db.remove_group_member(group_id, uid, target_user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=403 if "Only group admins" in str(exc) else 400, detail=str(exc)) from exc
+    ev = {"type": "member_removed", "conversation_id": group_id, "user_id": target_user_id, "promoted_id": promoted_id}
+    hub.broadcast_to_conv(group_id, ev)
+    hub.send_to_user(target_user_id, ev)
+    return {"ok": True, "promoted_id": promoted_id}
+
+
+@app.post("/api/groups/{group_id}/promote")
+def groups_promote(
+    group_id: int,
+    body: UserIdRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, bool]:
+    """Promote a member to group admin."""
+    uid = ctx["user"]["id"]
+    if not db.is_conversation_member(group_id, uid):
+        raise HTTPException(status_code=404, detail="Group not found")
+    try:
+        db.set_group_member_role(group_id, uid, body.user_id, "admin")
+    except ValueError as exc:
+        raise HTTPException(status_code=403 if "Only group admins" in str(exc) else 400, detail=str(exc)) from exc
+    hub.broadcast_to_conv(group_id, {"type": "conversation_updated", "conversation_id": group_id})
+    return {"ok": True}
+
+
+@app.post("/api/groups/{group_id}/demote")
+def groups_demote(
+    group_id: int,
+    body: UserIdRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, bool]:
+    """Demote a group admin to member."""
+    uid = ctx["user"]["id"]
+    if not db.is_conversation_member(group_id, uid):
+        raise HTTPException(status_code=404, detail="Group not found")
+    try:
+        db.set_group_member_role(group_id, uid, body.user_id, "member")
+    except ValueError as exc:
+        raise HTTPException(status_code=403 if "Only group admins" in str(exc) else 400, detail=str(exc)) from exc
+    hub.broadcast_to_conv(group_id, {"type": "conversation_updated", "conversation_id": group_id})
+    return {"ok": True}
+
+
+@app.post("/api/groups/{group_id}/invite/regenerate")
+def groups_regen_invite(
+    group_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, str]:
+    """Regenerate group invite code (group admins only)."""
+    uid = ctx["user"]["id"]
+    if not db.is_conversation_member(group_id, uid):
+        raise HTTPException(status_code=404, detail="Group not found")
+    try:
+        code = db.regenerate_group_invite(group_id, uid)
+    except ValueError as exc:
+        raise HTTPException(status_code=403 if "Only group admins" in str(exc) else 400, detail=str(exc)) from exc
+    return {"invite_code": code}
+
+
+@app.get("/api/group-invites/{code}")
+def group_invites_preview(
+    code: str,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Preview group name and member count from an invite code."""
+    prev = db.get_group_by_invite(code)
+    if prev is None:
+        raise HTTPException(status_code=404, detail="Group invite link is invalid")
+    return prev
+
+
+@app.post("/api/group-invites/{code}/join")
+def group_invites_join(
+    code: str,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Join a group using an invite code."""
+    uid = ctx["user"]["id"]
+    try:
+        grp, newly = db.join_group_by_invite(code, uid)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if newly:
+        hub.broadcast_to_conv(grp["id"], {"type": "member_added", "conversation_id": grp["id"], "user_ids": [uid]})
+    return grp
+
+
 
 @app.get("/api/nettools/interfaces")
 def nettools_interfaces(authorization: str | None = Header(default=None)) -> dict[str, Any]:

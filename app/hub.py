@@ -1299,6 +1299,11 @@ class ChatHub:
             self._send_safe(t, message_dict)
         return len(targets) > 0
 
+    def broadcast_to_conv(self, conversation_id: int, message_dict: dict[str, Any]) -> None:
+        """Send message_dict to every online member of conversation_id."""
+        for m_uid in db.get_conversation_member_ids(conversation_id):
+            self.send_to_user(m_uid, message_dict)
+
     def _broadcast_presence(self, user_id: int, online: bool, last_seen: int | None) -> None:
         """Push presence event to shared-conversation users who are allowed to see it."""
         peer_ids = db.get_shared_conversation_user_ids(user_id)
@@ -1480,6 +1485,16 @@ class ChatHub:
             self._send_safe(client, {"type": "error", "text": "Server is currently in global read-only mode."})
             return
 
+        conv_info = db.get_conversation_for_user(conv_id, uid)
+        if conv_info and conv_info["type"] == "group":
+            if conv_info.get("announce_only") and conv_info.get("my_role") != "admin" and not client.is_admin:
+                self._send_safe(client, {"type": "error", "text": "Only group admins can send messages in this group."})
+                return
+            rmeta = db.get_room_meta(conv_info.get("name", ""))
+            if rmeta and rmeta["read_only"] and not client.is_admin:
+                self._send_safe(client, {"type": "error", "text": f"Group '{conv_info['name']}' is read-only."})
+                return
+
         allowed, text = self._apply_word_filter(client, text)
         if not allowed:
             return
@@ -1619,6 +1634,16 @@ class ChatHub:
         if settings["global_read_only"] and not client.is_admin:
             self._send_safe(client, {"type": "error", "text": "Server is currently in global read-only mode."})
             return
+
+        conv_info = db.get_conversation_for_user(conv_id, uid)
+        if conv_info and conv_info["type"] == "group":
+            if conv_info.get("announce_only") and conv_info.get("my_role") != "admin" and not client.is_admin:
+                self._send_safe(client, {"type": "error", "text": "Only group admins can send messages in this group."})
+                return
+            rmeta = db.get_room_meta(conv_info.get("name", ""))
+            if rmeta and rmeta["read_only"] and not client.is_admin:
+                self._send_safe(client, {"type": "error", "text": f"Group '{conv_info['name']}' is read-only."})
+                return
 
         allowed, text = self._apply_word_filter(client, text)
         if not allowed:

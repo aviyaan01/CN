@@ -331,6 +331,8 @@ def init_db() -> None:
     _ensure_column("bans", "reason", "TEXT NOT NULL DEFAULT ''")
     _ensure_column("bans", "expires_at", int_type)
     _ensure_column("bans", "banned_by_role", "TEXT NOT NULL DEFAULT 'admin'")
+    _ensure_column("conversations", "announce_only", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column("conversations", "admins_edit_only", "INTEGER NOT NULL DEFAULT 1")
     _run_query("CREATE INDEX IF NOT EXISTS idx_messages_conv_id ON messages (conversation_id, id)")
 
     _run_query(
@@ -963,6 +965,7 @@ _SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
     "auto_join_lobby": {"type": "bool", "default": True},
     "edit_window_minutes": {"type": "int", "min": 1, "max": 2880, "default": 15},
     "delete_for_everyone_window_minutes": {"type": "int", "min": 1, "max": 2880, "default": 60},
+    "max_group_members": {"type": "int", "min": 2, "max": 500, "default": 50},
 }
 
 _settings_lock = threading.Lock()
@@ -2274,6 +2277,9 @@ def list_user_conversations(user_id: int, online_user_ids: set[int] | None = Non
                 "last_message": last_msg,
                 "other_user": other_user,
                 "member_count": len(member_ids),
+                "my_role": r["my_role"],
+                "announce_only": bool(r.get("announce_only")),
+                "admins_edit_only": bool(r.get("admins_edit_only", 1)),
             }
         )
     return out
@@ -2817,6 +2823,382 @@ def get_message_delivery_info(message_id: int, requester_id: int) -> dict[str, A
         "read_at": read_at,
         "members": member_list,
     }
+
+
+# --- Phase 14E: Groups ---
+
+
+def _can_invite_user(actor_id: int, target_id: int) -> bool:
+    if actor_id == target_id:
+        return False
+    target = get_user_by_id(target_id)
+    if target is None or not target["is_active"]:
+        return False
+    if _is_blocked_between(actor_id, target_id):
+        return False
+    t_set = get_user_settings(target_id)
+    if t_set["who_can_message"] == "contacts" and not _is_in_contacts(target_id, actor_id):
+        return False
+    return True
+
+
+def create_group_conversation(
+    creator_id: int,
+    name: str,
+    description: str = "",
+    member_ids: list[int] | None = None,
+    avatar_color: int = 0,
+) -> dict[str, Any]:
+    """Create a group conversation, add eligible members, and save creation system message."""
+    clean_name = clean_unicode_name(name)
+    if len(clean_name) < 1 or len(clean_name) > 40:
+        raise ValueError("Group name must be 1 to 40 characters.")
+    clean_desc = clean_unicode_name(description)[:200]
+    color = max(0, min(9, int(avatar_color or 0)))
+    max_members = int(get_setting("max_group_members"))
+
+    now = int(time.time())
+    inv = _gen_invite_code()
+    if _use_postgres():
+        r = _run_query(
+            """
+            INSERT INTO conversations (type, name, description, avatar_color, created_by, created_at, invite_code, announce_only, admins_edit_only)
+            VALUES ('group', ?, ?, ?, ?, ?, ?, 0, 1)
+            RETURNING id
+            """,
+            (clean_name, clean_desc, color, creator_id, now, inv),
+            fetch="one",
+        )
+        gid = int(r["id"])
+    else:
+        gid = int(
+            _run_query(
+                """
+                INSERT INTO conversations (type, name, description, avatar_color, created_by, created_at, invite_code, announce_only, admins_edit_only)
+                VALUES ('group', ?, ?, ?, ?, ?, ?, 0, 1)
+                """,
+                (clean_name, clean_desc, color, creator_id, now, inv),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+
+    add_conversation_member(gid, creator_id, role="admin")
+    added = [creator_id]
+    skipped: list[int] = []
+    for mid in member_ids or []:
+        if mid == creator_id or mid in added:
+            continue
+        if len(added) >= max_members or not _can_invite_user(creator_id, int(mid)):
+            skipped.append(int(mid))
+            continue
+        add_conversation_member(gid, int(mid), role="member")
+        added.append(int(mid))
+
+    creator = get_user_by_id(creator_id)
+    cname = creator["display_name"] if creator else "Someone"
+    save_conv_message(
+        gid,
+        creator_id,
+        f"sys-create-{gid}-{now}",
+        f"{cname} created the group",
+        kind="system",
+        ts=now,
+    )
+    ensure_room_meta(clean_name, creator["username"] if creator else "system")
+    return {"group": get_group_details(gid, creator_id), "added": added, "skipped": skipped}
+
+
+def get_group_details(
+    group_id: int, viewer_id: int, online_user_ids: set[int] | None = None
+) -> dict[str, Any] | None:
+    """Return group metadata and member list if viewer_id is a member."""
+    conv = get_conversation_for_user(group_id, viewer_id)
+    if conv is None or conv["type"] != "group":
+        return None
+    online_set = online_user_ids or set()
+    nick_map = get_contact_nickname_map(viewer_id)
+    rows = _run_query(
+        """
+        SELECT cm.user_id, cm.role, cm.joined_at, u.username, u.display_name, u.avatar_color, u.avatar_data
+        FROM conversation_members cm
+        JOIN users u ON u.id = cm.user_id
+        WHERE cm.conversation_id = ? AND u.is_active = 1
+        ORDER BY (CASE WHEN cm.role = 'admin' THEN 0 ELSE 1 END), cm.joined_at ASC
+        """,
+        (group_id,),
+        fetch="all",
+    )
+    members = []
+    for r in rows:
+        uid = int(r["user_id"])
+        vis = can_see_presence(viewer_id, uid)
+        members.append(
+            {
+                "user_id": uid,
+                "username": r["username"],
+                "display_name": r["display_name"],
+                "display_label": nick_map.get(uid) or r["display_name"] or f"@{r['username']}",
+                "role": r["role"],
+                "avatar_color": int(r["avatar_color"]),
+                "avatar_data": r["avatar_data"],
+                "online": (uid in online_set) if vis else False,
+            }
+        )
+    return {
+        "id": int(conv["id"]),
+        "type": "group",
+        "name": conv["name"],
+        "description": conv["description"],
+        "avatar_color": int(conv["avatar_color"]),
+        "invite_code": conv["invite_code"],
+        "my_role": conv["my_role"],
+        "announce_only": bool(conv.get("announce_only")),
+        "admins_edit_only": bool(conv.get("admins_edit_only", 1)),
+        "members": members,
+    }
+
+
+def update_group_info(group_id: int, actor_id: int, updates: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """Update group name, description, avatar_color, announce_only, admins_edit_only."""
+    conv = get_conversation_for_user(group_id, actor_id)
+    if conv is None or conv["type"] != "group":
+        raise ValueError("Group not found")
+    is_g_admin = conv["my_role"] == "admin"
+    admins_edit_only = bool(conv.get("admins_edit_only", 1))
+    if admins_edit_only and not is_g_admin:
+        raise ValueError("Only group admins can edit group info.")
+
+    new_name = conv["name"]
+    new_desc = conv["description"]
+    new_color = int(conv["avatar_color"])
+    new_ann = 1 if bool(conv.get("announce_only")) else 0
+    new_aeo = 1 if admins_edit_only else 0
+    sys_text = None
+
+    if "name" in updates and updates["name"] is not None:
+        clean = clean_unicode_name(updates["name"])
+        if len(clean) < 1 or len(clean) > 40:
+            raise ValueError("Group name must be 1 to 40 characters.")
+        if clean != new_name:
+            new_name = clean
+            actor = get_user_by_id(actor_id)
+            aname = actor["display_name"] if actor else "Someone"
+            sys_text = f"{aname} changed the group name to {new_name}"
+    if "description" in updates and updates["description"] is not None:
+        new_desc = clean_unicode_name(updates["description"])[:200]
+    if "avatar_color" in updates and updates["avatar_color"] is not None:
+        new_color = max(0, min(9, int(updates["avatar_color"])))
+    if "announce_only" in updates and updates["announce_only"] is not None:
+        if not is_g_admin:
+            raise ValueError("Only group admins can change announcement mode.")
+        new_ann = 1 if bool(updates["announce_only"]) else 0
+    if "admins_edit_only" in updates and updates["admins_edit_only"] is not None:
+        if not is_g_admin:
+            raise ValueError("Only group admins can change edit permissions.")
+        new_aeo = 1 if bool(updates["admins_edit_only"]) else 0
+
+    _run_query(
+        """
+        UPDATE conversations
+        SET name = ?, description = ?, avatar_color = ?, announce_only = ?, admins_edit_only = ?
+        WHERE id = ?
+        """,
+        (new_name, new_desc, new_color, new_ann, new_aeo, group_id),
+    )
+    if sys_text:
+        save_conv_message(
+            group_id,
+            actor_id,
+            f"sys-rename-{group_id}-{int(time.time())}-{secrets.token_hex(3)}",
+            sys_text,
+            kind="system",
+        )
+    return get_group_details(group_id, actor_id) or {}, sys_text
+
+
+def add_group_members(group_id: int, actor_id: int, user_ids: list[int]) -> tuple[list[int], list[int], list[str]]:
+    """Add members to a group (group admins only). Returns (added_ids, skipped_ids, sys_texts)."""
+    conv = get_conversation_for_user(group_id, actor_id)
+    if conv is None or conv["type"] != "group":
+        raise ValueError("Group not found")
+    if conv["my_role"] != "admin":
+        raise ValueError("Only group admins can add members.")
+
+    max_members = int(get_setting("max_group_members"))
+    current = set(get_conversation_member_ids(group_id))
+    actor = get_user_by_id(actor_id)
+    aname = actor["display_name"] if actor else "Someone"
+
+    added: list[int] = []
+    skipped: list[int] = []
+    sys_texts: list[str] = []
+    for raw_uid in user_ids:
+        uid = int(raw_uid)
+        if uid in current:
+            continue
+        if len(current) + len(added) >= max_members or not _can_invite_user(actor_id, uid):
+            skipped.append(uid)
+            continue
+        add_conversation_member(group_id, uid, role="member")
+        added.append(uid)
+        tu = get_user_by_id(uid)
+        tname = tu["display_name"] if tu else "someone"
+        st = f"{aname} added {tname}"
+        sys_texts.append(st)
+        save_conv_message(
+            group_id,
+            actor_id,
+            f"sys-add-{group_id}-{uid}-{int(time.time())}-{secrets.token_hex(2)}",
+            st,
+            kind="system",
+        )
+    return added, skipped, sys_texts
+
+
+def remove_group_member(group_id: int, actor_id: int, target_user_id: int) -> tuple[str, int | None]:
+    """Remove a member or leave a group. Auto-promotes longest member if last admin leaves."""
+    conv = get_conversation_for_user(group_id, actor_id)
+    if conv is None or conv["type"] != "group":
+        raise ValueError("Group not found")
+    if actor_id != target_user_id and conv["my_role"] != "admin":
+        raise ValueError("Only group admins can remove other members.")
+    if not is_conversation_member(group_id, target_user_id):
+        raise ValueError("User is not a member of this group.")
+
+    _run_query(
+        "DELETE FROM conversation_members WHERE conversation_id = ? AND user_id = ?",
+        (group_id, target_user_id),
+    )
+
+    promoted_id: int | None = None
+    remaining_admins = _run_query(
+        "SELECT user_id FROM conversation_members WHERE conversation_id = ? AND role = 'admin'",
+        (group_id,),
+        fetch="all",
+    )
+    if not remaining_admins:
+        oldest = _run_query(
+            "SELECT user_id FROM conversation_members WHERE conversation_id = ? ORDER BY joined_at ASC LIMIT 1",
+            (group_id,),
+            fetch="one",
+        )
+        if oldest is not None:
+            promoted_id = int(oldest["user_id"])
+            _run_query(
+                "UPDATE conversation_members SET role = 'admin' WHERE conversation_id = ? AND user_id = ?",
+                (group_id, promoted_id),
+            )
+
+    target_u = get_user_by_id(target_user_id)
+    tname = target_u["display_name"] if target_u else "Someone"
+    if actor_id == target_user_id:
+        sys_text = f"{tname} left"
+    else:
+        actor_u = get_user_by_id(actor_id)
+        aname = actor_u["display_name"] if actor_u else "Admin"
+        sys_text = f"{aname} removed {tname}"
+    save_conv_message(
+        group_id,
+        actor_id,
+        f"sys-rem-{group_id}-{target_user_id}-{int(time.time())}-{secrets.token_hex(2)}",
+        sys_text,
+        kind="system",
+    )
+    return sys_text, promoted_id
+
+
+def set_group_member_role(group_id: int, actor_id: int, target_user_id: int, role: str) -> None:
+    """Promote or demote a group member (group admins only; keeps at least one admin)."""
+    conv = get_conversation_for_user(group_id, actor_id)
+    if conv is None or conv["type"] != "group":
+        raise ValueError("Group not found")
+    if conv["my_role"] != "admin":
+        raise ValueError("Only group admins can change member roles.")
+    if not is_conversation_member(group_id, target_user_id):
+        raise ValueError("User is not a member of this group.")
+    if role not in {"admin", "member"}:
+        raise ValueError("Invalid role.")
+    if role == "member":
+        admins = _run_query(
+            "SELECT user_id FROM conversation_members WHERE conversation_id = ? AND role = 'admin'",
+            (group_id,),
+            fetch="all",
+        )
+        if len(admins) <= 1 and any(int(a["user_id"]) == target_user_id for a in admins):
+            raise ValueError("Group must keep at least one admin.")
+    _run_query(
+        "UPDATE conversation_members SET role = ? WHERE conversation_id = ? AND user_id = ?",
+        (role, group_id, target_user_id),
+    )
+
+
+def regenerate_group_invite(group_id: int, actor_id: int) -> str:
+    """Regenerate invite_code for a group (group admins only)."""
+    conv = get_conversation_for_user(group_id, actor_id)
+    if conv is None or conv["type"] != "group":
+        raise ValueError("Group not found")
+    if conv["my_role"] != "admin":
+        raise ValueError("Only group admins can regenerate the invite link.")
+    code = _gen_invite_code()
+    _run_query("UPDATE conversations SET invite_code = ? WHERE id = ?", (code, group_id))
+    return code
+
+
+def get_group_by_invite(code: str) -> dict[str, Any] | None:
+    """Return public group preview for an invite code."""
+    row = _run_query(
+        "SELECT id, name, description, avatar_color, invite_code FROM conversations WHERE type = 'group' AND invite_code = ?",
+        (code.strip(),),
+        fetch="one",
+    )
+    if row is None:
+        return None
+    members = get_conversation_member_ids(int(row["id"]))
+    return {
+        "id": int(row["id"]),
+        "name": row["name"],
+        "description": row["description"],
+        "avatar_color": int(row["avatar_color"]),
+        "invite_code": row["invite_code"],
+        "member_count": len(members),
+    }
+
+
+def join_group_by_invite(code: str, user_id: int) -> tuple[dict[str, Any], bool]:
+    """Join a group via invite code. Returns (group_details, newly_joined)."""
+    row = _run_query(
+        "SELECT id, name FROM conversations WHERE type = 'group' AND invite_code = ?",
+        (code.strip(),),
+        fetch="one",
+    )
+    if row is None:
+        raise ValueError("Invalid group invite link.")
+    gid = int(row["id"])
+    if is_conversation_member(gid, user_id):
+        return get_group_details(gid, user_id) or {}, False
+
+    meta = get_room_meta(row["name"])
+    if meta and meta["locked"]:
+        raise ValueError("This group is locked by site admin.")
+    max_members = int(get_setting("max_group_members"))
+    if meta and meta["max_users"] > 0:
+        max_members = min(max_members, int(meta["max_users"]))
+    members = get_conversation_member_ids(gid)
+    if len(members) >= max_members:
+        raise ValueError("This group is full.")
+
+    add_conversation_member(gid, user_id, role="member")
+    u = get_user_by_id(user_id)
+    uname = u["display_name"] if u else "Someone"
+    save_conv_message(
+        gid,
+        user_id,
+        f"sys-join-{gid}-{user_id}-{int(time.time())}-{secrets.token_hex(2)}",
+        f"{uname} joined via invite link",
+        kind="system",
+    )
+    return get_group_details(gid, user_id) or {}, True
 
 
 def create_report(message_id: int, reporter: str, reason: str) -> dict[str, Any]:
@@ -3086,6 +3468,7 @@ _SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
     "auto_join_lobby": {"type": "bool", "default": True},
     "edit_window_minutes": {"type": "int", "min": 1, "max": 2880, "default": 15},
     "delete_for_everyone_window_minutes": {"type": "int", "min": 1, "max": 2880, "default": 60},
+    "max_group_members": {"type": "int", "min": 2, "max": 500, "default": 50},
 }
 
 _settings_lock = threading.Lock()
@@ -4397,6 +4780,9 @@ def list_user_conversations(user_id: int, online_user_ids: set[int] | None = Non
                 "last_message": last_msg,
                 "other_user": other_user,
                 "member_count": len(member_ids),
+                "my_role": r["my_role"],
+                "announce_only": bool(r.get("announce_only")),
+                "admins_edit_only": bool(r.get("admins_edit_only", 1)),
             }
         )
     return out
@@ -4940,3 +5326,379 @@ def get_message_delivery_info(message_id: int, requester_id: int) -> dict[str, A
         "read_at": read_at,
         "members": member_list,
     }
+
+
+# --- Phase 14E: Groups ---
+
+
+def _can_invite_user(actor_id: int, target_id: int) -> bool:
+    if actor_id == target_id:
+        return False
+    target = get_user_by_id(target_id)
+    if target is None or not target["is_active"]:
+        return False
+    if _is_blocked_between(actor_id, target_id):
+        return False
+    t_set = get_user_settings(target_id)
+    if t_set["who_can_message"] == "contacts" and not _is_in_contacts(target_id, actor_id):
+        return False
+    return True
+
+
+def create_group_conversation(
+    creator_id: int,
+    name: str,
+    description: str = "",
+    member_ids: list[int] | None = None,
+    avatar_color: int = 0,
+) -> dict[str, Any]:
+    """Create a group conversation, add eligible members, and save creation system message."""
+    clean_name = clean_unicode_name(name)
+    if len(clean_name) < 1 or len(clean_name) > 40:
+        raise ValueError("Group name must be 1 to 40 characters.")
+    clean_desc = clean_unicode_name(description)[:200]
+    color = max(0, min(9, int(avatar_color or 0)))
+    max_members = int(get_setting("max_group_members"))
+
+    now = int(time.time())
+    inv = _gen_invite_code()
+    if _use_postgres():
+        r = _run_query(
+            """
+            INSERT INTO conversations (type, name, description, avatar_color, created_by, created_at, invite_code, announce_only, admins_edit_only)
+            VALUES ('group', ?, ?, ?, ?, ?, ?, 0, 1)
+            RETURNING id
+            """,
+            (clean_name, clean_desc, color, creator_id, now, inv),
+            fetch="one",
+        )
+        gid = int(r["id"])
+    else:
+        gid = int(
+            _run_query(
+                """
+                INSERT INTO conversations (type, name, description, avatar_color, created_by, created_at, invite_code, announce_only, admins_edit_only)
+                VALUES ('group', ?, ?, ?, ?, ?, ?, 0, 1)
+                """,
+                (clean_name, clean_desc, color, creator_id, now, inv),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+
+    add_conversation_member(gid, creator_id, role="admin")
+    added = [creator_id]
+    skipped: list[int] = []
+    for mid in member_ids or []:
+        if mid == creator_id or mid in added:
+            continue
+        if len(added) >= max_members or not _can_invite_user(creator_id, int(mid)):
+            skipped.append(int(mid))
+            continue
+        add_conversation_member(gid, int(mid), role="member")
+        added.append(int(mid))
+
+    creator = get_user_by_id(creator_id)
+    cname = creator["display_name"] if creator else "Someone"
+    save_conv_message(
+        gid,
+        creator_id,
+        f"sys-create-{gid}-{now}",
+        f"{cname} created the group",
+        kind="system",
+        ts=now,
+    )
+    ensure_room_meta(clean_name, creator["username"] if creator else "system")
+    return {"group": get_group_details(gid, creator_id), "added": added, "skipped": skipped}
+
+
+def get_group_details(
+    group_id: int, viewer_id: int, online_user_ids: set[int] | None = None
+) -> dict[str, Any] | None:
+    """Return group metadata and member list if viewer_id is a member."""
+    conv = get_conversation_for_user(group_id, viewer_id)
+    if conv is None or conv["type"] != "group":
+        return None
+    online_set = online_user_ids or set()
+    nick_map = get_contact_nickname_map(viewer_id)
+    rows = _run_query(
+        """
+        SELECT cm.user_id, cm.role, cm.joined_at, u.username, u.display_name, u.avatar_color, u.avatar_data
+        FROM conversation_members cm
+        JOIN users u ON u.id = cm.user_id
+        WHERE cm.conversation_id = ? AND u.is_active = 1
+        ORDER BY (CASE WHEN cm.role = 'admin' THEN 0 ELSE 1 END), cm.joined_at ASC
+        """,
+        (group_id,),
+        fetch="all",
+    )
+    members = []
+    for r in rows:
+        uid = int(r["user_id"])
+        vis = can_see_presence(viewer_id, uid)
+        members.append(
+            {
+                "user_id": uid,
+                "username": r["username"],
+                "display_name": r["display_name"],
+                "display_label": nick_map.get(uid) or r["display_name"] or f"@{r['username']}",
+                "role": r["role"],
+                "avatar_color": int(r["avatar_color"]),
+                "avatar_data": r["avatar_data"],
+                "online": (uid in online_set) if vis else False,
+            }
+        )
+    return {
+        "id": int(conv["id"]),
+        "type": "group",
+        "name": conv["name"],
+        "description": conv["description"],
+        "avatar_color": int(conv["avatar_color"]),
+        "invite_code": conv["invite_code"],
+        "my_role": conv["my_role"],
+        "announce_only": bool(conv.get("announce_only")),
+        "admins_edit_only": bool(conv.get("admins_edit_only", 1)),
+        "members": members,
+    }
+
+
+def update_group_info(group_id: int, actor_id: int, updates: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """Update group name, description, avatar_color, announce_only, admins_edit_only."""
+    conv = get_conversation_for_user(group_id, actor_id)
+    if conv is None or conv["type"] != "group":
+        raise ValueError("Group not found")
+    is_g_admin = conv["my_role"] == "admin"
+    admins_edit_only = bool(conv.get("admins_edit_only", 1))
+    if admins_edit_only and not is_g_admin:
+        raise ValueError("Only group admins can edit group info.")
+
+    new_name = conv["name"]
+    new_desc = conv["description"]
+    new_color = int(conv["avatar_color"])
+    new_ann = 1 if bool(conv.get("announce_only")) else 0
+    new_aeo = 1 if admins_edit_only else 0
+    sys_text = None
+
+    if "name" in updates and updates["name"] is not None:
+        clean = clean_unicode_name(updates["name"])
+        if len(clean) < 1 or len(clean) > 40:
+            raise ValueError("Group name must be 1 to 40 characters.")
+        if clean != new_name:
+            new_name = clean
+            actor = get_user_by_id(actor_id)
+            aname = actor["display_name"] if actor else "Someone"
+            sys_text = f"{aname} changed the group name to {new_name}"
+    if "description" in updates and updates["description"] is not None:
+        new_desc = clean_unicode_name(updates["description"])[:200]
+    if "avatar_color" in updates and updates["avatar_color"] is not None:
+        new_color = max(0, min(9, int(updates["avatar_color"])))
+    if "announce_only" in updates and updates["announce_only"] is not None:
+        if not is_g_admin:
+            raise ValueError("Only group admins can change announcement mode.")
+        new_ann = 1 if bool(updates["announce_only"]) else 0
+    if "admins_edit_only" in updates and updates["admins_edit_only"] is not None:
+        if not is_g_admin:
+            raise ValueError("Only group admins can change edit permissions.")
+        new_aeo = 1 if bool(updates["admins_edit_only"]) else 0
+
+    _run_query(
+        """
+        UPDATE conversations
+        SET name = ?, description = ?, avatar_color = ?, announce_only = ?, admins_edit_only = ?
+        WHERE id = ?
+        """,
+        (new_name, new_desc, new_color, new_ann, new_aeo, group_id),
+    )
+    if sys_text:
+        save_conv_message(
+            group_id,
+            actor_id,
+            f"sys-rename-{group_id}-{int(time.time())}-{secrets.token_hex(3)}",
+            sys_text,
+            kind="system",
+        )
+    return get_group_details(group_id, actor_id) or {}, sys_text
+
+
+def add_group_members(group_id: int, actor_id: int, user_ids: list[int]) -> tuple[list[int], list[int], list[str]]:
+    """Add members to a group (group admins only). Returns (added_ids, skipped_ids, sys_texts)."""
+    conv = get_conversation_for_user(group_id, actor_id)
+    if conv is None or conv["type"] != "group":
+        raise ValueError("Group not found")
+    if conv["my_role"] != "admin":
+        raise ValueError("Only group admins can add members.")
+
+    max_members = int(get_setting("max_group_members"))
+    current = set(get_conversation_member_ids(group_id))
+    actor = get_user_by_id(actor_id)
+    aname = actor["display_name"] if actor else "Someone"
+
+    added: list[int] = []
+    skipped: list[int] = []
+    sys_texts: list[str] = []
+    for raw_uid in user_ids:
+        uid = int(raw_uid)
+        if uid in current:
+            continue
+        if len(current) + len(added) >= max_members or not _can_invite_user(actor_id, uid):
+            skipped.append(uid)
+            continue
+        add_conversation_member(group_id, uid, role="member")
+        added.append(uid)
+        tu = get_user_by_id(uid)
+        tname = tu["display_name"] if tu else "someone"
+        st = f"{aname} added {tname}"
+        sys_texts.append(st)
+        save_conv_message(
+            group_id,
+            actor_id,
+            f"sys-add-{group_id}-{uid}-{int(time.time())}-{secrets.token_hex(2)}",
+            st,
+            kind="system",
+        )
+    return added, skipped, sys_texts
+
+
+def remove_group_member(group_id: int, actor_id: int, target_user_id: int) -> tuple[str, int | None]:
+    """Remove a member or leave a group. Auto-promotes longest member if last admin leaves."""
+    conv = get_conversation_for_user(group_id, actor_id)
+    if conv is None or conv["type"] != "group":
+        raise ValueError("Group not found")
+    if actor_id != target_user_id and conv["my_role"] != "admin":
+        raise ValueError("Only group admins can remove other members.")
+    if not is_conversation_member(group_id, target_user_id):
+        raise ValueError("User is not a member of this group.")
+
+    _run_query(
+        "DELETE FROM conversation_members WHERE conversation_id = ? AND user_id = ?",
+        (group_id, target_user_id),
+    )
+
+    promoted_id: int | None = None
+    remaining_admins = _run_query(
+        "SELECT user_id FROM conversation_members WHERE conversation_id = ? AND role = 'admin'",
+        (group_id,),
+        fetch="all",
+    )
+    if not remaining_admins:
+        oldest = _run_query(
+            "SELECT user_id FROM conversation_members WHERE conversation_id = ? ORDER BY joined_at ASC LIMIT 1",
+            (group_id,),
+            fetch="one",
+        )
+        if oldest is not None:
+            promoted_id = int(oldest["user_id"])
+            _run_query(
+                "UPDATE conversation_members SET role = 'admin' WHERE conversation_id = ? AND user_id = ?",
+                (group_id, promoted_id),
+            )
+
+    target_u = get_user_by_id(target_user_id)
+    tname = target_u["display_name"] if target_u else "Someone"
+    if actor_id == target_user_id:
+        sys_text = f"{tname} left"
+    else:
+        actor_u = get_user_by_id(actor_id)
+        aname = actor_u["display_name"] if actor_u else "Admin"
+        sys_text = f"{aname} removed {tname}"
+    save_conv_message(
+        group_id,
+        actor_id,
+        f"sys-rem-{group_id}-{target_user_id}-{int(time.time())}-{secrets.token_hex(2)}",
+        sys_text,
+        kind="system",
+    )
+    return sys_text, promoted_id
+
+
+def set_group_member_role(group_id: int, actor_id: int, target_user_id: int, role: str) -> None:
+    """Promote or demote a group member (group admins only; keeps at least one admin)."""
+    conv = get_conversation_for_user(group_id, actor_id)
+    if conv is None or conv["type"] != "group":
+        raise ValueError("Group not found")
+    if conv["my_role"] != "admin":
+        raise ValueError("Only group admins can change member roles.")
+    if not is_conversation_member(group_id, target_user_id):
+        raise ValueError("User is not a member of this group.")
+    if role not in {"admin", "member"}:
+        raise ValueError("Invalid role.")
+    if role == "member":
+        admins = _run_query(
+            "SELECT user_id FROM conversation_members WHERE conversation_id = ? AND role = 'admin'",
+            (group_id,),
+            fetch="all",
+        )
+        if len(admins) <= 1 and any(int(a["user_id"]) == target_user_id for a in admins):
+            raise ValueError("Group must keep at least one admin.")
+    _run_query(
+        "UPDATE conversation_members SET role = ? WHERE conversation_id = ? AND user_id = ?",
+        (role, group_id, target_user_id),
+    )
+
+
+def regenerate_group_invite(group_id: int, actor_id: int) -> str:
+    """Regenerate invite_code for a group (group admins only)."""
+    conv = get_conversation_for_user(group_id, actor_id)
+    if conv is None or conv["type"] != "group":
+        raise ValueError("Group not found")
+    if conv["my_role"] != "admin":
+        raise ValueError("Only group admins can regenerate the invite link.")
+    code = _gen_invite_code()
+    _run_query("UPDATE conversations SET invite_code = ? WHERE id = ?", (code, group_id))
+    return code
+
+
+def get_group_by_invite(code: str) -> dict[str, Any] | None:
+    """Return public group preview for an invite code."""
+    row = _run_query(
+        "SELECT id, name, description, avatar_color, invite_code FROM conversations WHERE type = 'group' AND invite_code = ?",
+        (code.strip(),),
+        fetch="one",
+    )
+    if row is None:
+        return None
+    members = get_conversation_member_ids(int(row["id"]))
+    return {
+        "id": int(row["id"]),
+        "name": row["name"],
+        "description": row["description"],
+        "avatar_color": int(row["avatar_color"]),
+        "invite_code": row["invite_code"],
+        "member_count": len(members),
+    }
+
+
+def join_group_by_invite(code: str, user_id: int) -> tuple[dict[str, Any], bool]:
+    """Join a group via invite code. Returns (group_details, newly_joined)."""
+    row = _run_query(
+        "SELECT id, name FROM conversations WHERE type = 'group' AND invite_code = ?",
+        (code.strip(),),
+        fetch="one",
+    )
+    if row is None:
+        raise ValueError("Invalid group invite link.")
+    gid = int(row["id"])
+    if is_conversation_member(gid, user_id):
+        return get_group_details(gid, user_id) or {}, False
+
+    meta = get_room_meta(row["name"])
+    if meta and meta["locked"]:
+        raise ValueError("This group is locked by site admin.")
+    max_members = int(get_setting("max_group_members"))
+    if meta and meta["max_users"] > 0:
+        max_members = min(max_members, int(meta["max_users"]))
+    members = get_conversation_member_ids(gid)
+    if len(members) >= max_members:
+        raise ValueError("This group is full.")
+
+    add_conversation_member(gid, user_id, role="member")
+    u = get_user_by_id(user_id)
+    uname = u["display_name"] if u else "Someone"
+    save_conv_message(
+        gid,
+        user_id,
+        f"sys-join-{gid}-{user_id}-{int(time.time())}-{secrets.token_hex(2)}",
+        f"{uname} joined via invite link",
+        kind="system",
+    )
+    return get_group_details(gid, user_id) or {}, True
