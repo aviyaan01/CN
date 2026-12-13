@@ -1,0 +1,42 @@
+/* Architecture diagram page styles */
+.arch-diagram {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 24px;
+}
+
+.arch-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 16px;
+}
+
+.arch-box {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 16px;
+  text-align: center;
+}
+
+.arch-client-ws  { border-top: 4px solid var(--brand-cyan); }
+.arch-client-tcp { border-top: 4px solid var(--success); }
+.arch-hub        { border: 2px solid var(--brand-indigo); }
+.arch-db         { border-top: 4px solid var(--warning); }
+.arch-dash       { border-top: 4px solid var(--step-send); }
+
+.arch-arrows {
+  display: flex;
+  justify-content: space-around;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.arch-pills {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}

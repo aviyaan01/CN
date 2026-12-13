@@ -4,82 +4,103 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NetChat — Architecture</title>
-  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;600&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/theme.css" />
+  <link rel="stylesheet" href="/static/css/base.css" />
+  <link rel="stylesheet" href="/static/css/components.css" />
+  <link rel="stylesheet" href="/static/css/architecture.css" />
 </head>
 <body>
-  <div class="page">
-    <header class="topbar">
-      <div>
-        <h1>NetChat System Architecture</h1>
-        <p class="subtitle">Two transports (WebSocket &amp; Raw TCP) sharing one ChatHub</p>
+  <div class="app-shell">
+    <aside class="nav-rail" aria-label="Main navigation">
+      <div class="brand-mark">
+        <span class="brand-logo" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        </span>
+        <span>NetChat</span>
       </div>
-      <nav class="nav-links">
-        <a href="/" class="link-muted">Chat</a>
-        <a href="/lifecycle" class="link-muted">Lifecycle</a>
-        <a href="/dashboard" class="link-muted">Dashboard</a>
-        <a href="/architecture" class="link-muted">Architecture</a>
-        <a href="/network-lab" class="link-muted">Network Lab</a>
+      <nav class="nav-list">
+        <a href="/" class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>Chat</span></a>
+        <a href="/lifecycle" class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg><span>Lifecycle</span></a>
+        <a href="/dashboard" class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg><span>Dashboard</span></a>
+        <a href="/network-lab" class="nav-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg><span>Network Lab</span></a>
+        <a href="/architecture" class="nav-item active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg><span>Architecture</span></a>
       </nav>
-    </header>
-
-    <section class="card arch-diagram">
-      <!-- Top tier: Clients -->
-      <div class="arch-row">
-        <div class="arch-box arch-client-ws">
-          <h3>Browser Client</h3>
-          <p>HTML / CSS / Vanilla JS</p>
-          <p class="mono">WebSocket over HTTP (:8000)</p>
-          <p class="hint-text">WebCrypto RSA-OAEP + AES-GCM, CRC32</p>
-        </div>
-
-        <div class="arch-box arch-client-tcp">
-          <h3>Terminal Client</h3>
-          <p>Python socket + threading</p>
-          <p class="mono">Raw TCP Stream (:55555)</p>
-          <p class="hint-text">LineBuffer framing, UTF-8, CRC32</p>
-        </div>
+      <div class="nav-footer">
+        <button id="cmd-palette-btn" type="button" class="btn">Command (Ctrl+K)</button>
       </div>
+    </aside>
 
-      <!-- Arrows down to hub -->
-      <div class="arch-arrows">
-        <span>&#8595; FastAPI asyncio Queue</span>
-        <span>&#8595; OS Threads + send_lock</span>
-      </div>
-
-      <!-- Middle tier: Shared ChatHub -->
-      <div class="arch-box arch-hub">
-        <h2>Shared ChatHub (threading.Lock)</h2>
-        <p>Rooms &bull; Broadcast &bull; Private /msg &bull; Admin Auth &bull; Heartbeat Ping/Pong</p>
-        <div class="arch-pills">
-          <span class="pill">JSON Line Protocol</span>
-          <span class="pill">RSA + AES-256-GCM</span>
-          <span class="pill">CRC32 + SHA-256</span>
-          <span class="pill">Token Bucket Rate Limit</span>
-          <span class="pill">Chunked File Transfer</span>
+    <div class="shell-main">
+      <header class="topbar">
+        <div class="topbar-left"><h1 class="page-title">System Architecture</h1></div>
+        <div class="topbar-right">
+          <button id="presenter-toggle" type="button" class="btn">Presenter</button>
+          <button id="theme-toggle" type="button" class="btn">Light</button>
         </div>
-      </div>
+      </header>
 
-      <!-- Arrows down to storage & observability -->
-      <div class="arch-arrows">
-        <span>&#8595; Persistence</span>
-        <span>&#8595; Live Observability</span>
-      </div>
+      <main class="page-content">
+        <section class="card arch-diagram">
+          <div class="arch-row">
+            <div class="arch-box arch-client-ws">
+              <h3>Browser Client</h3>
+              <p class="muted">HTML / CSS / Vanilla JS (ES Modules)</p>
+              <p class="mono">WebSocket over HTTP (:8000)</p>
+              <p class="muted" style="font-size:12px;">WebCrypto RSA-OAEP + AES-GCM, CRC32</p>
+            </div>
+            <div class="arch-box arch-client-tcp">
+              <h3>Terminal Client</h3>
+              <p class="muted">Python socket + threading</p>
+              <p class="mono">Raw TCP Stream (:55555)</p>
+              <p class="muted" style="font-size:12px;">LineBuffer framing, UTF-8, CRC32</p>
+            </div>
+          </div>
 
-      <!-- Bottom tier: SQLite & Admin Panels -->
-      <div class="arch-row">
-        <div class="arch-box arch-db">
-          <h3>SQLite (netchat.db)</h3>
-          <p class="mono">bans &amp; messages tables</p>
-          <p class="hint-text">Thread-safe lock, last 50 room history</p>
-        </div>
+          <div class="arch-arrows">
+            <span>&#8595; FastAPI asyncio.Queue</span>
+            <span>&#8595; OS Threads + send_lock</span>
+          </div>
 
-        <div class="arch-box arch-dash">
-          <h3>Admin Panels (Token Auth)</h3>
-          <p class="mono">/lifecycle &amp; /dashboard</p>
-          <p class="hint-text">Socket calls, throughput, latency, logs</p>
-        </div>
-      </div>
-    </section>
+          <div class="arch-box arch-hub">
+            <h2>Shared ChatHub (threading.Lock)</h2>
+            <p class="muted">Rooms &bull; Broadcast &bull; Private /msg &bull; Admin Auth &bull; Heartbeat</p>
+            <div class="arch-pills">
+              <span class="pill">JSON Line Protocol</span>
+              <span class="pill">RSA + AES-256-GCM</span>
+              <span class="pill">CRC32 + SHA-256</span>
+              <span class="pill">Token Bucket</span>
+              <span class="pill">Chunked File Transfer</span>
+            </div>
+          </div>
+
+          <div class="arch-arrows">
+            <span>&#8595; SQLite Persistence</span>
+            <span>&#8595; Live Observability &amp; Labs</span>
+          </div>
+
+          <div class="arch-row">
+            <div class="arch-box arch-db">
+              <h3>SQLite (netchat.db)</h3>
+              <p class="mono">bans &amp; messages tables</p>
+              <p class="muted" style="font-size:12px;">Thread-safe lock, last 50 room history</p>
+            </div>
+            <div class="arch-box arch-dash">
+              <h3>Admin Panels (Token Auth)</h3>
+              <p class="mono">/lifecycle, /dashboard &amp; /network-lab</p>
+              <p class="muted" style="font-size:12px;">Socket calls, throughput, latency, diagnostics</p>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
   </div>
+
+  <script type="module">
+    import { initAppShell } from "/static/js/ui.js";
+    initAppShell();
+  </script>
 </body>
 </html>

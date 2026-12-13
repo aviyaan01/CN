@@ -1,3 +1,5 @@
+import { initAppShell, toast } from "/static/js/ui.js";
+
 (() => {
   const TOKEN_KEY = "netchat_admin_token";
 
@@ -7,7 +9,9 @@
   const passwordEl = document.getElementById("lab-password");
   const loginErrorEl = document.getElementById("lab-login-error");
 
+  const wsPillEl = document.getElementById("lab-ws-pill");
   const wsStatusEl = document.getElementById("lab-ws-status");
+  const tabUnderlineEl = document.getElementById("tab-underline");
   const labOsEl = document.getElementById("lab-os");
   const tabBtns = document.querySelectorAll(".tab-btn");
 
@@ -129,8 +133,7 @@
 
   function setWsStatus(connected) {
     wsStatusEl.textContent = connected ? "Connected" : "Reconnecting...";
-    wsStatusEl.className =
-      "ws-badge " + (connected ? "ws-connected" : "ws-reconnecting");
+    wsPillEl.className = "status-pill " + (connected ? "connected" : "disconnected");
   }
 
   function showLogin(errMsg) {
@@ -282,7 +285,12 @@
   function switchTab(tabName) {
     activeTab = tabName;
     for (const btn of tabBtns) {
-      btn.classList.toggle("active", btn.dataset.tab === tabName);
+      const isAct = btn.dataset.tab === tabName;
+      btn.classList.toggle("active", isAct);
+      if (isAct && tabUnderlineEl) {
+        tabUnderlineEl.style.left = `${btn.offsetLeft}px`;
+        tabUnderlineEl.style.width = `${btn.offsetWidth}px`;
+      }
     }
     howToReadEl.textContent = HOW_TO_READ[tabName] || "";
     toolErrorEl.hidden = true;
@@ -773,6 +781,7 @@
     }
   });
 
+  initAppShell();
   startLab();
     } catch {
       showLogin("Could not reach server.");
@@ -1234,5 +1243,6 @@
     fieldEl.addEventListener("focus", showExplain);
   }
 
+  initAppShell();
   startLab();
 })();
