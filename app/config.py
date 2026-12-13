@@ -1,0 +1,43 @@
+"""Configuration loader for NetChat.
+
+Reads settings from a .env file (if present) and environment variables,
+exposing typed constants for the rest of the application.
+"""
+
+import os
+from dotenv import load_dotenv
+
+# Load variables from .env in the project root into os.environ
+load_dotenv()
+
+
+def _get_int(name: str, default: int) -> int:
+    """Read an integer environment variable with a fallback default."""
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Environment variable {name} must be an integer, got {raw!r}") from exc
+
+
+# Network binding and socket settings
+HOST: str = os.getenv("HOST", "0.0.0.0")
+# Cloud platforms often inject PORT; if present, it overrides WEB_PORT
+WEB_PORT: int = _get_int("PORT", _get_int("WEB_PORT", 8000))
+TCP_PORT: int = _get_int("TCP_PORT", 55555)
+BACKLOG: int = _get_int("BACKLOG", 5)
+
+# Admin authentication secret (never hardcode a fallback)
+ADMIN_PASSWORD: str = os.getenv("ADMIN_PASSWORD", "").strip()
+if not ADMIN_PASSWORD:
+    raise RuntimeError(
+        "ADMIN_PASSWORD is missing. Copy .env.example to .env and set ADMIN_PASSWORD."
+    )
+
+# Application limits and heartbeat timings (seconds)
+MAX_MESSAGE_LENGTH: int = _get_int("MAX_MESSAGE_LENGTH", 500)
+MAX_FILE_SIZE_MB: int = _get_int("MAX_FILE_SIZE_MB", 10)
+HEARTBEAT_INTERVAL: int = _get_int("HEARTBEAT_INTERVAL", 10)
+HEARTBEAT_TIMEOUT: int = _get_int("HEARTBEAT_TIMEOUT", 30)
