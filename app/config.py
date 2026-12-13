@@ -56,6 +56,14 @@ RATE_LIMIT_PER_SEC: int = _get_int("RATE_LIMIT_PER_SEC", 5)
 RATE_BURST: int = _get_int("RATE_BURST", 10)
 FILE_CHUNK_SIZE: int = _get_int("FILE_CHUNK_SIZE", 8192)
 
-# SQLite database path and RSA key directory
+# SQLite database path, optional Postgres DATABASE_URL, and RSA key directory
 DB_PATH: str = os.getenv("DB_PATH", "netchat.db")
+DATABASE_URL: str = os.getenv("DATABASE_URL", "").strip()
 KEYS_DIR: str = os.getenv("KEYS_DIR", "keys")
+
+# Comma-separated frontend origins for CORS & WebSocket checks (empty = same origin only)
+FRONTEND_ORIGINS: list[str] = [
+    o.strip().rstrip("/")
+    for o in os.getenv("FRONTEND_ORIGINS", "").split(",")
+    if o.strip()
+]
