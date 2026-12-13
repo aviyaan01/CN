@@ -248,6 +248,30 @@ def lab_ws_upgrades(authorization: str | None = Header(default=None)) -> list[di
         return list(reversed(_ws_upgrades))
 
 
+@app.get("/api/lab/frame-info")
+def lab_frame_info(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """Return active server interface, default gateway, and NetChat ports (admin only)."""
+    if not ENABLE_NETWORK_TOOLS:
+        raise HTTPException(status_code=404, detail="Network tools disabled")
+    _require_admin_header(authorization)
+    return nettools.get_frame_info()
+
+
+@app.get("/api/lab/arp-lookup")
+def lab_arp_lookup(
+    ip: str = Query(...),
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Look up the MAC address for a local IP in the OS ARP cache (admin only)."""
+    if not ENABLE_NETWORK_TOOLS:
+        raise HTTPException(status_code=404, detail="Network tools disabled")
+    _require_admin_header(authorization)
+    try:
+        return nettools.arp_lookup(ip)
+    except nettools.ToolError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/lab/backlog")
 def start_backlog_lab(
     body: BacklogLabRequest,

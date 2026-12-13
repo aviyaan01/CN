@@ -251,3 +251,97 @@ def get_listening_ports() -> dict[str, Any]:
 
     ports.sort(key=lambda p: (p["port"], p["local_addr"]))
     return {"os": platform.system(), "ports": ports, "warning": warning}
+
+
+def _parse_default_gateway() -> str | None:
+    """Parse the default gateway IP from the OS routing command."""
+    argv, fallback = build_command("routes")
+    for cmd in [argv] + ([fallback] if fallback else []):
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                shell=False,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            continue
+
+        for line in res.stdout.splitlines():
+            stripped = line.strip()
+            # Windows: 0.0.0.0   0.0.0.0   192.168.1.1 ...
+            m_win = re.match(r"^0\.0\.0\.0\s+0\.0\.0\.0\s+(\d+\.\d+\.\d+\.\d+)", stripped)
+            if m_win:
+                return m_win.group(1)
+            # Linux: default via 192.168.1.1 dev eth0
+            m_lin = re.search(r"\bdefault\s+via\s+(\d+\.\d+\.\d+\.\d+)", stripped)
+            if m_lin:
+                return m_lin.group(1)
+            # macOS: default  192.168.1.1  UGSc ...
+            m_mac = re.match(r"^default\s+(\d+\.\d+\.\d+\.\d+)", stripped)
+            if m_mac:
+                return m_mac.group(1)
+    return None
+
+
+def get_frame_info() -> dict[str, Any]:
+    """Return active server interface, default gateway, and NetChat ports."""
+    ifaces = get_interfaces().get("interfaces", [])
+    active = None
+    for iface in ifaces:
+        if iface["is_up"] and iface["ipv4"] not in {"—", "127.0.0.1"}:
+            active = iface
+            break
+    if active is None:
+        for iface in ifaces:
+            if iface["is_up"] and iface["ipv4"] != "—":
+                active = iface
+                break
+    if active is None and ifaces:
+        active = ifaces[0]
+
+    return {
+        "interface": active,
+        "default_gateway": _parse_default_gateway(),
+        "tcp_port": TCP_PORT,
+        "web_port": WEB_PORT,
+    }
+
+
+def arp_lookup(ip_str: str) -> dict[str, Any]:
+    """Validate an IPv4/IPv6 address and look up its MAC in the OS ARP table."""
+    clean_ip = (ip_str or "").strip()
+    try:
+        ip_obj = ipaddress.ip_address(clean_ip)
+    except ValueError as exc:
+        raise ToolError("Invalid IP address.") from exc
+
+    target_ip = str(ip_obj)
+    argv, fallback = build_command("arp")
+    mac_re = re.compile(r"([0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5})")
+    ip_re = re.compile(rf"(?<![0-9A-Fa-f:.]){re.escape(target_ip)}(?![0-9A-Fa-f:.])")
+
+    for cmd in [argv] + ([fallback] if fallback else []):
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                shell=False,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            continue
+
+        for line in res.stdout.splitlines():
+            if ip_re.search(line):
+                m = mac_re.search(line)
+                if m:
+                    return {"ip": target_ip, "mac": m.group(1), "found": True}
+
+    return {"ip": target_ip, "mac": None, "found": False}
