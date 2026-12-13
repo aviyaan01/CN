@@ -153,6 +153,21 @@ class ConfirmRequest(BaseModel):
     confirm: str
 
 
+class ReportResolveRequest(BaseModel):
+    action: str = "none"  # "none", "delete_message", "mute_10m"
+
+
+class WordFilterRequest(BaseModel):
+    word: str
+    action: str = "block"  # "block" or "mask"
+
+
+class AnnounceRequest(BaseModel):
+    text: str
+    room: str = "all"
+    pinned: bool = False
+
+
 def _validate_nick_param(nickname: str) -> str:
     clean = (nickname or "").strip()
     if not (1 <= len(clean) <= 20) or any(ch.isspace() for ch in clean):
@@ -974,6 +989,141 @@ def admin_delete_message(
     hub.broadcast_message_deleted(row["room"], msg_id)
     db.add_audit(actor["role"], actor["role"], "message_delete", target=str(msg_id), detail=row["room"], ip=actor["ip"])
     return {"deleted": msg_id}
+
+
+@app.get("/api/admin/reports")
+def admin_list_reports(
+    status: str = Query(default=""),
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> list[dict[str, Any]]:
+    """List user message reports, optionally filtered by status."""
+    return db.list_reports(status=status)
+
+
+@app.post("/api/admin/reports/{report_id}/resolve")
+def admin_resolve_report(
+    report_id: int,
+    body: ReportResolveRequest | None = None,
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> dict[str, Any]:
+    """Resolve a report with optional delete_message or mute_10m action."""
+    rep = db.update_report_status(report_id, "resolved", actor["role"])
+    if rep is None:
+        raise HTTPException(status_code=404, detail="Report not found")
+    action = (body.action if body else "none").strip()
+    if action in {"delete_message", "delete_and_mute"}:
+        row = db.soft_delete_message(rep["message_id"], actor["role"])
+        if row is not None:
+            hub.broadcast_message_deleted(row["room"], rep["message_id"])
+    if action in {"mute_10m", "delete_and_mute"}:
+        hub.mute_user(rep["reported_nick"], 10, "Reported message", actor=actor["role"], actor_role=actor["role"], ip=actor["ip"])
+    db.add_audit(actor["role"], actor["role"], "report_resolve", target=str(report_id), detail=action, ip=actor["ip"])
+    return {"resolved": report_id, "action": action}
+
+
+@app.post("/api/admin/reports/{report_id}/dismiss")
+def admin_dismiss_report(
+    report_id: int,
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> dict[str, Any]:
+    """Dismiss a report."""
+    rep = db.update_report_status(report_id, "dismissed", actor["role"])
+    if rep is None:
+        raise HTTPException(status_code=404, detail="Report not found")
+    db.add_audit(actor["role"], actor["role"], "report_dismiss", target=str(report_id), ip=actor["ip"])
+    return {"dismissed": report_id}
+
+
+@app.get("/api/admin/wordfilter")
+def admin_list_wordfilter(
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> list[dict[str, Any]]:
+    """List word filter rules (admin only)."""
+    return db.list_word_filter()
+
+
+@app.post("/api/admin/wordfilter")
+def admin_add_wordfilter(
+    body: WordFilterRequest,
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    """Add or update a word filter rule (admin only)."""
+    word = body.word.strip().lower()
+    if not word or len(word) > 64:
+        raise HTTPException(status_code=400, detail="Word must be 1-64 characters")
+    if body.action not in {"block", "mask"}:
+        raise HTTPException(status_code=400, detail="Action must be 'block' or 'mask'")
+    db.add_word_filter(word, body.action, actor["role"])
+    db.add_audit(actor["role"], actor["role"], "wordfilter_add", target=word, detail=body.action, ip=actor["ip"])
+    return {"word": word, "action": body.action}
+
+
+@app.delete("/api/admin/wordfilter/{word}")
+def admin_delete_wordfilter(
+    word: str,
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    """Remove a word from the word filter (admin only)."""
+    removed = db.remove_word_filter(word)
+    db.add_audit(actor["role"], actor["role"], "wordfilter_delete", target=word, ip=actor["ip"])
+    return {"deleted": word, "removed": removed}
+
+
+@app.post("/api/admin/announce")
+def admin_post_announce(
+    body: AnnounceRequest,
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    """Broadcast an announcement to one room or 'all', optionally pinned."""
+    text = body.text.strip()
+    if not text or len(text) > 300:
+        raise HTTPException(status_code=400, detail="Announcement must be 1-300 characters")
+    room = body.room.strip() or "all"
+    ann = db.add_announcement(room, text, body.pinned, actor["role"])
+    banner = {
+        "type": "chat",
+        "id": ann["id"],
+        "from": "server",
+        "room": room,
+        "text": text,
+        "announcement": True,
+        "pinned": body.pinned,
+        "ts": ann["ts"],
+    }
+    if room == "all":
+        with hub._lock:
+            targets = list(hub._clients.values())
+        for t in targets:
+            hub._send_safe(t, banner)
+    else:
+        hub.broadcast(room, banner)
+    db.add_audit(actor["role"], actor["role"], "announce", target=room, detail=text[:120], ip=actor["ip"])
+    return ann
+
+
+@app.get("/api/admin/announcements")
+def admin_list_announcements(
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> list[dict[str, Any]]:
+    """List announcements."""
+    return db.list_announcements()
+
+
+@app.delete("/api/admin/announcements/{ann_id}")
+def admin_delete_announcement(
+    ann_id: int,
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    """Unpin/delete an announcement (admin only)."""
+    removed = db.delete_announcement(ann_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Announcement not found")
+    with hub._lock:
+        targets = list(hub._clients.values())
+    for t in targets:
+        hub._send_safe(t, {"type": "cmd", "name": "announcement_removed", "id": ann_id})
+    db.add_audit(actor["role"], actor["role"], "announcement_delete", target=str(ann_id), ip=actor["ip"])
+    return {"deleted": ann_id}
 
 
 @app.websocket("/ws/admin")
