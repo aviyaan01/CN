@@ -18,13 +18,13 @@ import time
 from typing import Any
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import backlog_lab, netstats, nettools
+from app import backlog_lab, db, netstats, nettools
 from app.config import (
     ADMIN_PASSWORD,
     BACKLOG,
@@ -33,6 +33,7 @@ from app.config import (
     ENABLE_TCP_SERVER,
     FRONTEND_ORIGINS,
     HOST,
+    MOD_PASSWORD,
     TCP_PORT,
     WEB_PORT,
 )
@@ -47,10 +48,18 @@ from app.tcp_server import start_server
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 
-# In-memory admin tokens for the /lifecycle panel: {token: expiry_timestamp}
-_TOKEN_TTL_SECONDS = 3600
-_admin_tokens: dict[str, float] = {}
+# In-memory role tokens: {token: {"role": "admin"|"moderator", "expires_at": float}}
+_TOKEN_TTL_SECONDS = 8 * 3600
+_admin_tokens: dict[str, dict[str, Any]] = {}
 _tokens_lock = threading.Lock()
+
+# Login brute-force lockout: 5 failures in 10 min -> 15 min lock
+_LOGIN_WINDOW = 600.0
+_LOGIN_MAX_FAILS = 5
+_LOGIN_LOCK_SECONDS = 900.0
+_login_failures: dict[str, list[float]] = {}
+_login_locks: dict[str, float] = {}
+_login_lock = threading.Lock()
 
 # Recent WebSocket upgrade handshakes (max 20, never stores cookies/auth)
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -104,32 +113,67 @@ class BacklogLabRequest(BaseModel):
     mode: str
 
 
-def _verify_admin_token(token: str | None) -> bool:
-    """Return True if the admin token exists and has not expired."""
+def _extract_bearer(authorization: str | None) -> str | None:
+    if not authorization:
+        return None
+    return (
+        authorization[7:].strip()
+        if authorization.lower().startswith("bearer ")
+        else authorization.strip()
+    )
+
+
+def _get_token_session(token: str | None) -> dict[str, Any] | None:
+    """Return session dict if token is valid and unexpired, else None."""
     if not token:
-        return False
+        return None
     now = time.time()
     with _tokens_lock:
-        expiry = _admin_tokens.get(token)
-        if expiry is None:
-            return False
-        if expiry <= now:
+        sess = _admin_tokens.get(token)
+        if sess is None:
+            return None
+        if sess["expires_at"] <= now:
             del _admin_tokens[token]
-            return False
-        return True
+            return None
+        return dict(sess)
+
+
+def _verify_admin_token(token: str | None) -> bool:
+    """Return True if the token is valid (admin or moderator)."""
+    return _get_token_session(token) is not None
 
 
 def _require_admin_header(authorization: str | None = Header(default=None)) -> None:
-    """FastAPI dependency that checks the Authorization header for a valid token."""
-    token = None
-    if authorization:
-        token = (
-            authorization[7:].strip()
-            if authorization.lower().startswith("bearer ")
-            else authorization.strip()
-        )
-    if not _verify_admin_token(token):
+    """Verify Authorization header for any valid admin/moderator session."""
+    if not _verify_admin_token(_extract_bearer(authorization)):
         raise HTTPException(status_code=401, detail="Admin authentication required")
+
+
+def require_role(*allowed_roles: str):
+    """FastAPI dependency enforcing role matrix and auditing forbidden attempts."""
+
+    def _dep(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        token = _extract_bearer(authorization)
+        sess = _get_token_session(token)
+        if sess is None:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        ip = request.client.host if request.client else ""
+        if sess["role"] not in allowed_roles:
+            db.add_audit(
+                sess["role"],
+                sess["role"],
+                "forbidden",
+                target=request.url.path,
+                detail=f"{request.method} {request.url.path}",
+                ip=ip,
+            )
+            raise HTTPException(status_code=403, detail="Forbidden for your role")
+        return {"token": token, "role": sess["role"], "expires_at": sess["expires_at"], "ip": ip}
+
+    return _dep
 
 
 @asynccontextmanager
@@ -455,17 +499,97 @@ def download_file(file_id: str) -> FileResponse:
 
 
 @app.post("/api/admin/login")
-def admin_login(body: AdminLoginRequest) -> dict[str, Any]:
-    """Verify admin password and issue a temporary bearer token."""
-    if not hmac.compare_digest(
-        body.password.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8")
-    ):
-        raise HTTPException(status_code=401, detail="Invalid admin password")
+def admin_login(body: AdminLoginRequest, request: Request):
+    """Verify admin/moderator password with IP lockout and issue 8-hour token."""
+    ip = request.client.host if request.client else "unknown"
+    now = time.time()
+
+    with _login_lock:
+        lock_until = _login_locks.get(ip)
+        if lock_until is not None:
+            if lock_until > now:
+                retry_after = max(1, int(lock_until - now))
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": "Too many failed login attempts.", "retry_after": retry_after},
+                )
+            del _login_locks[ip]
+
+    pw_bytes = body.password.encode("utf-8")
+    role: str | None = None
+    if hmac.compare_digest(pw_bytes, ADMIN_PASSWORD.encode("utf-8")):
+        role = "admin"
+    elif MOD_PASSWORD and hmac.compare_digest(pw_bytes, MOD_PASSWORD.encode("utf-8")):
+        role = "moderator"
+
+    if role is None:
+        time.sleep(0.25)
+        with _login_lock:
+            fails = [t for t in _login_failures.get(ip, []) if (now - t) < _LOGIN_WINDOW]
+            fails.append(now)
+            _login_failures[ip] = fails
+            if len(fails) >= _LOGIN_MAX_FAILS:
+                _login_locks[ip] = now + _LOGIN_LOCK_SECONDS
+                _login_failures[ip] = []
+                db.add_audit("anonymous", "unknown", "login_locked", target=ip, ip=ip)
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": "Too many failed login attempts.", "retry_after": int(_LOGIN_LOCK_SECONDS)},
+                )
+        db.add_audit("anonymous", "unknown", "login_failed", target=ip, ip=ip)
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    with _login_lock:
+        _login_failures.pop(ip, None)
 
     token = secrets.token_urlsafe(32)
+    expires_at = now + _TOKEN_TTL_SECONDS
     with _tokens_lock:
-        _admin_tokens[token] = time.time() + _TOKEN_TTL_SECONDS
-    return {"token": token, "expires_in": _TOKEN_TTL_SECONDS}
+        _admin_tokens[token] = {"role": role, "expires_at": expires_at}
+
+    db.add_audit(role, role, "login", target=ip, ip=ip)
+    return {
+        "token": token,
+        "role": role,
+        "expires_at": int(expires_at),
+        "expires_in": _TOKEN_TTL_SECONDS,
+    }
+
+
+@app.post("/api/admin/logout")
+def admin_logout(actor: dict[str, Any] = Depends(require_role("admin", "moderator"))) -> dict[str, bool]:
+    """Invalidate the current admin/moderator token."""
+    with _tokens_lock:
+        _admin_tokens.pop(actor["token"], None)
+    db.add_audit(actor["role"], actor["role"], "logout", ip=actor["ip"])
+    return {"ok": True}
+
+
+@app.get("/api/admin/me")
+def admin_me(actor: dict[str, Any] = Depends(require_role("admin", "moderator"))) -> dict[str, Any]:
+    """Return current session role and token expiry timestamp."""
+    return {"role": actor["role"], "expires_at": int(actor["expires_at"])}
+
+
+@app.get("/api/admin/audit")
+def admin_list_audit(
+    actor_filter: str = Query(default="", alias="actor"),
+    action: str = Query(default=""),
+    date_from: int | None = Query(default=None),
+    date_to: int | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=100),
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    """Return paginated immutable audit log entries (admin only)."""
+    return db.list_audit(
+        actor=actor_filter,
+        action=action,
+        date_from=date_from,
+        date_to=date_to,
+        page=page,
+        page_size=page_size,
+    )
 
 
 @app.get("/api/server-info")
@@ -501,13 +625,14 @@ def get_stats(authorization: str | None = Header(default=None)) -> dict[str, Any
 
 @app.post("/api/admin/kick/{nickname}")
 def admin_kick_user(
-    nickname: str, authorization: str | None = Header(default=None)
+    nickname: str,
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
 ) -> dict[str, Any]:
     """Kick an online user from the admin dashboard."""
-    _require_admin_header(authorization)
-    ok = hub.kick_by_nickname(nickname, actor="dashboard-admin")
+    ok = hub.kick_by_nickname(nickname, actor=actor["role"])
     if not ok:
         raise HTTPException(status_code=404, detail=f"User '{nickname}' not found")
+    db.add_audit(actor["role"], actor["role"], "kick", target=nickname, ip=actor["ip"])
     return {"kicked": nickname}
 
 

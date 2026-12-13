@@ -15,6 +15,7 @@ from app.config import (
     HEARTBEAT_INTERVAL,
     HEARTBEAT_TIMEOUT,
     MAX_MESSAGE_LENGTH,
+    MOD_PASSWORD,
 )
 from app import db, netstats
 from app.crypto import aes_decrypt, aes_encrypt, get_public_pem, rsa_decrypt_key
@@ -42,6 +43,7 @@ class Client:
     close: Callable[[], None] = lambda: None
     room: str = DEFAULT_ROOM
     is_admin: bool = False
+    admin_role: str | None = None
     aes_key: bytes | None = None
     encryption_on: bool = False
     bucket: TokenBucket = field(default_factory=TokenBucket)
@@ -577,35 +579,55 @@ class ChatHub:
         )
 
     def _handle_auth(self, client: Client, password: str) -> None:
-        """Verify admin password in constant time; close connection on failure."""
-        if hmac.compare_digest(password.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8")):
+        """Verify admin or moderator password in constant time; close on failure."""
+        role: str | None = None
+        pw_bytes = password.encode("utf-8")
+        if hmac.compare_digest(pw_bytes, ADMIN_PASSWORD.encode("utf-8")):
+            role = "admin"
+        elif MOD_PASSWORD and hmac.compare_digest(pw_bytes, MOD_PASSWORD.encode("utf-8")):
+            role = "moderator"
+
+        if role is not None:
             with self._lock:
                 client.is_admin = True
+                client.admin_role = role
                 room = client.room
+            db.add_audit(role, client.nickname, "in_chat_auth", target=client.nickname, ip=client.addr)
             self._send_safe(
                 client,
                 {
                     "type": "chat",
                     "from": "server",
                     "room": room,
-                    "text": "Authenticated as admin.",
+                    "text": f"Authenticated as {role}.",
                     "admin": True,
+                    "role": role,
                     "ts": int(time.time()),
                 },
             )
             return
 
         log_app("WARN", f"Failed admin auth from {client.nickname} ({client.addr})")
+        db.add_audit("anonymous", client.nickname, "in_chat_auth_failed", target=client.nickname, ip=client.addr)
         self._send_safe(client, {"type": "error", "text": "Invalid admin password."})
         self.remove_client(client, reason="auth failure")
         client.close()
 
     def _run_admin_command(self, client: Client, name: str, arg: str) -> None:
-        """Execute an admin-only moderation command after server-side permission check."""
+        """Execute a moderation command after server-side role & permission checks."""
         if not client.is_admin:
             self._send_safe(
                 client,
                 {"type": "error", "text": "Commands can only be executed by admin"},
+            )
+            return
+
+        role = client.admin_role or "admin"
+        if name in {"ban", "unban", "announce", "bans"} and role != "admin":
+            db.add_audit(role, client.nickname, "forbidden", target=arg, detail=name, ip=client.addr)
+            self._send_safe(
+                client,
+                {"type": "error", "text": f"Forbidden: '{name}' requires admin role"},
             )
             return
 
@@ -615,7 +637,9 @@ class ChatHub:
             if not arg:
                 self._send_safe(client, {"type": "error", "text": "Usage: /kick <user>"})
                 return
-            if not self.kick_by_nickname(arg, actor=client.nickname):
+            if self.kick_by_nickname(arg, actor=client.nickname):
+                db.add_audit(role, client.nickname, "kick", target=arg, ip=client.addr)
+            else:
                 self._send_safe(client, {"type": "error", "text": f"User '{arg}' not found."})
             return
 
@@ -627,6 +651,7 @@ class ChatHub:
                 target = self._clients.get(arg)
             last_addr = target.addr if target is not None else ""
             db.add_ban(arg, banned_by=client.nickname, last_addr=last_addr)
+            db.add_audit(role, client.nickname, "ban", target=arg, ip=client.addr)
             log_app("WARN", f"{arg} banned by {client.nickname}")
             if target is not None:
                 target_room = target.room
@@ -661,6 +686,8 @@ class ChatHub:
                 self._send_safe(client, {"type": "error", "text": "Usage: /unban <user>"})
                 return
             removed = db.remove_ban(arg)
+            if removed:
+                db.add_audit(role, client.nickname, "unban", target=arg, ip=client.addr)
             msg_text = f"{arg} was unbanned." if removed else f"{arg} is not in the ban list."
             self._send_safe(
                 client,
@@ -678,6 +705,7 @@ class ChatHub:
             if not arg:
                 self._send_safe(client, {"type": "error", "text": "Usage: /announce <text>"})
                 return
+            db.add_audit(role, client.nickname, "announce", target="all", detail=arg[:120], ip=client.addr)
             with self._lock:
                 all_targets = list(self._clients.values())
             banner = {
