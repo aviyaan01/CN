@@ -47,6 +47,8 @@ if not ADMIN_PASSWORD:
         "ADMIN_PASSWORD is missing. Copy .env.example to .env and set ADMIN_PASSWORD."
     )
 MOD_PASSWORD: str = os.getenv("MOD_PASSWORD", "").strip()
+ADMIN_USERNAME: str = os.getenv("ADMIN_USERNAME", "").strip()
+ADMIN_BOOTSTRAP: bool = _get_bool("ADMIN_BOOTSTRAP", False)
 
 # Application limits and heartbeat timings (seconds)
 MAX_MESSAGE_LENGTH: int = _get_int("MAX_MESSAGE_LENGTH", 500)

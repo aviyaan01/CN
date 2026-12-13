@@ -4,3 +4,4 @@ python-dotenv
 cryptography
 psutil
 psycopg[binary,pool]
+argon2-cffi

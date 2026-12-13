@@ -6,10 +6,22 @@ otherwise falls back to local SQLite (DB_PATH). Never logs DATABASE_URL.
 
 import atexit
 from datetime import datetime, timezone
+import hashlib
+import hmac
+import re
+import secrets
 import sqlite3
 import threading
 import time
 from typing import Any
+import unicodedata
+
+try:
+    from argon2 import PasswordHasher as _Argon2Hasher
+    from argon2.exceptions import VerifyMismatchError as _Argon2Mismatch
+except ImportError:  # pragma: no cover - fallback when argon2-cffi is not installed
+    _Argon2Hasher = None
+    _Argon2Mismatch = Exception
 
 from app.config import (
     DATABASE_URL,
@@ -332,6 +344,53 @@ def init_db() -> None:
         )
         """
     )
+    _run_query(
+        f"""
+        CREATE TABLE IF NOT EXISTS users (
+            id {pk_type},
+            username TEXT NOT NULL,
+            username_lower TEXT NOT NULL UNIQUE,
+            display_name TEXT NOT NULL,
+            full_name TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            about TEXT NOT NULL DEFAULT 'Hey there! I am using NetChat',
+            avatar_color INTEGER NOT NULL DEFAULT 0,
+            avatar_data TEXT,
+            created_at {int_type} NOT NULL,
+            last_seen_at {int_type} NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            role TEXT NOT NULL DEFAULT 'user',
+            invite_code TEXT NOT NULL UNIQUE
+        )
+        """
+    )
+    _run_query(
+        f"""
+        CREATE TABLE IF NOT EXISTS user_settings (
+            user_id {int_type} PRIMARY KEY,
+            last_seen_visibility TEXT NOT NULL DEFAULT 'everyone',
+            read_receipts INTEGER NOT NULL DEFAULT 1,
+            discoverable INTEGER NOT NULL DEFAULT 1,
+            who_can_message TEXT NOT NULL DEFAULT 'everyone'
+        )
+        """
+    )
+    _run_query(
+        f"""
+        CREATE TABLE IF NOT EXISTS sessions (
+            id {pk_type},
+            user_id {int_type} NOT NULL,
+            token_hash TEXT NOT NULL UNIQUE,
+            created_at {int_type} NOT NULL,
+            expires_at {int_type} NOT NULL,
+            last_used_at {int_type} NOT NULL,
+            device_label TEXT NOT NULL DEFAULT 'Unknown',
+            ip TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    _run_query("CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions (user_id)")
+    _run_query("CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions (token_hash)")
     invalidate_settings_cache()
 
 
@@ -920,6 +979,568 @@ def get_db_overview_stats(now_ts: int | None = None) -> dict[str, Any]:
     }
 
 
+# --- User accounts, passwords, sessions & privacy settings (Phase 14A) ---
+
+_USERNAME_RE = re.compile(r"^[a-z][a-z0-9_.]{2,19}$")
+_RESERVED_USERNAMES = {
+    "admin",
+    "administrator",
+    "root",
+    "system",
+    "support",
+    "netchat",
+    "moderator",
+    "null",
+}
+_COMMON_PASSWORDS = {
+    "12345678",
+    "123456789",
+    "1234567890",
+    "password",
+    "password123",
+    "qwerty123",
+    "letmein1",
+    "admin123",
+    "welcome1",
+    "iloveyou",
+    "abc12345",
+    "monkey123",
+}
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_ph = _Argon2Hasher() if _Argon2Hasher is not None else None
+
+
+def hash_password(password: str) -> str:
+    """Hash a password with argon2-cffi (or salted hashlib.scrypt fallback)."""
+    if _ph is not None:
+        return _ph.hash(password)
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return f"scrypt${salt.hex()}${dk.hex()}"
+
+
+def verify_password(password: str, password_hash: str) -> bool:
+    """Verify a password against an argon2 or scrypt hash."""
+    if not password_hash:
+        return False
+    if password_hash.startswith("scrypt$"):
+        try:
+            _, salt_hex, dk_hex = password_hash.split("$", 2)
+            dk = hashlib.scrypt(
+                password.encode("utf-8"),
+                salt=bytes.fromhex(salt_hex),
+                n=16384,
+                r=8,
+                p=1,
+                dklen=32,
+            )
+            return hmac.compare_digest(dk.hex(), dk_hex)
+        except Exception:
+            return False
+    if _ph is not None:
+        try:
+            return bool(_ph.verify(password_hash, password))
+        except (_Argon2Mismatch, Exception):
+            return False
+    return False
+
+
+_DUMMY_HASH = hash_password("netchat-dummy-timing-check-99")
+
+
+def clean_unicode_name(raw: str) -> str:
+    """Strip control and zero-width characters while preserving Bangla/Unicode letters."""
+    s = _ZERO_WIDTH_RE.sub("", str(raw or ""))
+    s = "".join(ch for ch in s if unicodedata.category(ch)[0] != "C")
+    return " ".join(s.split()).strip()
+
+
+def validate_username(raw: str) -> str:
+    """Validate and return normalized username (3-20 chars, lowercase/digits/._)."""
+    u = str(raw or "").strip()
+    lower = u.lower()
+    if not _USERNAME_RE.match(lower) or ".." in lower:
+        raise ValueError(
+            "Username must be 3-20 chars, start with a letter, use only letters, digits, _ or ., and have no '..'."
+        )
+    if lower in _RESERVED_USERNAMES:
+        raise ValueError("This username is reserved.")
+    return u
+
+
+def validate_password(password: str, username: str = "") -> str:
+    """Enforce password length (8-72), not equal to username, and not common."""
+    pw = str(password or "")
+    if len(pw) < 8 or len(pw) > 72:
+        raise ValueError("Password must be between 8 and 72 characters.")
+    if username and pw.lower() == username.strip().lower():
+        raise ValueError("Password cannot be the same as your username.")
+    if pw.lower() in _COMMON_PASSWORDS:
+        raise ValueError("Password is too common. Please choose a stronger password.")
+    return pw
+
+
+def _public_user(row: dict[str, Any]) -> dict[str, Any]:
+    """Return user dict without password_hash."""
+    return {
+        "id": int(row["id"]),
+        "username": row["username"],
+        "display_name": row["display_name"],
+        "full_name": row["full_name"],
+        "about": row["about"],
+        "avatar_color": int(row["avatar_color"]),
+        "avatar_data": row["avatar_data"],
+        "created_at": int(row["created_at"]),
+        "last_seen_at": int(row["last_seen_at"]),
+        "is_active": bool(row["is_active"]),
+        "role": row["role"],
+        "invite_code": row["invite_code"],
+    }
+
+
+def _gen_invite_code() -> str:
+    return secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:10]
+
+
+def is_username_available(username: str) -> bool:
+    """Return True if username is valid and not yet taken."""
+    try:
+        u = validate_username(username)
+    except ValueError:
+        return False
+    row = _run_query(
+        "SELECT id FROM users WHERE username_lower = ?",
+        (u.lower(),),
+        fetch="one",
+    )
+    return row is None
+
+
+def create_user(
+    username: str,
+    full_name: str,
+    display_name: str,
+    password: str,
+    role: str = "user",
+) -> dict[str, Any]:
+    """Validate and insert a new user + default user_settings."""
+    u = validate_username(username)
+    u_lower = u.lower()
+    clean_full = clean_unicode_name(full_name)
+    if len(clean_full) < 2 or len(clean_full) > 60:
+        raise ValueError("Full name must be 2 to 60 characters.")
+    clean_disp = clean_unicode_name(display_name or clean_full)
+    if len(clean_disp) < 1 or len(clean_disp) > 30:
+        raise ValueError("Display name must be 1 to 30 characters.")
+    pw = validate_password(password, u)
+
+    existing = _run_query(
+        "SELECT id FROM users WHERE username_lower = ?",
+        (u_lower,),
+        fetch="one",
+    )
+    if existing is not None:
+        raise ValueError("Username is already taken.")
+
+    pw_hash = hash_password(pw)
+    now = int(time.time())
+    avatar_color = secrets.randbelow(10)
+    invite = _gen_invite_code()
+
+    if _use_postgres():
+        row = _run_query(
+            """
+            INSERT INTO users (
+                username, username_lower, display_name, full_name, password_hash,
+                about, avatar_color, avatar_data, created_at, last_seen_at,
+                is_active, role, invite_code
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            RETURNING id
+            """,
+            (
+                u,
+                u_lower,
+                clean_disp,
+                clean_full,
+                pw_hash,
+                "Hey there! I am using NetChat",
+                avatar_color,
+                None,
+                now,
+                now,
+                role,
+                invite,
+            ),
+            fetch="one",
+        )
+        uid = int(row["id"])
+    else:
+        uid = int(
+            _run_query(
+                """
+                INSERT INTO users (
+                    username, username_lower, display_name, full_name, password_hash,
+                    about, avatar_color, avatar_data, created_at, last_seen_at,
+                    is_active, role, invite_code
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    u,
+                    u_lower,
+                    clean_disp,
+                    clean_full,
+                    pw_hash,
+                    "Hey there! I am using NetChat",
+                    avatar_color,
+                    None,
+                    now,
+                    now,
+                    role,
+                    invite,
+                ),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+
+    _run_query(
+        """
+        INSERT INTO user_settings (user_id, last_seen_visibility, read_receipts, discoverable, who_can_message)
+        VALUES (?, 'everyone', 1, 1, 'everyone')
+        ON CONFLICT(user_id) DO NOTHING
+        """,
+        (uid,),
+    )
+    user = get_user_by_id(uid)
+    assert user is not None
+    return user
+
+
+def get_user_by_id(user_id: int) -> dict[str, Any] | None:
+    """Return public user dict by id, or None."""
+    row = _run_query("SELECT * FROM users WHERE id = ?", (user_id,), fetch="one")
+    return _public_user(row) if row else None
+
+
+def get_user_by_username(username: str) -> dict[str, Any] | None:
+    """Return public user dict by case-insensitive username, or None."""
+    row = _run_query(
+        "SELECT * FROM users WHERE username_lower = ?",
+        (str(username or "").strip().lower(),),
+        fetch="one",
+    )
+    return _public_user(row) if row else None
+
+
+def authenticate_user(username: str, password: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Verify credentials; returns (user, error_reason). Always runs hash check for timing."""
+    u_lower = str(username or "").strip().lower()
+    row = _run_query(
+        "SELECT * FROM users WHERE username_lower = ?",
+        (u_lower,),
+        fetch="one",
+    )
+    if row is None:
+        verify_password(password, _DUMMY_HASH)
+        return None, "Invalid username or password"
+
+    ok = verify_password(password, row["password_hash"])
+    if not ok:
+        return None, "Invalid username or password"
+
+    if not bool(row["is_active"]):
+        return None, "Account is inactive or deleted"
+
+    if is_banned(row["username"]) or is_banned(f"uid:{row['id']}"):
+        return None, "This account is banned"
+
+    return _public_user(row), None
+
+
+def update_user_profile(user_id: int, updates: dict[str, Any]) -> dict[str, Any]:
+    """Update allowed profile fields (display_name, full_name, about, avatar_color, avatar_data)."""
+    user = _run_query("SELECT * FROM users WHERE id = ?", (user_id,), fetch="one")
+    if user is None:
+        raise ValueError("User not found")
+
+    disp = user["display_name"]
+    full = user["full_name"]
+    about = user["about"]
+    color = int(user["avatar_color"])
+    av_data = user["avatar_data"]
+
+    if "display_name" in updates and updates["display_name"] is not None:
+        disp = clean_unicode_name(updates["display_name"])
+        if len(disp) < 1 or len(disp) > 30:
+            raise ValueError("Display name must be 1 to 30 characters.")
+    if "full_name" in updates and updates["full_name"] is not None:
+        full = clean_unicode_name(updates["full_name"])
+        if len(full) < 2 or len(full) > 60:
+            raise ValueError("Full name must be 2 to 60 characters.")
+    if "about" in updates and updates["about"] is not None:
+        about = clean_unicode_name(updates["about"])[:160]
+    if "avatar_color" in updates and updates["avatar_color"] is not None:
+        try:
+            color = int(updates["avatar_color"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("avatar_color must be an integer 0..9") from exc
+        if color < 0 or color > 9:
+            raise ValueError("avatar_color must be between 0 and 9")
+    if "avatar_data" in updates:
+        raw_av = updates["avatar_data"]
+        if raw_av is None or raw_av == "":
+            av_data = None
+        else:
+            s = str(raw_av)
+            if not s.startswith("data:image/jpeg;base64,") and not s.startswith("data:image/png;base64,"):
+                raise ValueError("Avatar must be a JPEG or PNG data URL.")
+            if len(s.encode("utf-8")) > 100 * 1024:
+                raise ValueError("Avatar image exceeds 100 KB limit.")
+            av_data = s
+
+    _run_query(
+        """
+        UPDATE users
+        SET display_name = ?, full_name = ?, about = ?, avatar_color = ?, avatar_data = ?
+        WHERE id = ?
+        """,
+        (disp, full, about, color, av_data, user_id),
+    )
+    updated = get_user_by_id(user_id)
+    assert updated is not None
+    return updated
+
+
+def change_user_password(
+    user_id: int,
+    old_password: str,
+    new_password: str,
+    keep_token_hash: str | None = None,
+) -> None:
+    """Verify old password, set new password, and revoke other sessions."""
+    row = _run_query("SELECT * FROM users WHERE id = ?", (user_id,), fetch="one")
+    if row is None:
+        raise ValueError("User not found")
+    if not verify_password(old_password, row["password_hash"]):
+        raise ValueError("Current password is incorrect.")
+    pw = validate_password(new_password, row["username"])
+    new_hash = hash_password(pw)
+    _run_query("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, user_id))
+    delete_all_sessions(user_id, keep_token_hash=keep_token_hash)
+
+
+def regenerate_invite_code(user_id: int) -> str:
+    """Generate a new unique invite_code for the user."""
+    code = _gen_invite_code()
+    _run_query("UPDATE users SET invite_code = ? WHERE id = ?", (code, user_id))
+    return code
+
+
+def delete_user_account(user_id: int, password: str, typed_username: str) -> None:
+    """Soft-delete and anonymize account after verifying password and typed username."""
+    row = _run_query("SELECT * FROM users WHERE id = ?", (user_id,), fetch="one")
+    if row is None:
+        raise ValueError("User not found")
+    if not verify_password(password, row["password_hash"]):
+        raise ValueError("Incorrect password.")
+    if str(typed_username or "").strip().lower() != row["username_lower"]:
+        raise ValueError("Typed username does not match.")
+
+    anon_lower = f"deleted_{user_id}_{int(time.time())}"
+    _run_query(
+        """
+        UPDATE users
+        SET is_active = 0,
+            username = ?,
+            username_lower = ?,
+            display_name = 'Deleted user',
+            full_name = 'Deleted user',
+            about = '',
+            avatar_data = NULL
+        WHERE id = ?
+        """,
+        (anon_lower, anon_lower, user_id),
+    )
+    delete_all_sessions(user_id)
+
+
+def get_user_settings(user_id: int) -> dict[str, Any]:
+    """Return privacy settings for user_id."""
+    row = _run_query("SELECT * FROM user_settings WHERE user_id = ?", (user_id,), fetch="one")
+    if row is None:
+        return {
+            "last_seen_visibility": "everyone",
+            "read_receipts": True,
+            "discoverable": True,
+            "who_can_message": "everyone",
+        }
+    return {
+        "last_seen_visibility": row["last_seen_visibility"],
+        "read_receipts": bool(row["read_receipts"]),
+        "discoverable": bool(row["discoverable"]),
+        "who_can_message": row["who_can_message"],
+    }
+
+
+def update_user_settings(user_id: int, updates: dict[str, Any]) -> dict[str, Any]:
+    """Validate and persist privacy settings."""
+    cur = get_user_settings(user_id)
+    lsv = str(updates.get("last_seen_visibility", cur["last_seen_visibility"]))
+    if lsv not in {"everyone", "contacts", "nobody"}:
+        raise ValueError("Invalid last_seen_visibility")
+    wcm = str(updates.get("who_can_message", cur["who_can_message"]))
+    if wcm not in {"everyone", "contacts"}:
+        raise ValueError("Invalid who_can_message")
+    rr = 1 if bool(updates.get("read_receipts", cur["read_receipts"])) else 0
+    disc = 1 if bool(updates.get("discoverable", cur["discoverable"])) else 0
+
+    _run_query(
+        """
+        INSERT INTO user_settings (user_id, last_seen_visibility, read_receipts, discoverable, who_can_message)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            last_seen_visibility = EXCLUDED.last_seen_visibility,
+            read_receipts = EXCLUDED.read_receipts,
+            discoverable = EXCLUDED.discoverable,
+            who_can_message = EXCLUDED.who_can_message
+        """,
+        (user_id, lsv, rr, disc, wcm),
+    )
+    return get_user_settings(user_id)
+
+
+def hash_session_token(raw_token: str) -> str:
+    """Return SHA-256 hex digest of a session token."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def create_session(user_id: int, device_label: str = "Browser", ip: str = "") -> tuple[str, dict[str, Any]]:
+    """Create a 30-day session, storing only sha256(token)."""
+    raw_token = secrets.token_urlsafe(32)
+    t_hash = hash_session_token(raw_token)
+    now = int(time.time())
+    expires_at = now + 30 * 86400
+    clean_dev = clean_unicode_name(device_label)[:40] or "Unknown"
+    if _use_postgres():
+        row = _run_query(
+            """
+            INSERT INTO sessions (user_id, token_hash, created_at, expires_at, last_used_at, device_label, ip)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            RETURNING id
+            """,
+            (user_id, t_hash, now, expires_at, now, clean_dev, ip[:64]),
+            fetch="one",
+        )
+        sid = int(row["id"])
+    else:
+        sid = int(
+            _run_query(
+                """
+                INSERT INTO sessions (user_id, token_hash, created_at, expires_at, last_used_at, device_label, ip)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (user_id, t_hash, now, expires_at, now, clean_dev, ip[:64]),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+    return raw_token, {
+        "id": sid,
+        "user_id": user_id,
+        "created_at": now,
+        "expires_at": expires_at,
+        "last_used_at": now,
+        "device_label": clean_dev,
+        "ip": ip[:64],
+    }
+
+
+def get_session_by_token(raw_token: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Validate token, check expiry, active user & ban; return (session, user) or None."""
+    if not raw_token:
+        return None
+    t_hash = hash_session_token(raw_token)
+    row = _run_query("SELECT * FROM sessions WHERE token_hash = ?", (t_hash,), fetch="one")
+    if row is None:
+        return None
+    now = int(time.time())
+    if int(row["expires_at"]) <= now:
+        _run_query("DELETE FROM sessions WHERE id = ?", (row["id"],))
+        return None
+    u_row = _run_query("SELECT * FROM users WHERE id = ?", (row["user_id"],), fetch="one")
+    if u_row is None or not bool(u_row["is_active"]):
+        return None
+    if is_banned(u_row["username"]) or is_banned(f"uid:{u_row['id']}"):
+        return None
+    _run_query("UPDATE sessions SET last_used_at = ? WHERE id = ?", (now, row["id"]))
+    _run_query("UPDATE users SET last_seen_at = ? WHERE id = ?", (now, u_row["id"]))
+    return dict(row), _public_user(u_row)
+
+
+def list_user_sessions(user_id: int, current_token_hash: str | None = None) -> list[dict[str, Any]]:
+    """Return active sessions for user_id."""
+    now = int(time.time())
+    rows = _run_query(
+        """
+        SELECT id, created_at, expires_at, last_used_at, device_label, ip, token_hash
+        FROM sessions
+        WHERE user_id = ? AND expires_at > ?
+        ORDER BY last_used_at DESC
+        """,
+        (user_id, now),
+        fetch="all",
+    )
+    out = []
+    for r in rows:
+        out.append(
+            {
+                "id": int(r["id"]),
+                "created_at": int(r["created_at"]),
+                "expires_at": int(r["expires_at"]),
+                "last_used_at": int(r["last_used_at"]),
+                "device_label": r["device_label"],
+                "ip": r["ip"],
+                "current": bool(current_token_hash and r["token_hash"] == current_token_hash),
+            }
+        )
+    return out
+
+
+def delete_session(user_id: int, session_id: int) -> bool:
+    """Delete a specific session owned by user_id."""
+    cnt = _run_query(
+        "DELETE FROM sessions WHERE id = ? AND user_id = ?",
+        (session_id, user_id),
+        fetch="rowcount",
+    )
+    return bool(cnt and cnt > 0)
+
+
+def delete_session_by_token(raw_token: str) -> None:
+    """Delete session matching raw_token."""
+    if not raw_token:
+        return
+    _run_query("DELETE FROM sessions WHERE token_hash = ?", (hash_session_token(raw_token),))
+
+
+def delete_all_sessions(user_id: int, keep_token_hash: str | None = None) -> None:
+    """Delete all sessions for user_id, optionally keeping one session."""
+    if keep_token_hash:
+        _run_query(
+            "DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
+            (user_id, keep_token_hash),
+        )
+    else:
+        _run_query("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+
+
+def touch_user_last_seen(user_id: int) -> None:
+    """Update last_seen_at for user_id."""
+    _run_query("UPDATE users SET last_seen_at = ? WHERE id = ?", (int(time.time()), user_id))
+
+
 def create_report(message_id: int, reporter: str, reason: str) -> dict[str, Any]:
     """Create a message report enforcing duplicate and 5/hour rate limits."""
     msg = _run_query(
@@ -1429,3 +2050,565 @@ def get_db_overview_stats(now_ts: int | None = None) -> dict[str, Any]:
         "active_mutes": int(mute_row["cnt"]) if mute_row else 0,
         "deployment_mode": "Postgres" if _use_postgres() else "SQLite",
     }
+
+
+# --- User accounts, passwords, sessions & privacy settings (Phase 14A) ---
+
+_USERNAME_RE = re.compile(r"^[a-z][a-z0-9_.]{2,19}$")
+_RESERVED_USERNAMES = {
+    "admin",
+    "administrator",
+    "root",
+    "system",
+    "support",
+    "netchat",
+    "moderator",
+    "null",
+}
+_COMMON_PASSWORDS = {
+    "12345678",
+    "123456789",
+    "1234567890",
+    "password",
+    "password123",
+    "qwerty123",
+    "letmein1",
+    "admin123",
+    "welcome1",
+    "iloveyou",
+    "abc12345",
+    "monkey123",
+}
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_ph = _Argon2Hasher() if _Argon2Hasher is not None else None
+
+
+def hash_password(password: str) -> str:
+    """Hash a password with argon2-cffi (or salted hashlib.scrypt fallback)."""
+    if _ph is not None:
+        return _ph.hash(password)
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return f"scrypt${salt.hex()}${dk.hex()}"
+
+
+def verify_password(password: str, password_hash: str) -> bool:
+    """Verify a password against an argon2 or scrypt hash."""
+    if not password_hash:
+        return False
+    if password_hash.startswith("scrypt$"):
+        try:
+            _, salt_hex, dk_hex = password_hash.split("$", 2)
+            dk = hashlib.scrypt(
+                password.encode("utf-8"),
+                salt=bytes.fromhex(salt_hex),
+                n=16384,
+                r=8,
+                p=1,
+                dklen=32,
+            )
+            return hmac.compare_digest(dk.hex(), dk_hex)
+        except Exception:
+            return False
+    if _ph is not None:
+        try:
+            return bool(_ph.verify(password_hash, password))
+        except (_Argon2Mismatch, Exception):
+            return False
+    return False
+
+
+_DUMMY_HASH = hash_password("netchat-dummy-timing-check-99")
+
+
+def clean_unicode_name(raw: str) -> str:
+    """Strip control and zero-width characters while preserving Bangla/Unicode letters."""
+    s = _ZERO_WIDTH_RE.sub("", str(raw or ""))
+    s = "".join(ch for ch in s if unicodedata.category(ch)[0] != "C")
+    return " ".join(s.split()).strip()
+
+
+def validate_username(raw: str) -> str:
+    """Validate and return normalized username (3-20 chars, lowercase/digits/._)."""
+    u = str(raw or "").strip()
+    lower = u.lower()
+    if not _USERNAME_RE.match(lower) or ".." in lower:
+        raise ValueError(
+            "Username must be 3-20 chars, start with a letter, use only letters, digits, _ or ., and have no '..'."
+        )
+    if lower in _RESERVED_USERNAMES:
+        raise ValueError("This username is reserved.")
+    return u
+
+
+def validate_password(password: str, username: str = "") -> str:
+    """Enforce password length (8-72), not equal to username, and not common."""
+    pw = str(password or "")
+    if len(pw) < 8 or len(pw) > 72:
+        raise ValueError("Password must be between 8 and 72 characters.")
+    if username and pw.lower() == username.strip().lower():
+        raise ValueError("Password cannot be the same as your username.")
+    if pw.lower() in _COMMON_PASSWORDS:
+        raise ValueError("Password is too common. Please choose a stronger password.")
+    return pw
+
+
+def _public_user(row: dict[str, Any]) -> dict[str, Any]:
+    """Return user dict without password_hash."""
+    return {
+        "id": int(row["id"]),
+        "username": row["username"],
+        "display_name": row["display_name"],
+        "full_name": row["full_name"],
+        "about": row["about"],
+        "avatar_color": int(row["avatar_color"]),
+        "avatar_data": row["avatar_data"],
+        "created_at": int(row["created_at"]),
+        "last_seen_at": int(row["last_seen_at"]),
+        "is_active": bool(row["is_active"]),
+        "role": row["role"],
+        "invite_code": row["invite_code"],
+    }
+
+
+def _gen_invite_code() -> str:
+    return secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:10]
+
+
+def is_username_available(username: str) -> bool:
+    """Return True if username is valid and not yet taken."""
+    try:
+        u = validate_username(username)
+    except ValueError:
+        return False
+    row = _run_query(
+        "SELECT id FROM users WHERE username_lower = ?",
+        (u.lower(),),
+        fetch="one",
+    )
+    return row is None
+
+
+def create_user(
+    username: str,
+    full_name: str,
+    display_name: str,
+    password: str,
+    role: str = "user",
+) -> dict[str, Any]:
+    """Validate and insert a new user + default user_settings."""
+    u = validate_username(username)
+    u_lower = u.lower()
+    clean_full = clean_unicode_name(full_name)
+    if len(clean_full) < 2 or len(clean_full) > 60:
+        raise ValueError("Full name must be 2 to 60 characters.")
+    clean_disp = clean_unicode_name(display_name or clean_full)
+    if len(clean_disp) < 1 or len(clean_disp) > 30:
+        raise ValueError("Display name must be 1 to 30 characters.")
+    pw = validate_password(password, u)
+
+    existing = _run_query(
+        "SELECT id FROM users WHERE username_lower = ?",
+        (u_lower,),
+        fetch="one",
+    )
+    if existing is not None:
+        raise ValueError("Username is already taken.")
+
+    pw_hash = hash_password(pw)
+    now = int(time.time())
+    avatar_color = secrets.randbelow(10)
+    invite = _gen_invite_code()
+
+    if _use_postgres():
+        row = _run_query(
+            """
+            INSERT INTO users (
+                username, username_lower, display_name, full_name, password_hash,
+                about, avatar_color, avatar_data, created_at, last_seen_at,
+                is_active, role, invite_code
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            RETURNING id
+            """,
+            (
+                u,
+                u_lower,
+                clean_disp,
+                clean_full,
+                pw_hash,
+                "Hey there! I am using NetChat",
+                avatar_color,
+                None,
+                now,
+                now,
+                role,
+                invite,
+            ),
+            fetch="one",
+        )
+        uid = int(row["id"])
+    else:
+        uid = int(
+            _run_query(
+                """
+                INSERT INTO users (
+                    username, username_lower, display_name, full_name, password_hash,
+                    about, avatar_color, avatar_data, created_at, last_seen_at,
+                    is_active, role, invite_code
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    u,
+                    u_lower,
+                    clean_disp,
+                    clean_full,
+                    pw_hash,
+                    "Hey there! I am using NetChat",
+                    avatar_color,
+                    None,
+                    now,
+                    now,
+                    role,
+                    invite,
+                ),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+
+    _run_query(
+        """
+        INSERT INTO user_settings (user_id, last_seen_visibility, read_receipts, discoverable, who_can_message)
+        VALUES (?, 'everyone', 1, 1, 'everyone')
+        ON CONFLICT(user_id) DO NOTHING
+        """,
+        (uid,),
+    )
+    user = get_user_by_id(uid)
+    assert user is not None
+    return user
+
+
+def get_user_by_id(user_id: int) -> dict[str, Any] | None:
+    """Return public user dict by id, or None."""
+    row = _run_query("SELECT * FROM users WHERE id = ?", (user_id,), fetch="one")
+    return _public_user(row) if row else None
+
+
+def get_user_by_username(username: str) -> dict[str, Any] | None:
+    """Return public user dict by case-insensitive username, or None."""
+    row = _run_query(
+        "SELECT * FROM users WHERE username_lower = ?",
+        (str(username or "").strip().lower(),),
+        fetch="one",
+    )
+    return _public_user(row) if row else None
+
+
+def authenticate_user(username: str, password: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Verify credentials; returns (user, error_reason). Always runs hash check for timing."""
+    u_lower = str(username or "").strip().lower()
+    row = _run_query(
+        "SELECT * FROM users WHERE username_lower = ?",
+        (u_lower,),
+        fetch="one",
+    )
+    if row is None:
+        verify_password(password, _DUMMY_HASH)
+        return None, "Invalid username or password"
+
+    ok = verify_password(password, row["password_hash"])
+    if not ok:
+        return None, "Invalid username or password"
+
+    if not bool(row["is_active"]):
+        return None, "Account is inactive or deleted"
+
+    if is_banned(row["username"]) or is_banned(f"uid:{row['id']}"):
+        return None, "This account is banned"
+
+    return _public_user(row), None
+
+
+def update_user_profile(user_id: int, updates: dict[str, Any]) -> dict[str, Any]:
+    """Update allowed profile fields (display_name, full_name, about, avatar_color, avatar_data)."""
+    user = _run_query("SELECT * FROM users WHERE id = ?", (user_id,), fetch="one")
+    if user is None:
+        raise ValueError("User not found")
+
+    disp = user["display_name"]
+    full = user["full_name"]
+    about = user["about"]
+    color = int(user["avatar_color"])
+    av_data = user["avatar_data"]
+
+    if "display_name" in updates and updates["display_name"] is not None:
+        disp = clean_unicode_name(updates["display_name"])
+        if len(disp) < 1 or len(disp) > 30:
+            raise ValueError("Display name must be 1 to 30 characters.")
+    if "full_name" in updates and updates["full_name"] is not None:
+        full = clean_unicode_name(updates["full_name"])
+        if len(full) < 2 or len(full) > 60:
+            raise ValueError("Full name must be 2 to 60 characters.")
+    if "about" in updates and updates["about"] is not None:
+        about = clean_unicode_name(updates["about"])[:160]
+    if "avatar_color" in updates and updates["avatar_color"] is not None:
+        try:
+            color = int(updates["avatar_color"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("avatar_color must be an integer 0..9") from exc
+        if color < 0 or color > 9:
+            raise ValueError("avatar_color must be between 0 and 9")
+    if "avatar_data" in updates:
+        raw_av = updates["avatar_data"]
+        if raw_av is None or raw_av == "":
+            av_data = None
+        else:
+            s = str(raw_av)
+            if not s.startswith("data:image/jpeg;base64,") and not s.startswith("data:image/png;base64,"):
+                raise ValueError("Avatar must be a JPEG or PNG data URL.")
+            if len(s.encode("utf-8")) > 100 * 1024:
+                raise ValueError("Avatar image exceeds 100 KB limit.")
+            av_data = s
+
+    _run_query(
+        """
+        UPDATE users
+        SET display_name = ?, full_name = ?, about = ?, avatar_color = ?, avatar_data = ?
+        WHERE id = ?
+        """,
+        (disp, full, about, color, av_data, user_id),
+    )
+    updated = get_user_by_id(user_id)
+    assert updated is not None
+    return updated
+
+
+def change_user_password(
+    user_id: int,
+    old_password: str,
+    new_password: str,
+    keep_token_hash: str | None = None,
+) -> None:
+    """Verify old password, set new password, and revoke other sessions."""
+    row = _run_query("SELECT * FROM users WHERE id = ?", (user_id,), fetch="one")
+    if row is None:
+        raise ValueError("User not found")
+    if not verify_password(old_password, row["password_hash"]):
+        raise ValueError("Current password is incorrect.")
+    pw = validate_password(new_password, row["username"])
+    new_hash = hash_password(pw)
+    _run_query("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, user_id))
+    delete_all_sessions(user_id, keep_token_hash=keep_token_hash)
+
+
+def regenerate_invite_code(user_id: int) -> str:
+    """Generate a new unique invite_code for the user."""
+    code = _gen_invite_code()
+    _run_query("UPDATE users SET invite_code = ? WHERE id = ?", (code, user_id))
+    return code
+
+
+def delete_user_account(user_id: int, password: str, typed_username: str) -> None:
+    """Soft-delete and anonymize account after verifying password and typed username."""
+    row = _run_query("SELECT * FROM users WHERE id = ?", (user_id,), fetch="one")
+    if row is None:
+        raise ValueError("User not found")
+    if not verify_password(password, row["password_hash"]):
+        raise ValueError("Incorrect password.")
+    if str(typed_username or "").strip().lower() != row["username_lower"]:
+        raise ValueError("Typed username does not match.")
+
+    anon_lower = f"deleted_{user_id}_{int(time.time())}"
+    _run_query(
+        """
+        UPDATE users
+        SET is_active = 0,
+            username = ?,
+            username_lower = ?,
+            display_name = 'Deleted user',
+            full_name = 'Deleted user',
+            about = '',
+            avatar_data = NULL
+        WHERE id = ?
+        """,
+        (anon_lower, anon_lower, user_id),
+    )
+    delete_all_sessions(user_id)
+
+
+def get_user_settings(user_id: int) -> dict[str, Any]:
+    """Return privacy settings for user_id."""
+    row = _run_query("SELECT * FROM user_settings WHERE user_id = ?", (user_id,), fetch="one")
+    if row is None:
+        return {
+            "last_seen_visibility": "everyone",
+            "read_receipts": True,
+            "discoverable": True,
+            "who_can_message": "everyone",
+        }
+    return {
+        "last_seen_visibility": row["last_seen_visibility"],
+        "read_receipts": bool(row["read_receipts"]),
+        "discoverable": bool(row["discoverable"]),
+        "who_can_message": row["who_can_message"],
+    }
+
+
+def update_user_settings(user_id: int, updates: dict[str, Any]) -> dict[str, Any]:
+    """Validate and persist privacy settings."""
+    cur = get_user_settings(user_id)
+    lsv = str(updates.get("last_seen_visibility", cur["last_seen_visibility"]))
+    if lsv not in {"everyone", "contacts", "nobody"}:
+        raise ValueError("Invalid last_seen_visibility")
+    wcm = str(updates.get("who_can_message", cur["who_can_message"]))
+    if wcm not in {"everyone", "contacts"}:
+        raise ValueError("Invalid who_can_message")
+    rr = 1 if bool(updates.get("read_receipts", cur["read_receipts"])) else 0
+    disc = 1 if bool(updates.get("discoverable", cur["discoverable"])) else 0
+
+    _run_query(
+        """
+        INSERT INTO user_settings (user_id, last_seen_visibility, read_receipts, discoverable, who_can_message)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            last_seen_visibility = EXCLUDED.last_seen_visibility,
+            read_receipts = EXCLUDED.read_receipts,
+            discoverable = EXCLUDED.discoverable,
+            who_can_message = EXCLUDED.who_can_message
+        """,
+        (user_id, lsv, rr, disc, wcm),
+    )
+    return get_user_settings(user_id)
+
+
+def hash_session_token(raw_token: str) -> str:
+    """Return SHA-256 hex digest of a session token."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def create_session(user_id: int, device_label: str = "Browser", ip: str = "") -> tuple[str, dict[str, Any]]:
+    """Create a 30-day session, storing only sha256(token)."""
+    raw_token = secrets.token_urlsafe(32)
+    t_hash = hash_session_token(raw_token)
+    now = int(time.time())
+    expires_at = now + 30 * 86400
+    clean_dev = clean_unicode_name(device_label)[:40] or "Unknown"
+    if _use_postgres():
+        row = _run_query(
+            """
+            INSERT INTO sessions (user_id, token_hash, created_at, expires_at, last_used_at, device_label, ip)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            RETURNING id
+            """,
+            (user_id, t_hash, now, expires_at, now, clean_dev, ip[:64]),
+            fetch="one",
+        )
+        sid = int(row["id"])
+    else:
+        sid = int(
+            _run_query(
+                """
+                INSERT INTO sessions (user_id, token_hash, created_at, expires_at, last_used_at, device_label, ip)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (user_id, t_hash, now, expires_at, now, clean_dev, ip[:64]),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+    return raw_token, {
+        "id": sid,
+        "user_id": user_id,
+        "created_at": now,
+        "expires_at": expires_at,
+        "last_used_at": now,
+        "device_label": clean_dev,
+        "ip": ip[:64],
+    }
+
+
+def get_session_by_token(raw_token: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Validate token, check expiry, active user & ban; return (session, user) or None."""
+    if not raw_token:
+        return None
+    t_hash = hash_session_token(raw_token)
+    row = _run_query("SELECT * FROM sessions WHERE token_hash = ?", (t_hash,), fetch="one")
+    if row is None:
+        return None
+    now = int(time.time())
+    if int(row["expires_at"]) <= now:
+        _run_query("DELETE FROM sessions WHERE id = ?", (row["id"],))
+        return None
+    u_row = _run_query("SELECT * FROM users WHERE id = ?", (row["user_id"],), fetch="one")
+    if u_row is None or not bool(u_row["is_active"]):
+        return None
+    if is_banned(u_row["username"]) or is_banned(f"uid:{u_row['id']}"):
+        return None
+    _run_query("UPDATE sessions SET last_used_at = ? WHERE id = ?", (now, row["id"]))
+    _run_query("UPDATE users SET last_seen_at = ? WHERE id = ?", (now, u_row["id"]))
+    return dict(row), _public_user(u_row)
+
+
+def list_user_sessions(user_id: int, current_token_hash: str | None = None) -> list[dict[str, Any]]:
+    """Return active sessions for user_id."""
+    now = int(time.time())
+    rows = _run_query(
+        """
+        SELECT id, created_at, expires_at, last_used_at, device_label, ip, token_hash
+        FROM sessions
+        WHERE user_id = ? AND expires_at > ?
+        ORDER BY last_used_at DESC
+        """,
+        (user_id, now),
+        fetch="all",
+    )
+    out = []
+    for r in rows:
+        out.append(
+            {
+                "id": int(r["id"]),
+                "created_at": int(r["created_at"]),
+                "expires_at": int(r["expires_at"]),
+                "last_used_at": int(r["last_used_at"]),
+                "device_label": r["device_label"],
+                "ip": r["ip"],
+                "current": bool(current_token_hash and r["token_hash"] == current_token_hash),
+            }
+        )
+    return out
+
+
+def delete_session(user_id: int, session_id: int) -> bool:
+    """Delete a specific session owned by user_id."""
+    cnt = _run_query(
+        "DELETE FROM sessions WHERE id = ? AND user_id = ?",
+        (session_id, user_id),
+        fetch="rowcount",
+    )
+    return bool(cnt and cnt > 0)
+
+
+def delete_session_by_token(raw_token: str) -> None:
+    """Delete session matching raw_token."""
+    if not raw_token:
+        return
+    _run_query("DELETE FROM sessions WHERE token_hash = ?", (hash_session_token(raw_token),))
+
+
+def delete_all_sessions(user_id: int, keep_token_hash: str | None = None) -> None:
+    """Delete all sessions for user_id, optionally keeping one session."""
+    if keep_token_hash:
+        _run_query(
+            "DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
+            (user_id, keep_token_hash),
+        )
+    else:
+        _run_query("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+
+
+def touch_user_last_seen(user_id: int) -> None:
+    """Update last_seen_at for user_id."""
+    _run_query("UPDATE users SET last_seen_at = ? WHERE id = ?", (int(time.time()), user_id))
