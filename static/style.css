@@ -901,3 +901,120 @@ input[type="password"] {
   font-weight: 600;
   text-decoration: underline;
 }
+
+
+/* ===== Phase 6B-4: Network Info Bar, Layer Map & Architecture ===== */
+.net-info-bar {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+  padding: 6px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.net-info-bar strong {
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.trace-btn {
+  margin-left: auto;
+  padding: 1px 6px;
+  font-size: 0.68rem;
+}
+
+.layer-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+  overflow-y: auto;
+}
+
+.layer-box {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.82rem;
+}
+
+.layer-app   { border-left-color: #a855f7; }
+.layer-trans { border-left-color: #38bdf8; }
+.layer-net   { border-left-color: #22c55e; }
+.layer-link  { border-left-color: #f59e0b; }
+
+.layer-data {
+  font-size: 0.76rem;
+  color: #cbd5e1;
+  max-height: 70px;
+  overflow-y: auto;
+}
+
+.layer-arrow {
+  text-align: center;
+  color: var(--muted);
+  font-weight: 700;
+}
+
+/* Architecture diagram page */
+.arch-diagram {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 24px;
+}
+
+.arch-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 16px;
+}
+
+.arch-box {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+  text-align: center;
+}
+
+.arch-box h2,
+.arch-box h3 {
+  margin: 0 0 6px;
+}
+
+.arch-box p {
+  margin: 4px 0;
+}
+
+.arch-client-ws  { border-top: 4px solid #38bdf8; }
+.arch-client-tcp { border-top: 4px solid #22c55e; }
+.arch-hub        { border: 2px solid #a855f7; }
+.arch-db         { border-top: 4px solid #f59e0b; }
+.arch-dash       { border-top: 4px solid #ec4899; }
+
+.arch-arrows {
+  display: flex;
+  justify-content: space-around;
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+
+.arch-pills {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}

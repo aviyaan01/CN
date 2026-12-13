@@ -26,8 +26,10 @@
       </form>
       <p id="join-error" class="error-text" hidden></p>
       <div class="join-footer nav-links">
-        <a href="/lifecycle" class="link-muted">Lifecycle Panel</a>
-        <a href="/dashboard" class="link-muted">Network Dashboard</a>
+        <a href="/" class="link-muted">Chat</a>
+        <a href="/lifecycle" class="link-muted">Lifecycle</a>
+        <a href="/dashboard" class="link-muted">Dashboard</a>
+        <a href="/architecture" class="link-muted">Architecture</a>
       </div>
     </div>
   </main>
@@ -47,11 +49,22 @@
       </div>
       <div class="chat-header-right">
         <button id="protocol-toggle" type="button" class="btn">Protocol Viewer</button>
+        <button id="layer-map-toggle" type="button" class="btn">Layer Map</button>
+        <a href="/" class="link-muted">Chat</a>
         <a href="/lifecycle" class="link-muted">Lifecycle</a>
         <a href="/dashboard" class="link-muted">Dashboard</a>
+        <a href="/architecture" class="link-muted">Architecture</a>
         <span id="chat-ws-status" class="ws-badge ws-reconnecting">Connecting...</span>
       </div>
     </header>
+
+    <!-- Compact Network Info bar -->
+    <div id="net-info-bar" class="net-info-bar">
+      <span>Server: <strong id="net-server">—</strong></span>
+      <span>Transport: <strong id="net-type">WebSocket (TCP)</strong></span>
+      <span>Encryption: <strong id="net-enc">OFF</strong></span>
+      <span>Latency: <strong id="net-latency">—</strong></span>
+    </div>
 
     <div class="chat-layout">
       <!-- Sidebar: Rooms + Online Users -->
@@ -128,13 +141,44 @@
         </form>
       </section>
 
-      <!-- Protocol viewer side panel -->
+      <!-- Protocol viewer / Layer map side panel -->
       <aside id="protocol-panel" class="card protocol-panel" hidden>
         <div class="section-header">
           <h2 class="section-title">Protocol Viewer</h2>
           <button id="protocol-clear" type="button" class="btn-mini">Clear</button>
         </div>
         <div id="protocol-log" class="protocol-log"></div>
+      </aside>
+
+      <aside id="layer-map-panel" class="card protocol-panel" hidden>
+        <div class="section-header">
+          <h2 class="section-title">TCP/IP Layer Map</h2>
+          <button id="layer-map-close" type="button" class="btn-mini">Close</button>
+        </div>
+        <p class="hint-text">Click Trace on any message to inspect its 4 layers.</p>
+        <div class="layer-stack">
+          <div class="layer-box layer-app">
+            <strong>4. Application Layer</strong>
+            <div id="layer-app-proto" class="hint-text">—</div>
+            <div id="layer-app-data" class="mono layer-data">—</div>
+          </div>
+          <div class="layer-arrow">&darr;</div>
+          <div class="layer-box layer-trans">
+            <strong>3. Transport Layer</strong>
+            <div id="layer-trans-info" class="mono layer-data">—</div>
+          </div>
+          <div class="layer-arrow">&darr;</div>
+          <div class="layer-box layer-net">
+            <strong>2. Network Layer</strong>
+            <div id="layer-net-info" class="mono layer-data">—</div>
+            <div id="layer-net-ttl" class="hint-text">—</div>
+          </div>
+          <div class="layer-arrow">&darr;</div>
+          <div class="layer-box layer-link">
+            <strong>1. Link Layer</strong>
+            <div id="layer-link-info" class="hint-text">—</div>
+          </div>
+        </div>
       </aside>
     </div>
   </div>

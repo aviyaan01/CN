@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Any
 
-from fastapi import FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -102,6 +102,28 @@ def lifecycle_page() -> FileResponse:
 def dashboard_page() -> FileResponse:
     """Serve the Admin Network Dashboard HTML page."""
     return FileResponse(STATIC_DIR / "dashboard.html")
+
+
+@app.get("/architecture")
+def architecture_page() -> FileResponse:
+    """Serve the NetChat architecture diagram page."""
+    return FileResponse(STATIC_DIR / "architecture.html")
+
+
+@app.get("/api/layer-info")
+def layer_info(request: Request) -> dict[str, Any]:
+    """Return TCP/IP 4-layer display metadata for the browser Layer Map."""
+    return {
+        "server_ip": request.url.hostname or HOST,
+        "web_port": request.url.port or WEB_PORT,
+        "tcp_port": TCP_PORT,
+        "client_ip": request.client.host if request.client else "127.0.0.1",
+        "client_port": request.client.port if request.client else 0,
+        "protocol_ws": "WebSocket frames over HTTP",
+        "protocol_tcp": "Custom JSON chat protocol on TCP",
+        "ttl_note": "IPv4 packet with TTL (hop limit)",
+        "link_note": "MAC addresses are not visible to the app; see arp -a and Wireshark",
+    }
 
 
 @app.get("/files/{file_id}")

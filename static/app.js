@@ -41,6 +41,20 @@
   const protocolLogEl = document.getElementById("protocol-log");
   const protocolClearBtn = document.getElementById("protocol-clear");
 
+  const layerMapToggleBtn = document.getElementById("layer-map-toggle");
+  const layerMapPanelEl = document.getElementById("layer-map-panel");
+  const layerMapCloseBtn = document.getElementById("layer-map-close");
+  const layerAppProtoEl = document.getElementById("layer-app-proto");
+  const layerAppDataEl = document.getElementById("layer-app-data");
+  const layerTransInfoEl = document.getElementById("layer-trans-info");
+  const layerNetInfoEl = document.getElementById("layer-net-info");
+  const layerNetTtlEl = document.getElementById("layer-net-ttl");
+  const layerLinkInfoEl = document.getElementById("layer-link-info");
+
+  const netServerEl = document.getElementById("net-server");
+  const netEncEl = document.getElementById("net-enc");
+  const netLatencyEl = document.getElementById("net-latency");
+
   const hasWebCrypto = Boolean(window.crypto && window.crypto.subtle);
   const utf8Enc = new TextEncoder();
   const utf8Dec = new TextDecoder();
@@ -79,6 +93,8 @@
   let aesKey = null;
   let encEnabled = false;
   let pendingAckResolve = null;
+  let layerInfo = null;
+  let lastPingSentAt = null;
   const knownRooms = new Set(["general"]);
 
   function logProtocol(direction, obj) {
@@ -292,6 +308,45 @@
     encEnabled = on;
     encToggleEl.checked = on;
     encLockEl.textContent = on ? "🔒" : "🔓";
+    netEncEl.textContent = on ? "ON (AES-256-GCM)" : "OFF";
+  }
+
+  function showSidePanel(panelName) {
+    protocolPanelEl.hidden = panelName !== "protocol";
+    layerMapPanelEl.hidden = panelName !== "layer";
+    chatLayoutEl.classList.toggle("with-protocol", panelName !== null);
+  }
+
+  function renderLayerMap(rawMsg) {
+    showSidePanel("layer");
+    const info = layerInfo || {
+      server_ip: window.location.hostname || "127.0.0.1",
+      web_port: window.location.port || "8000",
+      tcp_port: 55555,
+      client_ip: "127.0.0.1",
+      client_port: "ephemeral",
+      protocol_ws: "WebSocket frames over HTTP",
+      ttl_note: "IPv4 packet with TTL (hop limit)",
+      link_note: "MAC addresses are not visible to the app; see arp -a and Wireshark",
+    };
+
+    layerAppProtoEl.textContent = info.protocol_ws;
+    layerAppDataEl.textContent = JSON.stringify(rawMsg);
+    layerTransInfoEl.textContent = `TCP | src port ${info.client_port} -> dst port ${info.web_port} (TCP chat port: ${info.tcp_port})`;
+    layerNetInfoEl.textContent = `IP | ${info.client_ip} -> ${info.server_ip}`;
+    layerNetTtlEl.textContent = info.ttl_note;
+    layerLinkInfoEl.textContent = info.link_note;
+  }
+
+  async function loadLayerInfo() {
+    try {
+      const res = await fetch("/api/layer-info");
+      if (!res.ok) return;
+      layerInfo = await res.json();
+      netServerEl.textContent = `${layerInfo.server_ip}:${layerInfo.web_port}`;
+    } catch {
+      netServerEl.textContent = window.location.host;
+    }
   }
 
   function setStatus(text, connected) {
@@ -384,7 +439,7 @@
     messagesEl.scrollTop = messagesEl.scrollHeight;
   }
 
-  function appendMessageRow({ kind, sender, text, ts, isPrivate, isAnnouncement, isHistory, fileUrl, fileName }) {
+  function appendMessageRow({ kind, sender, text, ts, isPrivate, isAnnouncement, isHistory, fileUrl, fileName, rawMsg }) {
     const row = document.createElement("div");
     if (kind === "system") {
       row.className = "msg-row msg-system";
@@ -423,6 +478,15 @@
       meta.appendChild(senderSpan);
       meta.appendChild(timeSpan);
 
+      if (rawMsg) {
+        const traceBtn = document.createElement("button");
+        traceBtn.type = "button";
+        traceBtn.className = "btn-mini trace-btn";
+        traceBtn.textContent = "Trace";
+        traceBtn.addEventListener("click", () => renderLayerMap(rawMsg));
+        meta.appendChild(traceBtn);
+      }
+
       const body = document.createElement("div");
       body.className = "msg-text";
       body.textContent = text;
@@ -455,6 +519,14 @@
   async function handleServerMessage(msg) {
     if (msg.type === "ping") {
       sendWs({ type: "pong", id: msg.id });
+      return;
+    }
+
+    if (msg.type === "pong") {
+      if (lastPingSentAt !== null) {
+        netLatencyEl.textContent = `${Date.now() - lastPingSentAt} ms`;
+        lastPingSentAt = null;
+      }
       return;
     }
 
@@ -583,6 +655,7 @@
         isHistory,
         fileUrl: msg.file_url,
         fileName: msg.file_name,
+        rawMsg: msg,
       });
     }
   }
@@ -602,7 +675,14 @@
 
     ws.addEventListener("open", () => {
       setStatus("Connected", true);
+      loadLayerInfo();
       sendWs({ type: "join", user: myNick });
+      setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          lastPingSentAt = Date.now();
+          ws.send(JSON.stringify({ type: "ping" }));
+        }
+      }, 10000);
     });
 
     ws.addEventListener("message", (ev) => {
@@ -693,8 +773,16 @@
 
   protocolToggleBtn.addEventListener("click", () => {
     const show = protocolPanelEl.hidden;
-    protocolPanelEl.hidden = !show;
-    chatLayoutEl.classList.toggle("with-protocol", show);
+    showSidePanel(show ? "protocol" : null);
+  });
+
+  layerMapToggleBtn.addEventListener("click", () => {
+    const show = layerMapPanelEl.hidden;
+    showSidePanel(show ? "layer" : null);
+  });
+
+  layerMapCloseBtn.addEventListener("click", () => {
+    showSidePanel(null);
   });
 
   protocolClearBtn.addEventListener("click", () => {

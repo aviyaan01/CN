@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NetChat — Architecture</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div>
+        <h1>NetChat System Architecture</h1>
+        <p class="subtitle">Two transports (WebSocket &amp; Raw TCP) sharing one ChatHub</p>
+      </div>
+      <nav class="nav-links">
+        <a href="/" class="link-muted">Chat</a>
+        <a href="/lifecycle" class="link-muted">Lifecycle</a>
+        <a href="/dashboard" class="link-muted">Dashboard</a>
+        <a href="/architecture" class="link-muted">Architecture</a>
+      </nav>
+    </header>
+
+    <section class="card arch-diagram">
+      <!-- Top tier: Clients -->
+      <div class="arch-row">
+        <div class="arch-box arch-client-ws">
+          <h3>Browser Client</h3>
+          <p>HTML / CSS / Vanilla JS</p>
+          <p class="mono">WebSocket over HTTP (:8000)</p>
+          <p class="hint-text">WebCrypto RSA-OAEP + AES-GCM, CRC32</p>
+        </div>
+
+        <div class="arch-box arch-client-tcp">
+          <h3>Terminal Client</h3>
+          <p>Python socket + threading</p>
+          <p class="mono">Raw TCP Stream (:55555)</p>
+          <p class="hint-text">LineBuffer framing, UTF-8, CRC32</p>
+        </div>
+      </div>
+
+      <!-- Arrows down to hub -->
+      <div class="arch-arrows">
+        <span>&#8595; FastAPI asyncio Queue</span>
+        <span>&#8595; OS Threads + send_lock</span>
+      </div>
+
+      <!-- Middle tier: Shared ChatHub -->
+      <div class="arch-box arch-hub">
+        <h2>Shared ChatHub (threading.Lock)</h2>
+        <p>Rooms &bull; Broadcast &bull; Private /msg &bull; Admin Auth &bull; Heartbeat Ping/Pong</p>
+        <div class="arch-pills">
+          <span class="pill">JSON Line Protocol</span>
+          <span class="pill">RSA + AES-256-GCM</span>
+          <span class="pill">CRC32 + SHA-256</span>
+          <span class="pill">Token Bucket Rate Limit</span>
+          <span class="pill">Chunked File Transfer</span>
+        </div>
+      </div>
+
+      <!-- Arrows down to storage & observability -->
+      <div class="arch-arrows">
+        <span>&#8595; Persistence</span>
+        <span>&#8595; Live Observability</span>
+      </div>
+
+      <!-- Bottom tier: SQLite & Admin Panels -->
+      <div class="arch-row">
+        <div class="arch-box arch-db">
+          <h3>SQLite (netchat.db)</h3>
+          <p class="mono">bans &amp; messages tables</p>
+          <p class="hint-text">Thread-safe lock, last 50 room history</p>
+        </div>
+
+        <div class="arch-box arch-dash">
+          <h3>Admin Panels (Token Auth)</h3>
+          <p class="mono">/lifecycle &amp; /dashboard</p>
+          <p class="hint-text">Socket calls, throughput, latency, logs</p>
+        </div>
+      </div>
+    </section>
+  </div>
+</body>
+</html>
