@@ -18,8 +18,16 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import netstats
-from app.config import ADMIN_PASSWORD, BACKLOG, ENABLE_TCP_SERVER, HOST, TCP_PORT, WEB_PORT
+from app import netstats, nettools
+from app.config import (
+    ADMIN_PASSWORD,
+    BACKLOG,
+    ENABLE_NETWORK_TOOLS,
+    ENABLE_TCP_SERVER,
+    HOST,
+    TCP_PORT,
+    WEB_PORT,
+)
 from app.crypto import load_or_create_server_key
 from app.db import init_db
 from app.events import get_app_logs, get_events, log_app, subscribe, unsubscribe
@@ -115,6 +123,98 @@ def dashboard_page() -> FileResponse:
 def architecture_page() -> FileResponse:
     """Serve the NetChat architecture diagram page."""
     return FileResponse(STATIC_DIR / "architecture.html")
+
+
+@app.get("/network-lab")
+def network_lab_page() -> FileResponse:
+    """Serve the admin-only Network Lab diagnostics page."""
+    if not ENABLE_NETWORK_TOOLS:
+        raise HTTPException(status_code=404, detail="Network tools disabled")
+    return FileResponse(STATIC_DIR / "network-lab.html")
+
+
+@app.get("/api/nettools/interfaces")
+def nettools_interfaces(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """Return server network interfaces (admin only)."""
+    if not ENABLE_NETWORK_TOOLS:
+        raise HTTPException(status_code=404, detail="Network tools disabled")
+    _require_admin_header(authorization)
+    return nettools.get_interfaces()
+
+
+@app.get("/api/nettools/ports")
+def nettools_ports(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """Return listening ports on the server (admin only)."""
+    if not ENABLE_NETWORK_TOOLS:
+        raise HTTPException(status_code=404, detail="Network tools disabled")
+    _require_admin_header(authorization)
+    return nettools.get_listening_ports()
+
+
+@app.websocket("/ws/nettools")
+async def ws_nettools(websocket: WebSocket) -> None:
+    """Stream whitelisted network tool output lines to an authenticated admin."""
+    if not ENABLE_NETWORK_TOOLS:
+        await websocket.close(code=1008)
+        return
+
+    token = websocket.query_params.get("token")
+    if not _verify_admin_token(token):
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+    async def _writer() -> None:
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                await websocket.send_json(item)
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+
+    writer_task = asyncio.create_task(_writer())
+    try:
+        while True:
+            req = await websocket.receive_json()
+            tool = str(req.get("tool", ""))
+            host = req.get("host")
+
+            def on_line(line: str) -> None:
+                try:
+                    loop.call_soon_threadsafe(
+                        queue.put_nowait, {"line": line, "done": False}
+                    )
+                except RuntimeError:
+                    pass
+
+            def on_done(code: int) -> None:
+                try:
+                    loop.call_soon_threadsafe(
+                        queue.put_nowait, {"done": True, "exit": code}
+                    )
+                except RuntimeError:
+                    pass
+
+            try:
+                nettools.run_streaming(tool, host, token, on_line, on_done)
+            except nettools.ToolError as exc:
+                await queue.put({"line": f"Error: {exc}", "done": True, "exit": 1})
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        try:
+            queue.put_nowait(None)
+        except RuntimeError:
+            pass
+        try:
+            await writer_task
+        except Exception:
+            writer_task.cancel()
 
 
 @app.get("/api/layer-info")

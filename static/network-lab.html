@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NetChat — Network Lab</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <!-- Admin login gate -->
+  <div id="lab-login" class="join-screen" hidden>
+    <div class="card join-card">
+      <h2>Admin Network Lab Login</h2>
+      <p class="subtitle">Enter admin password to run server-side network diagnostics</p>
+      <form id="lab-login-form" class="join-form">
+        <input
+          id="lab-password"
+          type="password"
+          placeholder="Admin password"
+          autocomplete="current-password"
+          required
+        />
+        <button type="submit" class="btn btn-primary">Unlock Network Lab</button>
+      </form>
+      <p id="lab-login-error" class="error-text" hidden></p>
+      <div class="nav-links">
+        <a href="/" class="link-muted">Chat</a>
+        <a href="/lifecycle" class="link-muted">Lifecycle</a>
+        <a href="/dashboard" class="link-muted">Dashboard</a>
+        <a href="/architecture" class="link-muted">Architecture</a>
+        <a href="/network-lab" class="link-muted">Network Lab</a>
+      </div>
+    </div>
+  </div>
+
+  <div id="lab-main" class="page" hidden>
+    <header class="topbar">
+      <div>
+        <h1>NetChat Network Lab</h1>
+        <p class="subtitle">Whitelisted server-side OS diagnostics</p>
+      </div>
+      <nav class="nav-links">
+        <a href="/" class="link-muted">Chat</a>
+        <a href="/lifecycle" class="link-muted">Lifecycle</a>
+        <a href="/dashboard" class="link-muted">Dashboard</a>
+        <a href="/architecture" class="link-muted">Architecture</a>
+        <a href="/network-lab" class="link-muted">Network Lab</a>
+        <span id="lab-ws-status" class="ws-badge ws-reconnecting">Connecting...</span>
+      </nav>
+    </header>
+
+    <div class="card server-note-banner">
+      <strong>Server OS: <span id="lab-os">—</span></strong>
+      <span>All results below are measured from the <strong>SERVER machine</strong>, not your browser.</span>
+    </div>
+
+    <!-- Tabs -->
+    <div class="lab-tabs" role="tablist">
+      <button type="button" class="btn tab-btn active" data-tab="interfaces">Interfaces</button>
+      <button type="button" class="btn tab-btn" data-tab="ports">Ports</button>
+      <button type="button" class="btn tab-btn" data-tab="arp">ARP</button>
+      <button type="button" class="btn tab-btn" data-tab="routes">Routes</button>
+      <button type="button" class="btn tab-btn" data-tab="ping">Ping</button>
+      <button type="button" class="btn tab-btn" data-tab="trace">Trace</button>
+    </div>
+
+    <!-- Interfaces & Ports Table Panel -->
+    <section id="lab-table-panel" class="card">
+      <div class="section-header">
+        <h2 id="table-title" class="section-title">Network Interfaces</h2>
+        <button id="table-refresh-btn" type="button" class="btn">Refresh</button>
+      </div>
+      <p id="table-warning" class="error-text" hidden></p>
+      <div class="table-wrap">
+        <table>
+          <thead id="lab-thead"></thead>
+          <tbody id="lab-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Terminal Output Panel (ARP, Routes, Ping, Trace) -->
+    <section id="lab-term-panel" class="card" hidden>
+      <div class="section-header">
+        <h2 id="term-title" class="section-title">Tool Output</h2>
+        <div class="nav-links">
+          <div id="host-wrap" class="host-wrap" hidden>
+            <input
+              id="host-input"
+              type="text"
+              placeholder="Host or IP (e.g. 8.8.8.8)"
+              value="8.8.8.8"
+            />
+          </div>
+          <button id="run-tool-btn" type="button" class="btn btn-primary">
+            <span id="run-spinner" class="spinner" hidden></span>
+            <span id="run-label">Run</span>
+          </button>
+          <button id="copy-term-btn" type="button" class="btn">Copy</button>
+          <button id="clear-term-btn" type="button" class="btn">Clear</button>
+        </div>
+      </div>
+
+      <p id="tool-error" class="error-text" hidden></p>
+
+      <!-- Ping parsed summary -->
+      <div id="ping-summary" class="ping-summary" hidden>
+        <span>Sent: <strong id="ping-sent">—</strong></span>
+        <span>Received: <strong id="ping-recv">—</strong></span>
+        <span>Loss: <strong id="ping-loss">—</strong></span>
+        <span>RTT (min/avg/max): <strong id="ping-rtt">—</strong></span>
+      </div>
+
+      <pre id="term-output" class="term-output"></pre>
+    </section>
+
+    <!-- How to read this card -->
+    <section class="card help-card">
+      <h3 class="section-title">How to read this</h3>
+      <p id="how-to-read" class="hint-text"></p>
+    </section>
+  </div>
+
+  <script src="/static/network-lab.js"></script>
+</body>
+</html>
