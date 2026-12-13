@@ -1,4 +1,4 @@
-"""Raw TCP terminal client for NetChat (Phase 1: plain-text UTF-8).
+"""JSON-protocol TCP terminal client for NetChat (Phase 2).
 
 Usage:
     python clients/tcp_client.py [host] [port]
@@ -6,9 +6,18 @@ Defaults to 127.0.0.1 and 55555.
 """
 
 import argparse
+from datetime import datetime
+from pathlib import Path
 import socket
 import sys
 import threading
+
+# Allow running directly as `python clients/tcp_client.py` from any directory
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from app.protocol import LineBuffer, ProtocolError, build, parse
 
 
 def _configure_utf8_stdio() -> None:
@@ -18,18 +27,66 @@ def _configure_utf8_stdio() -> None:
             stream.reconfigure(encoding="utf-8", errors="replace")
 
 
+def _format_ts(ts: object) -> str:
+    """Format a unix timestamp into HH:MM:SS."""
+    if isinstance(ts, (int, float)):
+        return datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+    return datetime.now().strftime("%H:%M:%S")
+
+
+def _print_message(msg: dict) -> None:
+    """Pretty-print an incoming protocol message to the terminal."""
+    mtype = msg.get("type")
+    ts_str = _format_ts(msg.get("ts"))
+    room = msg.get("room", "general")
+
+    if mtype == "chat":
+        sender = msg.get("from", "?")
+        text = msg.get("text", "")
+        if msg.get("private"):
+            to_user = msg.get("to", "?")
+            print(f"[{ts_str}] [{room}] (private {sender} -> {to_user}): {text}", flush=True)
+        else:
+            print(f"[{ts_str}] [{room}] {sender}: {text}", flush=True)
+    elif mtype == "join":
+        print(f"[{ts_str}] * {msg.get('user')} joined #{room}", flush=True)
+    elif mtype == "leave":
+        print(f"[{ts_str}] * {msg.get('user')} left #{room}", flush=True)
+    elif mtype == "users":
+        users = ", ".join(msg.get("users", []))
+        print(f"[#{room}] Users ({len(msg.get('users', []))}): {users}", flush=True)
+    elif mtype == "error":
+        print(f"[ERROR] {msg.get('text', '')}", flush=True)
+    elif mtype == "pong":
+        print(f"[{ts_str}] [pong]", flush=True)
+    else:
+        print(f"[{mtype}] {msg}", flush=True)
+
+
 def _receive_loop(sock: socket.socket, stop_event: threading.Event) -> None:
-    """Background thread: receive UTF-8 messages from the server and print them."""
+    """Background thread: frame incoming JSON lines and print parsed messages."""
+    buf = LineBuffer()
     try:
         while not stop_event.is_set():
-            # recv(1024) blocks until data arrives or the server closes the connection
+            # recv(1024) blocks until TCP bytes arrive or the server closes
             data = sock.recv(1024)
             if not data:
                 print("\n[Disconnected from server]", flush=True)
                 stop_event.set()
                 break
-            text = data.decode("utf-8", errors="replace")
-            print(f"\n{text}", flush=True)
+
+            try:
+                lines = buf.feed(data)
+            except ProtocolError as exc:
+                print(f"\n[Protocol error] {exc}", flush=True)
+                continue
+
+            for line in lines:
+                try:
+                    msg = parse(line)
+                    _print_message(msg)
+                except ProtocolError as exc:
+                    print(f"\n[Protocol error] {exc}", flush=True)
     except OSError:
         if not stop_event.is_set():
             print("\n[Connection closed]", flush=True)
@@ -37,7 +94,7 @@ def _receive_loop(sock: socket.socket, stop_event: threading.Event) -> None:
 
 
 def run_client(host: str, port: int) -> None:
-    """Connect to the TCP chat server and handle send/receive loops."""
+    """Connect to the TCP server, join with a nickname, and chat."""
     _configure_utf8_stdio()
     stop_event = threading.Event()
 
@@ -49,15 +106,16 @@ def run_client(host: str, port: int) -> None:
         print(f"Connected to {host}:{port}", flush=True)
 
         nickname = input("Enter nickname: ").strip()
-        # sendall() transmits the nickname bytes over the TCP stream
-        sock.sendall(nickname.encode("utf-8"))
+        join_wire = build("join", user=nickname)
+        # sendall() transmits the initial JSON join line
+        sock.sendall(join_wire.encode("utf-8"))
 
         recv_thread = threading.Thread(
             target=_receive_loop, args=(sock, stop_event), daemon=True
         )
         recv_thread.start()
 
-        print("Type messages and press Enter (Ctrl+C to quit):", flush=True)
+        print("Type messages or /help (Ctrl+C to quit):", flush=True)
         while not stop_event.is_set():
             try:
                 line = input()
@@ -66,11 +124,12 @@ def run_client(host: str, port: int) -> None:
 
             if stop_event.is_set():
                 break
-            if not line:
+            if not line.strip():
                 continue
 
-            # sendall() sends the UTF-8 encoded chat line to the server
-            sock.sendall(line.encode("utf-8"))
+            wire = build("chat", text=line)
+            # sendall() sends the JSON chat line over the TCP stream
+            sock.sendall(wire.encode("utf-8"))
 
     except KeyboardInterrupt:
         print("\nLeaving chat...", flush=True)
@@ -86,7 +145,7 @@ def run_client(host: str, port: int) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="NetChat raw TCP client")
+    parser = argparse.ArgumentParser(description="NetChat JSON TCP client")
     parser.add_argument("host", nargs="?", default="127.0.0.1", help="Server host")
     parser.add_argument("port", nargs="?", type=int, default=55555, help="Server port")
     args = parser.parse_args()

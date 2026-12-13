@@ -1,18 +1,17 @@
-"""Raw TCP chat server for NetChat (Phase 1: plain-text UTF-8).
+"""Raw TCP chat server for NetChat (Phase 2: JSON line protocol + ChatHub).
 
-Demonstrates core TCP socket calls (socket, setsockopt, bind, listen, accept,
-recv, sendall, close) using one daemon thread per connected client.
+Demonstrates TCP socket calls (socket, setsockopt, bind, listen, accept, recv,
+sendall, close) while delegating rooms, commands, and broadcasting to ChatHub.
 """
 
 import socket
 import threading
+from typing import Any
 
 from app.config import BACKLOG, HOST, TCP_PORT
 from app.events import log_event
-
-# Connected clients mapped as {nickname: socket}; guarded by _clients_lock
-_clients: dict[str, socket.socket] = {}
-_clients_lock = threading.Lock()
+from app.hub import DEFAULT_ROOM, Client, hub
+from app.protocol import LineBuffer, ProtocolError, build, parse
 
 
 def _format_addr(addr: tuple[str, int]) -> str:
@@ -20,124 +19,131 @@ def _format_addr(addr: tuple[str, int]) -> str:
     return f"{addr[0]}:{addr[1]}"
 
 
-def _get_peer_addr(conn: socket.socket) -> str | None:
-    """Safely return the remote 'ip:port' string for a socket, if available."""
+def _send_raw_error(conn: socket.socket, addr_str: str, text: str) -> None:
+    """Send a JSON error line to a socket before a TcpClient is registered."""
+    wire = build("error", text=text)
+    payload = wire.encode("utf-8")
     try:
-        return _format_addr(conn.getpeername())
+        # sendall() delivers the full UTF-8 JSON error line over TCP
+        conn.sendall(payload)
+        log_event(
+            "send",
+            detail="error",
+            addr=addr_str,
+            nbytes=len(payload),
+            raw=payload,
+            text=wire.rstrip("\n"),
+        )
     except OSError:
-        return None
+        pass
 
 
-def broadcast(message: str, exclude_nick: str | None = None) -> None:
-    """Send a UTF-8 message to all connected clients except exclude_nick."""
-    payload = message.encode("utf-8")
+class TcpClient(Client):
+    """ChatHub client backed by a raw TCP socket and a per-client send lock."""
 
-    # Copy the client list under the lock so we do not hold the lock during I/O
-    with _clients_lock:
-        targets = list(_clients.items())
+    def __init__(self, nickname: str, conn: socket.socket, addr: str) -> None:
+        self._conn = conn
+        self._send_lock = threading.Lock()
+        super().__init__(
+            nickname=nickname,
+            kind="tcp",
+            addr=addr,
+            send=self.send_message,
+            room=DEFAULT_ROOM,
+        )
 
-    for nick, client_conn in targets:
-        if nick == exclude_nick:
-            continue
-        peer = _get_peer_addr(client_conn)
-        try:
-            # sendall() guarantees the entire UTF-8 byte buffer is sent over TCP
-            client_conn.sendall(payload)
-            log_event(
-                "send",
-                detail=f"to={nick}",
-                addr=peer,
-                nbytes=len(payload),
-                raw=payload,
-                text=message,
-            )
-        except OSError:
-            # Remove and close unreachable clients so future broadcasts stay clean
-            with _clients_lock:
-                if _clients.get(nick) is client_conn:
-                    del _clients[nick]
-            try:
-                client_conn.close()
-            except OSError:
-                pass
+    def send_message(self, message_dict: dict[str, Any]) -> None:
+        """Serialize a message dict as JSON+newline and send it over TCP."""
+        msg_type = str(message_dict["type"])
+        fields = {k: v for k, v in message_dict.items() if k != "type"}
+        wire = build(msg_type, **fields)
+        payload = wire.encode("utf-8")
+
+        with self._send_lock:
+            # sendall() guarantees the entire JSON line is written to the socket
+            self._conn.sendall(payload)
+
+        log_event(
+            "send",
+            detail=f"to={self.nickname}",
+            addr=self.addr,
+            nbytes=len(payload),
+            raw=payload,
+            text=wire.rstrip("\n"),
+        )
 
 
 def handle(conn: socket.socket, addr: tuple[str, int]) -> None:
-    """Handle one TCP client lifecycle: nickname registration, chat loop, cleanup."""
+    """Handle one TCP client: frame lines, register via join, route to ChatHub."""
     addr_str = _format_addr(addr)
-    nickname: str | None = None
-    joined = False
+    line_buf = LineBuffer()
+    client: TcpClient | None = None
 
     try:
-        # First recv() reads the client's chosen nickname
-        first_data = conn.recv(1024)
-        if not first_data:
-            return
-
-        proposed_nick = first_data.decode("utf-8", errors="replace").strip()
-        log_event(
-            "recv",
-            detail="nickname",
-            addr=addr_str,
-            nbytes=len(first_data),
-            raw=first_data,
-            text=proposed_nick,
-        )
-
-        # Reject empty or duplicate nicknames before registering the client
-        with _clients_lock:
-            if not proposed_nick or proposed_nick in _clients:
-                reject_msg = "ERROR: Nickname is empty or already taken."
-                reject_bytes = reject_msg.encode("utf-8")
-                try:
-                    # sendall() delivers the rejection reason before closing
-                    conn.sendall(reject_bytes)
-                    log_event(
-                        "send",
-                        detail="reject nickname",
-                        addr=addr_str,
-                        nbytes=len(reject_bytes),
-                        raw=reject_bytes,
-                        text=reject_msg,
-                    )
-                except OSError:
-                    pass
-                return
-
-            _clients[proposed_nick] = conn
-            nickname = proposed_nick
-            joined = True
-
-        broadcast(f"{nickname} joined", exclude_nick=nickname)
-
         while True:
-            # recv(1024) blocks until up to 1024 bytes arrive or the peer closes
+            # recv(1024) blocks until TCP stream bytes arrive or the peer closes
             data = conn.recv(1024)
             if not data:
                 # Empty bytes (b"") means the client closed the TCP connection (FIN)
                 break
 
-            text = data.decode("utf-8", errors="replace").rstrip("\r\n")
             log_event(
                 "recv",
-                detail=f"from={nickname}",
+                detail=f"from={client.nickname}" if client else "handshake",
                 addr=addr_str,
                 nbytes=len(data),
                 raw=data,
-                text=text,
+                text=data.decode("utf-8", errors="replace").rstrip("\r\n"),
             )
 
-            if text:
-                broadcast(f"[{nickname}]: {text}", exclude_nick=nickname)
+            try:
+                lines = line_buf.feed(data)
+            except ProtocolError as exc:
+                if client is not None:
+                    client.send({"type": "error", "text": str(exc)})
+                else:
+                    _send_raw_error(conn, addr_str, str(exc))
+                continue
+
+            for line in lines:
+                try:
+                    msg = parse(line)
+                except ProtocolError as exc:
+                    if client is not None:
+                        client.send({"type": "error", "text": str(exc)})
+                    else:
+                        _send_raw_error(conn, addr_str, str(exc))
+                    continue
+
+                if client is None:
+                    # First valid message from a new TCP client must be join
+                    if msg.get("type") != "join" or not isinstance(msg.get("user"), str):
+                        _send_raw_error(
+                            conn,
+                            addr_str,
+                            "First message must be {\"type\":\"join\",\"user\":\"name\"}.",
+                        )
+                        return
+
+                    candidate = TcpClient(
+                        nickname=msg["user"].strip(), conn=conn, addr=addr_str
+                    )
+                    try:
+                        hub.add_client(candidate)
+                    except ValueError as exc:
+                        _send_raw_error(conn, addr_str, str(exc))
+                        return
+                    client = candidate
+                    continue
+
+                hub.handle_message(client, msg)
 
     except OSError:
-        # Network errors (reset, broken pipe, etc.) are handled cleanly in finally
+        # Network resets/broken pipes are cleaned up in finally
         pass
     finally:
-        if joined and nickname is not None:
-            with _clients_lock:
-                if _clients.get(nickname) is conn:
-                    del _clients[nickname]
+        if client is not None:
+            hub.remove_client(client)
 
         try:
             # close() releases the OS socket descriptor and sends TCP FIN
@@ -145,10 +151,11 @@ def handle(conn: socket.socket, addr: tuple[str, int]) -> None:
         except OSError:
             pass
 
-        log_event("close", detail=f"nick={nickname}" if nickname else "", addr=addr_str)
-
-        if joined and nickname is not None:
-            broadcast(f"{nickname} left", exclude_nick=nickname)
+        log_event(
+            "close",
+            detail=f"nick={client.nickname}" if client else "",
+            addr=addr_str,
+        )
 
 
 def start_server() -> None:
@@ -157,14 +164,14 @@ def start_server() -> None:
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     log_event("socket", detail="AF_INET, SOCK_STREAM")
 
-    # setsockopt(SO_REUSEADDR) lets us rebind quickly after a server restart
+    # setsockopt(SO_REUSEADDR) allows quick rebinding after a server restart
     server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
-    # bind() attaches the socket to our configured IP interface and TCP port
+    # bind() attaches the socket to the configured IP address and TCP port
     server_sock.bind((HOST, TCP_PORT))
     log_event("bind", addr=f"{HOST}:{TCP_PORT}")
 
-    # listen(BACKLOG) marks the socket passive and sets the pending-connection queue
+    # listen(BACKLOG) marks the socket passive with a pending-connection queue
     server_sock.listen(BACKLOG)
     log_event("listen", detail=f"backlog={BACKLOG}", addr=f"{HOST}:{TCP_PORT}")
 
@@ -179,7 +186,7 @@ def start_server() -> None:
             except KeyboardInterrupt:
                 raise
             except Exception as exc:
-                # One bad client or transient accept error must never stop the server
+                # Never let one bad client stop the accept loop
                 print(f"Accept loop error: {exc}", flush=True)
                 continue
     except KeyboardInterrupt:
