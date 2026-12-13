@@ -228,3 +228,28 @@ Vercel hosts **only** the static frontend (`static/`), Render runs the FastAPI b
 
 - `listen(BACKLOG)` is configured from `.env` (`BACKLOG=5`), but queue saturation is not demonstrated live because `accept()` immediately hands connections to daemon threads and localhost connections do not fill the SYN/accept backlog.
 - WebSocket sockets are managed internally by `uvicorn` / Starlette, so the `/lifecycle` panel displays raw TCP server socket calls (`socket`, `bind`, `listen`, `accept`, `recv`, `send`, `close`) only.
+
+## Admin Panel
+
+Open `/admin` to access the role-based administration and moderation console (protected by `ADMIN_PASSWORD` and optional `MOD_PASSWORD`, with 8-hour tokens and automatic IP lockout after 5 failed login attempts in 10 minutes).
+
+### Roles & Permissions
+
+| Role | Allowed Actions |
+|------|-----------------|
+| **Moderator** (`MOD_PASSWORD`) | View overview, live users, rooms, messages, files; kick, mute, unmute, warn, and message users; soft-delete messages; resolve or dismiss user reports. |
+| **Admin** (`ADMIN_PASSWORD`) | Everything a Moderator can do, plus: ban/unban (permanent or timed), create/lock/delete/clear rooms, manage word filter (English & Bangla), send/unpin announcements, delete uploaded files, edit live runtime settings, view/export the immutable audit log, and run Danger Zone actions. |
+
+### Runtime Settings (Applied Live Without Restart)
+
+| Setting | Valid Range / Type | Description |
+|---------|--------------------|-------------|
+| `rate_limit_per_sec` | `1–50` (int) | Sustained chat messages per second per client |
+| `rate_burst` | `1–100` (int) | Token-bucket burst capacity |
+| `max_message_length` | `50–2000` (int) | Maximum characters per chat message |
+| `max_file_size_mb` | `1–50` (int) | Maximum upload size per file in MB |
+| `maintenance_mode` | `true` / `false` | Refuses new non-admin joins |
+| `global_read_only` | `true` / `false` | Prevents non-admins from sending chat messages |
+| `require_encryption` | `true` / `false` | Requires AES-GCM encryption for non-admin chat |
+| `welcome_message` | `0–200` chars (string) | System welcome message sent on join |
+| `heartbeat_timeout` | `10–120` (int, sec) | Disconnect idle clients after N seconds |
