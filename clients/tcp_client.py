@@ -7,6 +7,7 @@ Defaults to 127.0.0.1 and 55555.
 
 import argparse
 from datetime import datetime
+import os
 from pathlib import Path
 import socket
 import sys
@@ -17,6 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from app.crypto import aes_decrypt, aes_encrypt, rsa_encrypt_key
 from app.protocol import LineBuffer, ProtocolError, build, parse
 
 
@@ -44,11 +46,12 @@ def _print_message(msg: dict) -> None:
         sender = msg.get("from", "?")
         text = msg.get("text", "")
         prefix = "[history] " if msg.get("history") else ""
+        enc_tag = "[ENC] " if msg.get("enc") else ""
         if msg.get("private"):
             to_user = msg.get("to", "?")
-            print(f"{prefix}[{ts_str}] [{room}] (private {sender} -> {to_user}): {text}", flush=True)
+            print(f"{prefix}{enc_tag}[{ts_str}] [{room}] (private {sender} -> {to_user}): {text}", flush=True)
         else:
-            print(f"{prefix}[{ts_str}] [{room}] {sender}: {text}", flush=True)
+            print(f"{prefix}{enc_tag}[{ts_str}] [{room}] {sender}: {text}", flush=True)
     elif mtype == "join":
         print(f"[{ts_str}] * {msg.get('user')} joined #{room}", flush=True)
     elif mtype == "leave":
@@ -68,6 +71,7 @@ def _receive_loop(
     sock: socket.socket,
     stop_event: threading.Event,
     send_lock: threading.Lock,
+    crypto_state: dict,
 ) -> None:
     """Background thread: frame incoming JSON lines and print parsed messages."""
     buf = LineBuffer()
@@ -89,12 +93,33 @@ def _receive_loop(
             for line in lines:
                 try:
                     msg = parse(line)
-                    if msg.get("type") == "ping":
+                    mtype = msg.get("type")
+                    if mtype == "ping":
                         # Auto-reply to server heartbeat ping without printing
                         pong_wire = build("pong", id=msg.get("id")).encode("utf-8")
                         with send_lock:
                             sock.sendall(pong_wire)
                         continue
+                    if mtype == "hello" and isinstance(msg.get("pubkey"), str):
+                        aes_key = os.urandom(32)
+                        crypto_state["aes_key"] = aes_key
+                        enc_key_b64 = rsa_encrypt_key(msg["pubkey"], aes_key)
+                        key_wire = build("key", enc_key=enc_key_b64).encode("utf-8")
+                        with send_lock:
+                            sock.sendall(key_wire)
+                        continue
+                    if mtype == "key":
+                        if msg.get("ok"):
+                            print("[encryption] AES-256-GCM key exchanged (/enc on | /enc off)", flush=True)
+                        continue
+                    if mtype == "chat":
+                        if "encryption" in msg:
+                            crypto_state["enc_on"] = bool(msg["encryption"])
+                        if msg.get("enc") is True and crypto_state["aes_key"] is not None:
+                            try:
+                                msg["text"] = aes_decrypt(crypto_state["aes_key"], str(msg.get("text", "")))
+                            except Exception as exc:
+                                msg["text"] = f"<decryption error: {exc}>"
                     _print_message(msg)
                 except ProtocolError as exc:
                     print(f"\n[Protocol error] {exc}", flush=True)
@@ -109,6 +134,7 @@ def run_client(host: str, port: int) -> None:
     _configure_utf8_stdio()
     stop_event = threading.Event()
     send_lock = threading.Lock()
+    crypto_state: dict = {"aes_key": None, "enc_on": False}
 
     # socket(AF_INET, SOCK_STREAM) creates an IPv4 TCP client socket
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -124,11 +150,13 @@ def run_client(host: str, port: int) -> None:
             sock.sendall(join_wire.encode("utf-8"))
 
         recv_thread = threading.Thread(
-            target=_receive_loop, args=(sock, stop_event, send_lock), daemon=True
+            target=_receive_loop,
+            args=(sock, stop_event, send_lock, crypto_state),
+            daemon=True,
         )
         recv_thread.start()
 
-        print("Type messages or /help (Ctrl+C to quit):", flush=True)
+        print("Type messages, /enc on|off, or /help (Ctrl+C to quit):", flush=True)
         while not stop_event.is_set():
             try:
                 line = input()
@@ -140,7 +168,20 @@ def run_client(host: str, port: int) -> None:
             if not line.strip():
                 continue
 
-            wire = build("chat", text=line)
+            stripped = line.strip()
+            if stripped in {"/enc on", "/enc off"}:
+                mode = stripped.split()[1]
+                wire = build("cmd", name="encryption", target=mode)
+            elif (
+                crypto_state["enc_on"]
+                and crypto_state["aes_key"] is not None
+                and not stripped.startswith("/")
+            ):
+                token = aes_encrypt(crypto_state["aes_key"], line)
+                wire = build("chat", text=token, enc=True)
+            else:
+                wire = build("chat", text=line)
+
             # sendall() sends the JSON chat line over the TCP stream
             with send_lock:
                 sock.sendall(wire.encode("utf-8"))

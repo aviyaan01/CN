@@ -17,6 +17,7 @@ from app.config import (
     MAX_MESSAGE_LENGTH,
 )
 from app import db, netstats
+from app.crypto import aes_decrypt, aes_encrypt, get_public_pem, rsa_decrypt_key
 from app.events import log_app
 
 DEFAULT_ROOM = "general"
@@ -38,6 +39,8 @@ class Client:
     close: Callable[[], None] = lambda: None
     room: str = DEFAULT_ROOM
     is_admin: bool = False
+    aes_key: bytes | None = None
+    encryption_on: bool = False
 
 
 class ChatHub:
@@ -52,9 +55,20 @@ class ChatHub:
         self._heartbeat_started = False
 
     def _send_safe(self, client: Client, message_dict: dict[str, Any]) -> None:
-        """Send a message to one client without letting I/O errors crash the hub."""
+        """Send a message to one client, encrypting chat text if enabled for them."""
         try:
-            client.send(message_dict)
+            out = message_dict
+            if (
+                message_dict.get("type") == "chat"
+                and client.encryption_on
+                and client.aes_key is not None
+                and "text" in message_dict
+                and not message_dict.get("enc")
+            ):
+                out = dict(message_dict)
+                out["text"] = aes_encrypt(client.aes_key, str(out["text"]))
+                out["enc"] = True
+            client.send(out)
         except Exception:
             pass
 
@@ -109,6 +123,7 @@ class ChatHub:
         for target in targets:
             self._send_safe(target, join_msg)
             self._send_safe(target, users_msg)
+        self._send_safe(client, {"type": "hello", "pubkey": get_public_pem()})
         self._send_room_history(client, room)
 
     def remove_client(self, client: Client, reason: str = "disconnected") -> None:
@@ -266,8 +281,36 @@ class ChatHub:
                     netstats.set_latency(client, rtt_ms)
             return
 
+        if msg_type == "key":
+            try:
+                aes_key = rsa_decrypt_key(str(message_dict.get("enc_key", "")))
+            except Exception as exc:
+                log_app("WARN", f"RSA key exchange failed for {client.nickname}: {exc}")
+                self._send_safe(client, {"type": "error", "text": "Key exchange failed."})
+                return
+            with self._lock:
+                client.aes_key = aes_key
+            self._send_safe(client, {"type": "key", "ok": True})
+            return
+
         if msg_type == "chat":
-            text = str(message_dict.get("text", "")).strip()
+            raw_text = str(message_dict.get("text", ""))
+            if message_dict.get("enc") is True:
+                if client.aes_key is None:
+                    self._send_safe(
+                        client, {"type": "error", "text": "No AES key exchanged yet."}
+                    )
+                    return
+                try:
+                    raw_text = aes_decrypt(client.aes_key, raw_text)
+                except Exception as exc:
+                    log_app("WARN", f"Decryption failed from {client.nickname}: {exc}")
+                    self._send_safe(
+                        client, {"type": "error", "text": "Failed to decrypt message."}
+                    )
+                    return
+
+            text = raw_text.strip()
             if not text:
                 return
             if len(text) > MAX_MESSAGE_LENGTH:
@@ -307,7 +350,10 @@ class ChatHub:
             if isinstance(message_dict.get("name"), str):
                 name = message_dict["name"].strip().lower()
                 arg = str(message_dict.get("target") or message_dict.get("text") or "").strip()
-                self._run_admin_command(client, name, arg)
+                if name == "encryption":
+                    self._set_encryption(client, arg)
+                else:
+                    self._run_admin_command(client, name, arg)
             else:
                 self._handle_command(client, str(message_dict.get("text", "")).strip())
             return
@@ -393,6 +439,11 @@ class ChatHub:
             self._handle_auth(client, password)
             return
 
+        if cmd == "/enc":
+            mode = parts[1].strip().lower() if len(parts) >= 2 else ""
+            self._set_encryption(client, mode)
+            return
+
         if cmd in {"/kick", "/ban", "/unban", "/announce", "/bans"}:
             arg = raw_cmd.split(maxsplit=1)[1].strip() if len(parts) >= 2 else ""
             self._run_admin_command(client, cmd[1:], arg)
@@ -401,6 +452,48 @@ class ChatHub:
         self._send_safe(
             client,
             {"type": "error", "text": f"Unknown command {cmd!r}. Type /help."},
+        )
+
+    def _set_encryption(self, client: Client, mode: str) -> None:
+        """Enable or disable per-client AES-GCM encryption."""
+        mode = mode.strip().lower()
+        if mode not in {"on", "off"}:
+            self._send_safe(client, {"type": "error", "text": "Usage: /enc on|off"})
+            return
+
+        if mode == "on":
+            if client.aes_key is None:
+                self._send_safe(
+                    client, {"type": "error", "text": "No AES key exchanged yet."}
+                )
+                return
+            with self._lock:
+                client.encryption_on = True
+            self._send_safe(
+                client,
+                {
+                    "type": "chat",
+                    "from": "server",
+                    "room": client.room,
+                    "text": "Encryption is now ON.",
+                    "encryption": True,
+                    "ts": int(time.time()),
+                },
+            )
+            return
+
+        with self._lock:
+            client.encryption_on = False
+        self._send_safe(
+            client,
+            {
+                "type": "chat",
+                "from": "server",
+                "room": client.room,
+                "text": "Encryption is now OFF.",
+                "encryption": False,
+                "ts": int(time.time()),
+            },
         )
 
     def _handle_auth(self, client: Client, password: str) -> None:

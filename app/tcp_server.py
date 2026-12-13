@@ -10,6 +10,7 @@ from typing import Any
 
 from app.config import BACKLOG, HOST, TCP_PORT
 from app import netstats
+from app.crypto import load_or_create_server_key
 from app.db import init_db
 from app.events import log_app, log_event
 from app.hub import DEFAULT_ROOM, Client, hub
@@ -194,6 +195,7 @@ def handle(conn: socket.socket, addr: tuple[str, int]) -> None:
 def start_server() -> None:
     """Create the listening TCP socket and spawn a daemon thread per client."""
     init_db()
+    load_or_create_server_key()
     hub.start_heartbeat()
     # socket(AF_INET, SOCK_STREAM) creates an IPv4 TCP socket
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

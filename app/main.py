@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 from app import netstats
 from app.config import ADMIN_PASSWORD, BACKLOG, HOST, TCP_PORT, WEB_PORT
+from app.crypto import load_or_create_server_key
 from app.db import init_db
 from app.events import get_app_logs, get_events, log_app, subscribe, unsubscribe
 from app.hub import DEFAULT_ROOM, Client, hub
@@ -69,8 +70,9 @@ def _require_admin_header(authorization: str | None = Header(default=None)) -> N
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialize SQLite, heartbeat, and the threaded TCP server on boot."""
+    """Initialize SQLite, RSA keys, heartbeat, and the threaded TCP server on boot."""
     init_db()
+    load_or_create_server_key()
     hub.start_heartbeat()
     tcp_thread = threading.Thread(target=start_server, daemon=True, name="tcp-server")
     tcp_thread.start()
