@@ -16,6 +16,8 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import BACKLOG, HOST, TCP_PORT, WEB_PORT
 from app.events import get_events, subscribe, unsubscribe
+from app.hub import DEFAULT_ROOM, Client, hub
+from app.protocol import ProtocolError, build, parse
 from app.tcp_server import start_server
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -34,6 +36,12 @@ app = FastAPI(title="NetChat", lifespan=lifespan)
 
 # Serve static assets (CSS, JS, HTML) from /static
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/")
+def chat_page() -> FileResponse:
+    """Serve the browser chat UI."""
+    return FileResponse(STATIC_DIR / "index.html")
 
 
 @app.get("/lifecycle")
@@ -107,3 +115,114 @@ async def ws_events(websocket: WebSocket) -> None:
         pass
     finally:
         unsubscribe(on_event)
+
+
+class WebClient(Client):
+    """ChatHub client backed by a FastAPI WebSocket and an asyncio.Queue."""
+
+    def __init__(
+        self,
+        nickname: str,
+        addr: str,
+        loop: asyncio.AbstractEventLoop,
+        queue: asyncio.Queue[str | None],
+    ) -> None:
+        self._loop = loop
+        self._queue = queue
+        super().__init__(
+            nickname=nickname,
+            kind="web",
+            addr=addr,
+            send=self.send_message,
+            room=DEFAULT_ROOM,
+        )
+
+    def send_message(self, message_dict: dict[str, Any]) -> None:
+        """Thread-safe send: enqueue JSON text onto the WebSocket's asyncio loop."""
+        msg_type = str(message_dict["type"])
+        fields = {k: v for k, v in message_dict.items() if k != "type"}
+        wire = build(msg_type, **fields).rstrip("\n")
+        try:
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, wire)
+        except RuntimeError:
+            pass
+
+
+async def _ws_writer(websocket: WebSocket, queue: asyncio.Queue[str | None]) -> None:
+    """Drain queued JSON strings and send them over the WebSocket."""
+    try:
+        while True:
+            payload = await queue.get()
+            if payload is None:
+                break
+            await websocket.send_text(payload)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+
+
+@app.websocket("/ws")
+async def ws_chat(websocket: WebSocket) -> None:
+    """WebSocket chat endpoint sharing the global ChatHub with the TCP server."""
+    await websocket.accept()
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+    writer_task = asyncio.create_task(_ws_writer(websocket, queue))
+
+    client_host = websocket.client.host if websocket.client else "unknown"
+    client_port = websocket.client.port if websocket.client else 0
+    addr_str = f"{client_host}:{client_port}"
+    client: WebClient | None = None
+
+    try:
+        while True:
+            raw_text = await websocket.receive_text()
+            try:
+                msg = parse(raw_text)
+            except ProtocolError as exc:
+                err_wire = build("error", text=str(exc)).rstrip("\n")
+                if client is not None:
+                    client.send({"type": "error", "text": str(exc)})
+                else:
+                    await websocket.send_text(err_wire)
+                continue
+
+            if client is None:
+                if msg.get("type") != "join" or not isinstance(msg.get("user"), str):
+                    await websocket.send_text(
+                        build(
+                            "error",
+                            text='First message must be {"type":"join","user":"name"}.',
+                        ).rstrip("\n")
+                    )
+                    return
+
+                candidate = WebClient(
+                    nickname=msg["user"].strip(),
+                    addr=addr_str,
+                    loop=loop,
+                    queue=queue,
+                )
+                try:
+                    hub.add_client(candidate)
+                except ValueError as exc:
+                    await websocket.send_text(
+                        build("error", text=str(exc)).rstrip("\n")
+                    )
+                    return
+                client = candidate
+                continue
+
+            hub.handle_message(client, msg)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        if client is not None:
+            hub.remove_client(client)
+        try:
+            queue.put_nowait(None)
+        except RuntimeError:
+            pass
+        try:
+            await writer_task
+        except Exception:
+            writer_task.cancel()
