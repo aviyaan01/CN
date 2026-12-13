@@ -2,243 +2,306 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NetChat — Real-Time Hybrid Chat</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>NetChat</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;600&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/css/theme.css" />
   <link rel="stylesheet" href="/static/css/base.css" />
   <link rel="stylesheet" href="/static/css/components.css" />
-  <link rel="stylesheet" href="/static/css/chat.css" />
+  <link rel="stylesheet" href="/static/css/shell.css" />
 </head>
 <body>
-  <!-- Join Screen -->
-  <main id="join-screen" class="join-screen">
-    <div class="card join-card">
-      <div class="brand-mark" style="padding:0;">
-        <span class="brand-logo" aria-hidden="true">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-        </span>
-        <span>NetChat</span>
+  <!-- Auth Screen (Log in / Sign up) -->
+  <div id="auth-view" class="auth-hero">
+    <div class="card auth-card">
+      <div class="auth-header">
+        <div class="brand-mark">
+          <span class="brand-logo" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          </span>
+          <span>NetChat</span>
+        </div>
+        <button id="auth-theme-btn" type="button" class="btn btn-ghost" aria-label="Toggle theme">Light</button>
       </div>
-      <h1>Join the Network</h1>
-      <p class="muted" style="margin:0;">Real-time chat bridging WebSocket browsers and raw TCP terminal clients.</p>
 
-      <form id="join-form" class="join-form">
-        <label for="nickname-input" class="muted" style="font-size:12px;">Nickname (1–20 chars, no spaces)</label>
-        <input id="nickname-input" type="text" maxlength="20" placeholder="e.g. Rahim" autocomplete="off" required />
-        <p id="join-live-hint" class="error-text" hidden></p>
-        <button id="join-btn" type="submit" class="btn btn-primary">Join Chat</button>
+      <div class="auth-tabs" role="tablist">
+        <button id="tab-login" type="button" class="auth-tab active" role="tab" aria-selected="true">Log in</button>
+        <button id="tab-signup" type="button" class="auth-tab" role="tab" aria-selected="false">Sign up</button>
+      </div>
+
+      <!-- Log in Form -->
+      <form id="login-form" class="auth-form">
+        <div class="field-group">
+          <label class="field-label" for="login-username">Username</label>
+          <input id="login-username" type="text" autocomplete="username" placeholder="e.g. alice_1" required />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="login-password">Password</label>
+          <div class="pw-row">
+            <input id="login-password" type="password" autocomplete="current-password" placeholder="Enter password" required />
+            <button id="login-pw-toggle" type="button" class="btn btn-ghost" aria-label="Show password">Show</button>
+          </div>
+        </div>
+        <label class="checkbox-row">
+          <input id="login-remember" type="checkbox" checked />
+          <span>Remember me on this device</span>
+        </label>
+        <p id="login-error" class="error-text" role="alert" hidden></p>
+        <button id="login-submit" type="submit" class="btn btn-primary touch-target">Log in</button>
       </form>
-      <p id="join-error" class="error-text" hidden></p>
 
-      <div class="join-links">
-        <button id="take-tour-btn" type="button" class="btn-mini">Take a tour</button>
-        <div style="display:flex;gap:10px;">
-          <a href="/lifecycle">Lifecycle</a>
-          <a href="/dashboard">Dashboard</a>
-          <a href="/network-lab">Network Lab</a>
-          <a href="/architecture">Architecture</a>
+      <!-- Sign up Form -->
+      <form id="signup-form" class="auth-form" hidden>
+        <div class="field-group">
+          <label class="field-label" for="reg-username">Username</label>
+          <input id="reg-username" type="text" autocomplete="username" maxlength="20" placeholder="3-20 chars (a-z, 0-9, _ .)" required />
+          <span id="reg-username-hint" class="field-hint" hidden></span>
         </div>
-      </div>
-    </div>
-  </main>
-
-  <!-- Chat App Shell -->
-  <div id="chat-screen" class="app-shell" hidden>
-    <aside class="nav-rail" aria-label="Main navigation">
-      <div class="brand-mark">
-        <span class="brand-logo" aria-hidden="true">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-        </span>
-        <span>NetChat</span>
-      </div>
-      <nav class="nav-list">
-        <a href="/" class="nav-item active">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-          <span>Chat</span>
-        </a>
-        <a href="/lifecycle" class="nav-item">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-          <span>Lifecycle</span>
-        </a>
-        <a href="/dashboard" class="nav-item">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
-          <span>Dashboard</span>
-        </a>
-        <a href="/network-lab" class="nav-item">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-          <span>Network Lab</span>
-        </a>
-        <a href="/architecture" class="nav-item">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
-          <span>Architecture</span>
-        </a>
-      </nav>
-      <div class="nav-footer">
-        <button id="cmd-palette-btn" type="button" class="btn" title="Ctrl+K">Command (Ctrl+K)</button>
-      </div>
-    </aside>
-
-    <div class="shell-main">
-      <header class="topbar">
-        <div class="topbar-left">
-          <button id="sidebar-toggle" type="button" class="btn mobile-only" aria-label="Toggle rooms and users">Rooms</button>
-          <h1 id="room-title" class="page-title">#general</h1>
-          <span id="room-topic" class="muted" style="font-size:12px;"></span>
-          <span id="room-locked-badge" class="badge badge-danger" hidden>LOCKED</span>
-          <span id="room-ro-badge" class="badge badge-warning" hidden>READ-ONLY</span>
-          <span id="admin-badge" class="pill" hidden>ADMIN</span>
-          <span id="me-label" class="muted" style="font-size:12px;"></span>
+        <div class="field-group">
+          <label class="field-label" for="reg-fullname">Full name</label>
+          <input id="reg-fullname" type="text" autocomplete="name" maxlength="60" placeholder="Your full name (Bangla supported)" required />
         </div>
-        <div class="topbar-right">
-          <div id="status-pill" class="status-pill">
-            <span class="status-dot"></span>
-            <span id="chat-ws-status">Connecting...</span>
-            <span id="net-latency" class="mono muted"></span>
-            <span id="top-lock-icon" hidden title="AES-256-GCM Encrypted">🔒</span>
-          </div>
-          <button id="protocol-toggle" type="button" class="btn">Protocol</button>
-          <button id="layer-map-toggle" type="button" class="btn">Layer Map</button>
-          <button id="presenter-toggle" type="button" class="btn">Presenter</button>
-          <button id="theme-toggle" type="button" class="btn">Light</button>
+        <div class="field-group">
+          <label class="field-label" for="reg-displayname">Display name</label>
+          <input id="reg-displayname" type="text" maxlength="30" placeholder="How others see you" required />
         </div>
-      </header>
-
-      <div id="chat-workspace" class="chat-workspace">
-        <!-- Rooms & Users Sidebar -->
-        <aside id="chat-sidebar" class="card chat-sidebar">
-          <div>
-            <h2 class="section-title" style="margin-bottom:8px;">Rooms</h2>
-            <input id="room-search" type="search" placeholder="Search rooms..." style="margin-bottom:6px;" />
-            <form id="room-form" style="display:flex;gap:6px;margin-bottom:8px;">
-              <input id="room-input" type="text" maxlength="20" placeholder="Join/create..." autocomplete="off" />
-              <button type="submit" class="btn">Go</button>
-            </form>
-            <ul id="room-list" class="sidebar-list"></ul>
+        <div class="field-group">
+          <label class="field-label" for="reg-password">Password</label>
+          <div class="pw-row">
+            <input id="reg-password" type="password" autocomplete="new-password" maxlength="72" placeholder="8-72 characters" required />
+            <button id="reg-pw-toggle" type="button" class="btn btn-ghost" aria-label="Show password">Show</button>
           </div>
-
-          <div>
-            <div class="section-header">
-              <h2 class="section-title">Online Users</h2>
-              <span id="online-count" class="pill">0</span>
-            </div>
-            <ul id="user-list" class="sidebar-list"></ul>
-          </div>
-        </aside>
-
-        <!-- Main Chat Stream & Composer -->
-        <section id="chat-drop-zone" class="card chat-main">
-          <div id="announcement-banner" class="announcement-banner" hidden>
-            <span id="announcement-text"></span>
-            <button id="announcement-close" type="button" class="btn-mini">Dismiss</button>
-          </div>
-          <div id="mute-banner" class="mute-banner" hidden>
-            <span id="mute-text"></span>
-          </div>
-
-          <div id="messages" class="messages" aria-live="polite">
-            <div id="chat-skeletons">
-              <div class="skeleton" style="width:55%;margin-bottom:8px;"></div>
-              <div class="skeleton" style="width:40%;margin-left:auto;margin-bottom:8px;"></div>
-              <div class="skeleton" style="width:65%;"></div>
-            </div>
-          </div>
-
-          <button id="scroll-latest-btn" type="button" class="btn btn-primary scroll-latest-btn" hidden>
-            Scroll to latest
-          </button>
-
-          <div id="typing-indicator" class="typing-bar" hidden>
-            <span class="typing-dots"><span></span><span></span><span></span></span>
-            <span id="typing-text"></span>
-          </div>
-
-          <div class="composer-wrap">
-            <div id="slash-popup" class="slash-popup" hidden></div>
-            <div id="emoji-popup" class="emoji-popup" hidden></div>
-
-            <div class="composer-tools">
-              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-                <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
-                  <span id="enc-lock">🔓</span>
-                  <input id="enc-toggle" type="checkbox" disabled />
-                  <span>AES-GCM</span>
-                </label>
-                <span id="enc-note" class="muted" style="font-size:12px;">Waiting for key...</span>
-              </div>
-
-              <div style="display:flex;align-items:center;gap:10px;">
-                <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
-                  <input id="demo-toggle" type="checkbox" />
-                  <span>Demo tools</span>
-                </label>
-                <span id="char-counter" class="muted mono" style="font-size:12px;">0/500</span>
-              </div>
-            </div>
-
-            <div id="demo-controls" class="demo-controls" hidden>
-              <button id="demo-corrupt-btn" type="button" class="btn-mini btn-warn">Send corrupt message</button>
-              <button id="demo-spam-btn" type="button" class="btn-mini btn-danger">Spam test (30)</button>
-              <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;">
-                <input id="corrupt-chunk-toggle" type="checkbox" />
-                <span>Corrupt 1 chunk</span>
-              </label>
-            </div>
-
-            <div id="file-progress-wrap" class="file-card" hidden>
-              <svg width="28" height="28" viewBox="0 0 36 36">
-                <circle cx="18" cy="18" r="15" fill="none" stroke="var(--border-strong)" stroke-width="3"/>
-                <circle id="file-ring" cx="18" cy="18" r="15" fill="none" stroke="var(--brand-cyan)" stroke-width="3" stroke-dasharray="94.2" stroke-dashoffset="94.2" transform="rotate(-90 18 18)"/>
-              </svg>
-              <span id="file-status" class="muted mono" style="font-size:12px;"></span>
-            </div>
-
-            <form id="message-form" class="composer-row">
-              <input id="file-input" type="file" hidden />
-              <button id="attach-btn" type="button" class="btn btn-icon" aria-label="Attach file" title="Attach file">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
-              </button>
-              <button id="emoji-btn" type="button" class="btn btn-icon" aria-label="Emoji picker" title="Insert emoji">😊</button>
-              <textarea id="message-input" rows="1" maxlength="500" placeholder="Message #general or type / for commands..."></textarea>
-              <button id="send-btn" type="submit" class="btn btn-primary" style="min-height:44px;">Send</button>
-            </form>
-          </div>
-
-          <div id="drop-overlay" class="drop-overlay" hidden>Drop file to upload</div>
-        </section>
-
-        <!-- Protocol Viewer Side Panel -->
-        <aside id="protocol-panel" class="card side-panel" hidden>
-          <div class="section-header">
-            <h2 class="section-title">Protocol Viewer</h2>
-            <button id="protocol-clear" type="button" class="btn-mini">Clear</button>
-          </div>
-          <div id="protocol-log" class="protocol-log"></div>
-        </aside>
-
-        <!-- Layer Map Side Panel -->
-        <aside id="layer-map-panel" class="card side-panel" hidden>
-          <div class="section-header">
-            <h2 class="section-title">TCP/IP Layer Map</h2>
-            <div style="display:flex;gap:6px;">
-              <a href="/network-lab#frame" class="btn-mini">See the frame</a>
-              <button id="layer-map-close" type="button" class="btn-mini">Close</button>
-            </div>
-          </div>
-          <div class="layer-stack">
-            <div class="layer-box"><strong>4. Application</strong><div id="layer-app-proto" class="muted"></div><div id="layer-app-data" class="mono"></div></div>
-            <div class="layer-box"><strong>3. Transport</strong><div id="layer-trans-info" class="mono"></div></div>
-            <div class="layer-box"><strong>2. Network</strong><div id="layer-net-info" class="mono"></div><div id="layer-net-ttl" class="muted"></div></div>
-            <div class="layer-box"><strong>1. Link</strong><div id="layer-link-info" class="muted"></div></div>
-          </div>
-        </aside>
-      </div>
+          <div class="strength-bar"><div id="reg-strength-fill" class="strength-fill"></div></div>
+          <ul id="reg-pw-rules" class="pw-rules">
+            <li id="rule-len">8 to 72 characters</li>
+            <li id="rule-not-user">Not the same as username</li>
+            <li id="rule-not-common">Not a common password</li>
+          </ul>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="reg-confirm">Confirm password</label>
+          <input id="reg-confirm" type="password" autocomplete="new-password" maxlength="72" placeholder="Re-enter password" required />
+          <span id="reg-confirm-hint" class="field-hint" hidden></span>
+        </div>
+        <p id="signup-error" class="error-text" role="alert" hidden></p>
+        <button id="signup-submit" type="submit" class="btn btn-primary touch-target" disabled>Create account</button>
+      </form>
     </div>
   </div>
 
+  <!-- 3-Pane App Shell -->
+  <div id="app-shell" class="wa-shell" hidden>
+    <!-- Pane 1: Slim Icon Rail -->
+    <aside class="slim-rail" aria-label="Primary navigation">
+      <div class="rail-top">
+        <button type="button" class="rail-btn active" data-rail="chats" title="Chats" aria-label="Chats">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span class="rail-label">Chats</span>
+        </button>
+        <button type="button" class="rail-btn" data-rail="contacts" title="Contacts" aria-label="Contacts">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span class="rail-label">Contacts</span>
+        </button>
+        <button type="button" class="rail-btn" data-rail="groups" title="Groups" aria-label="Groups">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          <span class="rail-label">Groups</span>
+        </button>
+        <button type="button" class="rail-btn" data-rail="settings" title="Settings" aria-label="Settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span class="rail-label">Settings</span>
+        </button>
+        <a id="rail-admin-link" href="/admin" class="rail-btn" title="Admin panel" aria-label="Admin panel" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span class="rail-label">Admin</span>
+        </a>
+      </div>
+
+      <div class="rail-bottom">
+        <div class="avatar-menu-wrap">
+          <button id="rail-avatar-btn" type="button" class="rail-avatar-btn" aria-label="Account menu" aria-expanded="false">
+            <span id="rail-avatar" class="avatar-circle"></span>
+          </button>
+          <div id="rail-avatar-menu" class="pop-menu" hidden>
+            <button id="menu-profile-btn" type="button" class="pop-menu-item">Profile</button>
+            <button id="menu-logout-btn" type="button" class="pop-menu-item danger">Log out</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Pane 2: Chat / List Pane -->
+    <section id="list-pane" class="list-pane" aria-label="Chat list">
+      <div class="list-pane-header">
+        <h1 id="list-pane-title" class="pane-title">Chats</h1>
+        <div class="list-header-actions">
+          <span id="ws-conn-dot" class="conn-dot" title="WebSocket status"></span>
+          <button id="new-chat-btn" type="button" class="btn-icon touch-target" title="New chat" aria-label="New chat">+</button>
+        </div>
+      </div>
+
+      <div class="list-search-wrap">
+        <input id="chat-list-search" type="search" placeholder="Search chats..." aria-label="Search chats" />
+      </div>
+
+      <div id="chat-filter-chips" class="chip-row">
+        <button type="button" class="chip active" data-filter="all">All</button>
+        <button type="button" class="chip" data-filter="unread">Unread</button>
+        <button type="button" class="chip" data-filter="groups">Groups</button>
+      </div>
+
+      <div id="chat-list-items" class="chat-list-items"></div>
+    </section>
+
+    <!-- Pane 3: Main Conversation / Profile / Settings View -->
+    <main id="detail-pane" class="detail-pane">
+      <!-- Empty State -->
+      <div id="empty-detail" class="empty-detail">
+        <svg width="72" height="72" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3" style="opacity:0.45;">
+          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+          <line x1="8" y1="9" x2="16" y2="9"/>
+          <line x1="8" y1="13" x2="13" y2="13"/>
+        </svg>
+        <h2>NetChat</h2>
+        <p class="muted">Select a chat or start a new one</p>
+      </div>
+
+      <!-- Active Conversation View -->
+      <div id="conv-view" class="conv-view" hidden>
+        <header class="conv-header">
+          <button id="conv-back-btn" type="button" class="btn-icon mobile-only touch-target" aria-label="Back to list">←</button>
+          <div class="conv-header-info">
+            <h2 id="conv-title" class="conv-title">#general</h2>
+            <span id="conv-subtitle" class="muted" style="font-size:12px;">Real-time room</span>
+          </div>
+          <span id="conv-users-pill" class="badge">0 online</span>
+        </header>
+        <div id="conv-messages" class="conv-messages" aria-live="polite"></div>
+        <form id="conv-form" class="conv-composer">
+          <input id="conv-input" type="text" maxlength="500" placeholder="Type a message..." autocomplete="off" />
+          <button id="conv-send-btn" type="submit" class="btn btn-primary touch-target">Send</button>
+        </form>
+      </div>
+
+      <!-- Profile & Settings View -->
+      <div id="settings-view" class="settings-view" hidden>
+        <header class="conv-header">
+          <button id="settings-back-btn" type="button" class="btn-icon mobile-only touch-target" aria-label="Back">←</button>
+          <h2 id="settings-title" class="conv-title">Profile &amp; Settings</h2>
+          <button id="settings-theme-btn" type="button" class="btn">Light</button>
+        </header>
+
+        <div class="settings-scroll">
+          <!-- Profile Card -->
+          <div class="card settings-card">
+            <h3 class="section-title">Profile</h3>
+            <div class="profile-avatar-row">
+              <div id="prof-avatar-preview" class="avatar-circle lg"></div>
+              <div class="stack-xs">
+                <div id="prof-color-picker" class="color-picker"></div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                  <label class="btn touch-target" style="cursor:pointer;">
+                    Upload Photo
+                    <input id="prof-avatar-file" type="file" accept="image/*" hidden />
+                  </label>
+                  <button id="prof-avatar-clear" type="button" class="btn btn-ghost">Remove Photo</button>
+                </div>
+              </div>
+            </div>
+
+            <form id="profile-form" class="stack-sm" style="margin-top:12px;">
+              <div class="field-group">
+                <label class="field-label">Username (read-only)</label>
+                <div class="pw-row">
+                  <input id="prof-username" type="text" readonly />
+                  <button id="prof-copy-username" type="button" class="btn">Copy</button>
+                </div>
+              </div>
+              <div class="field-group">
+                <label class="field-label">Invite Code</label>
+                <div class="pw-row">
+                  <input id="prof-invite" type="text" readonly />
+                  <button id="prof-copy-invite" type="button" class="btn">Copy</button>
+                  <button id="prof-regen-invite" type="button" class="btn">Regenerate</button>
+                </div>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="prof-display">Display name</label>
+                <input id="prof-display" type="text" maxlength="30" required />
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="prof-full">Full name</label>
+                <input id="prof-full" type="text" maxlength="60" required />
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="prof-about">About</label>
+                <input id="prof-about" type="text" maxlength="160" />
+              </div>
+              <button type="submit" class="btn btn-primary touch-target">Save Profile</button>
+            </form>
+          </div>
+
+          <!-- Privacy Settings Card -->
+          <div class="card settings-card">
+            <h3 class="section-title">Privacy</h3>
+            <form id="privacy-form" class="stack-sm" style="margin-top:10px;">
+              <div class="field-group">
+                <label class="field-label" for="priv-last-seen">Last seen visibility</label>
+                <select id="priv-last-seen">
+                  <option value="everyone">Everyone</option>
+                  <option value="contacts">Contacts</option>
+                  <option value="nobody">Nobody</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="priv-who-msg">Who can message me</label>
+                <select id="priv-who-msg">
+                  <option value="everyone">Everyone</option>
+                  <option value="contacts">Contacts</option>
+                </select>
+              </div>
+              <label class="checkbox-row"><input id="priv-read-receipts" type="checkbox" /><span>Read receipts</span></label>
+              <label class="checkbox-row"><input id="priv-discoverable" type="checkbox" /><span>Discoverable by username</span></label>
+              <button type="submit" class="btn btn-primary touch-target">Save Privacy</button>
+            </form>
+          </div>
+
+          <!-- Change Password Card -->
+          <div class="card settings-card">
+            <h3 class="section-title">Change Password</h3>
+            <form id="password-form" class="stack-sm" style="margin-top:10px;">
+              <input id="pw-old" type="password" placeholder="Current password" required />
+              <input id="pw-new" type="password" maxlength="72" placeholder="New password (8-72 chars)" required />
+              <button type="submit" class="btn btn-primary touch-target">Update Password</button>
+            </form>
+          </div>
+
+          <!-- Active Sessions Card -->
+          <div class="card settings-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+              <h3 class="section-title" style="margin:0;">Active Sessions</h3>
+              <button id="logout-all-btn" type="button" class="btn btn-danger">Log out all</button>
+            </div>
+            <div id="sessions-list" class="stack-xs"></div>
+          </div>
+
+          <!-- Danger Zone -->
+          <div class="card settings-card danger-card">
+            <h3 class="section-title" style="color:var(--danger);">Danger Zone</h3>
+            <p class="muted" style="font-size:12px;">Deleting your account anonymizes your name and removes all active sessions.</p>
+            <form id="delete-account-form" class="stack-sm">
+              <input id="del-username" type="text" placeholder="Type your username to confirm" required />
+              <input id="del-password" type="password" placeholder="Enter your password" required />
+              <button type="submit" class="btn btn-danger touch-target">Delete Account</button>
+            </form>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
   <script src="/static/config.js"></script>
-  <script type="module" src="/static/app.js"></script>
+  <script type="module" src="/static/js/shell.js"></script>
 </body>
 </html>
