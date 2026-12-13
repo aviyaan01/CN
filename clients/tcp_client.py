@@ -6,18 +6,23 @@ Defaults to 127.0.0.1 and 55555.
 """
 
 import argparse
+import base64
 from datetime import datetime
+import hashlib
+import math
 import os
 from pathlib import Path
 import socket
 import sys
 import threading
+import zlib
 
 # Allow running directly as `python clients/tcp_client.py` from any directory
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from app.config import FILE_CHUNK_SIZE
 from app.crypto import aes_decrypt, aes_encrypt, rsa_encrypt_key
 from app.protocol import LineBuffer, ProtocolError, build, crc32_of, parse
 
@@ -72,6 +77,7 @@ def _receive_loop(
     stop_event: threading.Event,
     send_lock: threading.Lock,
     crypto_state: dict,
+    ack_state: dict,
 ) -> None:
     """Background thread: frame incoming JSON lines and print parsed messages."""
     buf = LineBuffer()
@@ -112,6 +118,11 @@ def _receive_loop(
                         if msg.get("ok"):
                             print("[encryption] AES-256-GCM key exchanged (/enc on | /enc off)", flush=True)
                         continue
+                    if mtype == "file_ack":
+                        ack_state["seq"] = msg.get("seq")
+                        ack_state["ok"] = bool(msg.get("ok"))
+                        ack_state["event"].set()
+                        continue
                     if mtype == "chat":
                         if "encryption" in msg:
                             crypto_state["enc_on"] = bool(msg["encryption"])
@@ -131,12 +142,89 @@ def _receive_loop(
             stop_event.set()
 
 
-def run_client(host: str, port: int) -> None:
+def _send_file(
+    sock: socket.socket,
+    send_lock: threading.Lock,
+    ack_state: dict,
+    file_path_str: str,
+    corrupt_chunk: int | None,
+) -> None:
+    """Send a local file in CRC32-checked chunks with ACK + retry and SHA-256."""
+    path = Path(file_path_str.strip().strip('"').strip("'"))
+    if not path.is_file():
+        print(f"[file] Not found: {path}", flush=True)
+        return
+
+    file_size = path.stat().st_size
+    chunk_size = FILE_CHUNK_SIZE
+    total_chunks = max(1, math.ceil(file_size / chunk_size))
+    retries = 0
+    corrupt_once = corrupt_chunk
+
+    hasher = hashlib.sha256()
+    with open(path, "rb") as f:
+        while block := f.read(65536):
+            hasher.update(block)
+    sha256_hex = hasher.hexdigest()
+
+    ack_state["event"].clear()
+    start_wire = build(
+        "file_start", name=path.name, size=file_size, chunk_size=chunk_size
+    ).encode("utf-8")
+    with send_lock:
+        sock.sendall(start_wire)
+
+    if not ack_state["event"].wait(timeout=2.0) or not ack_state["ok"]:
+        print("[file] Server rejected file_start", flush=True)
+        return
+
+    with open(path, "rb") as f:
+        for seq in range(total_chunks):
+            raw_chunk = f.read(chunk_size)
+            real_crc = zlib.crc32(raw_chunk) & 0xFFFFFFFF
+            data_b64 = base64.b64encode(raw_chunk).decode("ascii")
+
+            sent_ok = False
+            for attempt in range(4):
+                send_crc = real_crc
+                if corrupt_once is not None and seq == corrupt_once:
+                    send_crc = real_crc ^ 0xFFFFFFFF
+                    corrupt_once = None
+
+                ack_state["event"].clear()
+                chunk_wire = build(
+                    "file_chunk", seq=seq, data=data_b64, crc=send_crc
+                ).encode("utf-8")
+                with send_lock:
+                    sock.sendall(chunk_wire)
+
+                if (
+                    ack_state["event"].wait(timeout=2.0)
+                    and ack_state["seq"] == seq
+                    and ack_state["ok"]
+                ):
+                    sent_ok = True
+                    break
+                retries += 1
+
+            print(f"chunk {seq + 1}/{total_chunks}, retries {retries}", flush=True)
+            if not sent_ok:
+                print(f"[file] Failed at chunk {seq} after 3 retries", flush=True)
+                return
+
+    end_wire = build("file_end", sha256=sha256_hex).encode("utf-8")
+    with send_lock:
+        sock.sendall(end_wire)
+    print(f"[file] Sent {path.name} ({file_size} bytes, retries={retries})", flush=True)
+
+
+def run_client(host: str, port: int, corrupt_chunk: int | None = None) -> None:
     """Connect to the TCP server, join with a nickname, and chat."""
     _configure_utf8_stdio()
     stop_event = threading.Event()
     send_lock = threading.Lock()
     crypto_state: dict = {"aes_key": None, "enc_on": False}
+    ack_state: dict = {"seq": None, "ok": False, "event": threading.Event()}
 
     # socket(AF_INET, SOCK_STREAM) creates an IPv4 TCP client socket
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -153,12 +241,12 @@ def run_client(host: str, port: int) -> None:
 
         recv_thread = threading.Thread(
             target=_receive_loop,
-            args=(sock, stop_event, send_lock, crypto_state),
+            args=(sock, stop_event, send_lock, crypto_state, ack_state),
             daemon=True,
         )
         recv_thread.start()
 
-        print("Type messages, /enc on|off, /corrupt, or /help (Ctrl+C to quit):", flush=True)
+        print("Type messages, /enc on|off, /sendfile <path>, /corrupt, or /help (Ctrl+C to quit):", flush=True)
         corrupt_next = False
         while not stop_event.is_set():
             try:
@@ -172,6 +260,9 @@ def run_client(host: str, port: int) -> None:
                 continue
 
             stripped = line.strip()
+            if stripped.startswith("/sendfile "):
+                _send_file(sock, send_lock, ack_state, stripped[10:], corrupt_chunk)
+                continue
             if stripped == "/corrupt":
                 corrupt_next = True
                 print("[demo] Next message will be sent with a corrupted CRC32 checksum.", flush=True)
@@ -217,8 +308,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="NetChat JSON TCP client")
     parser.add_argument("host", nargs="?", default="127.0.0.1", help="Server host")
     parser.add_argument("port", nargs="?", type=int, default=55555, help="Server port")
+    parser.add_argument(
+        "--corrupt-chunk",
+        type=int,
+        default=None,
+        help="Demo flag: corrupt CRC on chunk N once to demonstrate retry",
+    )
     args = parser.parse_args()
-    run_client(args.host, args.port)
+    run_client(args.host, args.port, corrupt_chunk=args.corrupt_chunk)
 
 
 if __name__ == "__main__":
