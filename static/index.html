@@ -102,6 +102,19 @@
           <span class="hint-text">Demo tools:</span>
           <button id="demo-corrupt-btn" type="button" class="btn-mini btn-warn">Send corrupt message</button>
           <button id="demo-spam-btn" type="button" class="btn-mini btn-danger">Spam test (30 msgs)</button>
+          <label class="enc-toggle-label">
+            <input id="corrupt-chunk-toggle" type="checkbox" />
+            <span>Corrupt one chunk</span>
+          </label>
+        </div>
+
+        <div class="file-bar">
+          <input id="file-input" type="file" />
+          <button id="send-file-btn" type="button" class="btn">Send file</button>
+        </div>
+        <div id="file-progress-wrap" class="file-progress-wrap" hidden>
+          <progress id="file-progress" value="0" max="100"></progress>
+          <span id="file-status" class="hint-text"></span>
         </div>
 
         <form id="message-form" class="message-form">

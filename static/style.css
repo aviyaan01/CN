@@ -861,3 +861,43 @@ input[type="password"] {
 .demo-controls[hidden] {
   display: none;
 }
+
+
+/* ===== Phase 6B-3: File Transfer Bar & Progress ===== */
+.file-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.file-bar input[type="file"] {
+  flex: 1;
+  min-width: 180px;
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+
+.file-progress-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.file-progress-wrap[hidden] {
+  display: none;
+}
+
+.file-progress-wrap progress {
+  width: 180px;
+  height: 10px;
+}
+
+.file-download-link {
+  display: inline-block;
+  margin-top: 4px;
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: underline;
+}

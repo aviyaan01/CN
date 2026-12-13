@@ -29,6 +29,12 @@
   const demoControlsEl = document.getElementById("demo-controls");
   const demoCorruptBtn = document.getElementById("demo-corrupt-btn");
   const demoSpamBtn = document.getElementById("demo-spam-btn");
+  const corruptChunkToggleEl = document.getElementById("corrupt-chunk-toggle");
+  const fileInputEl = document.getElementById("file-input");
+  const sendFileBtn = document.getElementById("send-file-btn");
+  const fileProgressWrapEl = document.getElementById("file-progress-wrap");
+  const fileProgressEl = document.getElementById("file-progress");
+  const fileStatusEl = document.getElementById("file-status");
   const chatLayoutEl = document.querySelector(".chat-layout");
   const protocolToggleBtn = document.getElementById("protocol-toggle");
   const protocolPanelEl = document.getElementById("protocol-panel");
@@ -51,13 +57,16 @@
     return tbl;
   })();
 
-  function crc32(str) {
-    const bytes = utf8Enc.encode(str);
+  function crc32Bytes(bytes) {
     let crc = 0xffffffff;
     for (let i = 0; i < bytes.length; i++) {
       crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
     }
     return (crc ^ 0xffffffff) >>> 0;
+  }
+
+  function crc32(str) {
+    return crc32Bytes(utf8Enc.encode(str));
   }
 
   let ws = null;
@@ -69,6 +78,7 @@
   let inHistoryBatch = false;
   let aesKey = null;
   let encEnabled = false;
+  let pendingAckResolve = null;
   const knownRooms = new Set(["general"]);
 
   function logProtocol(direction, obj) {
@@ -125,7 +135,103 @@
   }
 
   async function handleHelloKeyExchange(pubkeyPem) {
-    if (!hasWebCrypto) {
+    function waitForAck(expectedSeq, timeoutMs = 2000) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (pendingAckResolve) {
+          pendingAckResolve = null;
+          resolve(null);
+        }
+      }, timeoutMs);
+      pendingAckResolve = (ack) => {
+        clearTimeout(timer);
+        resolve(ack && ack.seq === expectedSeq ? ack : null);
+      };
+    });
+  }
+
+  async function computeSha256Hex(arrayBuf) {
+    if (!hasWebCrypto) return "";
+    const digest = await crypto.subtle.digest("SHA-256", arrayBuf);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+
+  sendFileBtn.addEventListener("click", async () => {
+    const file = fileInputEl.files && fileInputEl.files[0];
+    if (!file || !ws || ws.readyState !== WebSocket.OPEN) return;
+
+    const chunkSize = 8192;
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const totalChunks = Math.max(1, Math.ceil(bytes.length / chunkSize));
+    let ackCount = 0;
+    let retries = 0;
+    let corruptOnce = corruptChunkToggleEl.checked;
+
+    fileProgressWrapEl.hidden = false;
+    fileProgressEl.value = 0;
+    fileProgressEl.max = totalChunks;
+    let shaNote = "";
+    const sha256 = await computeSha256Hex(buf);
+    if (!sha256) {
+      shaNote = " | SHA-256 skipped (needs HTTPS/localhost)";
+    }
+
+    const startAckPromise = waitForAck(-1, 2000);
+    sendWs({
+      type: "file_start",
+      name: file.name,
+      size: bytes.length,
+      chunk_size: chunkSize,
+    });
+    const startAck = await startAckPromise;
+    if (!startAck || !startAck.ok) {
+      fileStatusEl.textContent = "Server rejected file transfer.";
+      return;
+    }
+
+    for (let seq = 0; seq < totalChunks; seq++) {
+      const slice = bytes.slice(seq * chunkSize, (seq + 1) * chunkSize);
+      const realCrc = crc32Bytes(slice);
+      const dataB64 = bytesToB64(slice);
+
+      let sentOk = false;
+      let crcStatus = "CRC OK";
+      for (let attempt = 0; attempt < 4; attempt++) {
+        let sendCrc = realCrc;
+        if (corruptOnce && seq === 0) {
+          sendCrc = (realCrc ^ 0xffffffff) >>> 0;
+          corruptOnce = false;
+          crcStatus = "CRC corrupted (retrying)";
+        }
+
+        const ackPromise = waitForAck(seq, 2000);
+        sendWs({ type: "file_chunk", seq, data: dataB64, crc: sendCrc });
+        const ack = await ackPromise;
+        if (ack && ack.ok) {
+          sentOk = true;
+          ackCount += 1;
+          crcStatus = "CRC OK";
+          break;
+        }
+        retries += 1;
+      }
+
+      fileProgressEl.value = seq + 1;
+      fileStatusEl.textContent = `chunk ${seq + 1}/${totalChunks}, ACK ${ackCount}, retries ${retries}, ${crcStatus}${shaNote}`;
+      if (!sentOk) {
+        fileStatusEl.textContent = `Transfer failed at chunk ${seq} after 3 retries.`;
+        return;
+      }
+    }
+
+    sendWs({ type: "file_end", sha256 });
+    fileInputEl.value = "";
+  });
+
+  if (!hasWebCrypto) {
       encToggleEl.disabled = true;
       encNoteEl.textContent = "Encryption needs HTTPS or localhost";
       return;
@@ -278,7 +384,7 @@
     messagesEl.scrollTop = messagesEl.scrollHeight;
   }
 
-  function appendMessageRow({ kind, sender, text, ts, isPrivate, isAnnouncement, isHistory }) {
+  function appendMessageRow({ kind, sender, text, ts, isPrivate, isAnnouncement, isHistory, fileUrl, fileName }) {
     const row = document.createElement("div");
     if (kind === "system") {
       row.className = "msg-row msg-system";
@@ -323,6 +429,15 @@
 
       row.appendChild(meta);
       row.appendChild(body);
+
+      if (typeof fileUrl === "string" && fileUrl.startsWith("/files/")) {
+        const link = document.createElement("a");
+        link.className = "file-download-link";
+        link.href = fileUrl;
+        link.download = fileName || "download";
+        link.textContent = `Download ${fileName || "file"}`;
+        row.appendChild(link);
+      }
     }
 
     messagesEl.appendChild(row);
@@ -352,6 +467,15 @@
       if (msg.ok && hasWebCrypto) {
         encToggleEl.disabled = false;
         encNoteEl.textContent = "AES-256-GCM key ready";
+      }
+      return;
+    }
+
+    if (msg.type === "file_ack") {
+      if (pendingAckResolve) {
+        const resolve = pendingAckResolve;
+        pendingAckResolve = null;
+        resolve(msg);
       }
       return;
     }
@@ -457,6 +581,8 @@
         ts: msg.ts,
         isPrivate: Boolean(msg.private),
         isHistory,
+        fileUrl: msg.file_url,
+        fileName: msg.file_name,
       });
     }
   }
@@ -573,6 +699,102 @@
 
   protocolClearBtn.addEventListener("click", () => {
     protocolLogEl.replaceChildren();
+  });
+
+  function waitForAck(expectedSeq, timeoutMs = 2000) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (pendingAckResolve) {
+          pendingAckResolve = null;
+          resolve(null);
+        }
+      }, timeoutMs);
+      pendingAckResolve = (ack) => {
+        clearTimeout(timer);
+        resolve(ack && ack.seq === expectedSeq ? ack : null);
+      };
+    });
+  }
+
+  async function computeSha256Hex(arrayBuf) {
+    if (!hasWebCrypto) return "";
+    const digest = await crypto.subtle.digest("SHA-256", arrayBuf);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+
+  sendFileBtn.addEventListener("click", async () => {
+    const file = fileInputEl.files && fileInputEl.files[0];
+    if (!file || !ws || ws.readyState !== WebSocket.OPEN) return;
+
+    const chunkSize = 8192;
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const totalChunks = Math.max(1, Math.ceil(bytes.length / chunkSize));
+    let ackCount = 0;
+    let retries = 0;
+    let corruptOnce = corruptChunkToggleEl.checked;
+
+    fileProgressWrapEl.hidden = false;
+    fileProgressEl.value = 0;
+    fileProgressEl.max = totalChunks;
+    let shaNote = "";
+    const sha256 = await computeSha256Hex(buf);
+    if (!sha256) {
+      shaNote = " | SHA-256 skipped (needs HTTPS/localhost)";
+    }
+
+    const startAckPromise = waitForAck(-1, 2000);
+    sendWs({
+      type: "file_start",
+      name: file.name,
+      size: bytes.length,
+      chunk_size: chunkSize,
+    });
+    const startAck = await startAckPromise;
+    if (!startAck || !startAck.ok) {
+      fileStatusEl.textContent = "Server rejected file transfer.";
+      return;
+    }
+
+    for (let seq = 0; seq < totalChunks; seq++) {
+      const slice = bytes.slice(seq * chunkSize, (seq + 1) * chunkSize);
+      const realCrc = crc32Bytes(slice);
+      const dataB64 = bytesToB64(slice);
+
+      let sentOk = false;
+      let crcStatus = "CRC OK";
+      for (let attempt = 0; attempt < 4; attempt++) {
+        let sendCrc = realCrc;
+        if (corruptOnce && seq === 0) {
+          sendCrc = (realCrc ^ 0xffffffff) >>> 0;
+          corruptOnce = false;
+          crcStatus = "CRC corrupted (retrying)";
+        }
+
+        const ackPromise = waitForAck(seq, 2000);
+        sendWs({ type: "file_chunk", seq, data: dataB64, crc: sendCrc });
+        const ack = await ackPromise;
+        if (ack && ack.ok) {
+          sentOk = true;
+          ackCount += 1;
+          crcStatus = "CRC OK";
+          break;
+        }
+        retries += 1;
+      }
+
+      fileProgressEl.value = seq + 1;
+      fileStatusEl.textContent = `chunk ${seq + 1}/${totalChunks}, ACK ${ackCount}, retries ${retries}, ${crcStatus}${shaNote}`;
+      if (!sentOk) {
+        fileStatusEl.textContent = `Transfer failed at chunk ${seq} after 3 retries.`;
+        return;
+      }
+    }
+
+    sendWs({ type: "file_end", sha256 });
+    fileInputEl.value = "";
   });
 
   if (!hasWebCrypto) {
