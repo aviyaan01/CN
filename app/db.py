@@ -223,10 +223,50 @@ def init_db() -> None:
     _run_query(
         """
         INSERT INTO rooms_meta (name, topic, locked, read_only, max_users, created_by, created_at)
-        VALUES (?, ?, 0, 0, 0, 'system', ?)
+        VALUES (?, '', 0, 0, 0, 'system', ?)
         ON CONFLICT(name) DO NOTHING
         """,
-        ("general", "Main lobby", int(time.time())),
+        ("general", int(time.time())),
+    )
+
+    pk_type = "BIGSERIAL PRIMARY KEY" if _use_postgres() else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    _run_query(
+        f"""
+        CREATE TABLE IF NOT EXISTS reports (
+            id {pk_type},
+            ts {int_type} NOT NULL,
+            message_id {int_type} NOT NULL,
+            reported_nick TEXT NOT NULL,
+            message_text_snapshot TEXT NOT NULL,
+            reporter TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open',
+            resolved_by TEXT NOT NULL DEFAULT '',
+            resolved_at {int_type}
+        )
+        """
+    )
+    _run_query(
+        f"""
+        CREATE TABLE IF NOT EXISTS word_filter (
+            word TEXT PRIMARY KEY,
+            action TEXT NOT NULL,
+            added_by TEXT NOT NULL,
+            ts {int_type} NOT NULL
+        )
+        """
+    )
+    _run_query(
+        f"""
+        CREATE TABLE IF NOT EXISTS announcements (
+            id {pk_type},
+            ts {int_type} NOT NULL,
+            room TEXT NOT NULL,
+            text TEXT NOT NULL,
+            pinned INTEGER NOT NULL DEFAULT 1,
+            by_actor TEXT NOT NULL
+        )
+        """
     )
 
     if _use_postgres():
@@ -581,6 +621,186 @@ def list_messages(
     for it in items:
         it["deleted"] = bool(it["deleted"])
     return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
+def create_report(message_id: int, reporter: str, reason: str) -> dict[str, Any]:
+    """Create a message report enforcing duplicate and 5/hour rate limits."""
+    msg = _run_query(
+        "SELECT id, sender, text FROM messages WHERE id = ?",
+        (message_id,),
+        fetch="one",
+    )
+    if msg is None:
+        raise ValueError("Reported message not found.")
+
+    dup = _run_query(
+        "SELECT 1 FROM reports WHERE message_id = ? AND reporter = ?",
+        (message_id, reporter),
+        fetch="one",
+    )
+    if dup is not None:
+        raise ValueError("You have already reported this message.")
+
+    hour_ago = int(time.time()) - 3600
+    cnt_row = _run_query(
+        "SELECT COUNT(*) AS cnt FROM reports WHERE reporter = ? AND ts >= ?",
+        (reporter, hour_ago),
+        fetch="one",
+    )
+    if cnt_row and int(cnt_row["cnt"]) >= 5:
+        raise ValueError("Report limit reached (max 5 reports per hour).")
+
+    now = int(time.time())
+    clean_reason = (reason or "other").strip()[:200]
+    if _use_postgres():
+        row = _run_query(
+            """
+            INSERT INTO reports (ts, message_id, reported_nick, message_text_snapshot, reporter, reason, status)
+            VALUES (?, ?, ?, ?, ?, ?, 'open')
+            RETURNING id
+            """,
+            (now, message_id, msg["sender"], msg["text"][:500], reporter, clean_reason),
+            fetch="one",
+        )
+        rid = int(row["id"])
+    else:
+        rid = int(
+            _run_query(
+                """
+                INSERT INTO reports (ts, message_id, reported_nick, message_text_snapshot, reporter, reason, status)
+                VALUES (?, ?, ?, ?, ?, ?, 'open')
+                """,
+                (now, message_id, msg["sender"], msg["text"][:500], reporter, clean_reason),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+    return {
+        "id": rid,
+        "ts": now,
+        "message_id": message_id,
+        "reported_nick": msg["sender"],
+        "message_text_snapshot": msg["text"][:500],
+        "reporter": reporter,
+        "reason": clean_reason,
+        "status": "open",
+    }
+
+
+def list_reports(status: str = "") -> list[dict[str, Any]]:
+    """Return reports filtered optionally by status ('open', 'resolved', 'dismissed')."""
+    if status.strip():
+        return _run_query(
+            """
+            SELECT id, ts, message_id, reported_nick, message_text_snapshot, reporter, reason, status, resolved_by, resolved_at
+            FROM reports
+            WHERE status = ?
+            ORDER BY id DESC
+            """,
+            (status.strip(),),
+            fetch="all",
+        )
+    return _run_query(
+        """
+        SELECT id, ts, message_id, reported_nick, message_text_snapshot, reporter, reason, status, resolved_by, resolved_at
+        FROM reports
+        ORDER BY id DESC
+        """,
+        fetch="all",
+    )
+
+
+def update_report_status(report_id: int, status: str, resolved_by: str) -> dict[str, Any] | None:
+    """Resolve or dismiss a report and return its record."""
+    row = _run_query(
+        "SELECT id, message_id, reported_nick, status FROM reports WHERE id = ?",
+        (report_id,),
+        fetch="one",
+    )
+    if row is None:
+        return None
+    _run_query(
+        "UPDATE reports SET status = ?, resolved_by = ?, resolved_at = ? WHERE id = ?",
+        (status, resolved_by, int(time.time()), report_id),
+    )
+    row["status"] = status
+    return row
+
+
+def list_word_filter() -> list[dict[str, Any]]:
+    """Return all word filter rules."""
+    return _run_query(
+        "SELECT word, action, added_by, ts FROM word_filter ORDER BY word ASC",
+        fetch="all",
+    )
+
+
+def add_word_filter(word: str, action: str, added_by: str) -> None:
+    """Add or update a filtered word ('block' or 'mask')."""
+    clean = word.strip().lower()
+    _run_query(
+        """
+        INSERT INTO word_filter (word, action, added_by, ts)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(word) DO UPDATE SET action = EXCLUDED.action, added_by = EXCLUDED.added_by, ts = EXCLUDED.ts
+        """,
+        (clean, action, added_by, int(time.time())),
+    )
+
+
+def remove_word_filter(word: str) -> bool:
+    """Delete a word from the word filter."""
+    cnt = _run_query("DELETE FROM word_filter WHERE word = ?", (word.strip().lower(),), fetch="rowcount")
+    return bool(cnt and cnt > 0)
+
+
+def add_announcement(room: str, text: str, pinned: bool, by_actor: str) -> dict[str, Any]:
+    """Save an announcement and return it."""
+    now = int(time.time())
+    pin_int = 1 if pinned else 0
+    if _use_postgres():
+        row = _run_query(
+            "INSERT INTO announcements (ts, room, text, pinned, by_actor) VALUES (?, ?, ?, ?, ?) RETURNING id",
+            (now, room, text, pin_int, by_actor),
+            fetch="one",
+        )
+        aid = int(row["id"])
+    else:
+        aid = int(
+            _run_query(
+                "INSERT INTO announcements (ts, room, text, pinned, by_actor) VALUES (?, ?, ?, ?, ?)",
+                (now, room, text, pin_int, by_actor),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+    return {"id": aid, "ts": now, "room": room, "text": text, "pinned": bool(pinned), "by": by_actor}
+
+
+def list_announcements(room: str | None = None, pinned_only: bool = False) -> list[dict[str, Any]]:
+    """List announcements, optionally filtered by room ('all' + room) and pinned."""
+    clauses = ["1=1"]
+    params: list[Any] = []
+    if pinned_only:
+        clauses.append("pinned = 1")
+    if room is not None:
+        clauses.append("(room = 'all' OR room = ?)")
+        params.append(room)
+    where_sql = " AND ".join(clauses)
+    rows = _run_query(
+        f"SELECT id, ts, room, text, pinned, by_actor AS by FROM announcements WHERE {where_sql} ORDER BY id DESC",
+        tuple(params),
+        fetch="all",
+    )
+    for r in rows:
+        r["pinned"] = bool(r["pinned"])
+    return rows
+
+
+def delete_announcement(ann_id: int) -> bool:
+    """Remove/unpin an announcement by id."""
+    cnt = _run_query("DELETE FROM announcements WHERE id = ?", (ann_id,), fetch="rowcount")
+    return bool(cnt and cnt > 0)
 
 
 def add_audit(

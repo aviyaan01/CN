@@ -7,6 +7,7 @@ independently of transport (TCP or WebSocket) using a threading.Lock.
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hmac
+import re
 import threading
 import time
 from typing import Any, Callable
@@ -105,6 +106,60 @@ class ChatHub:
         except Exception:
             pass
 
+    def _send_pinned_announcements(self, client: Client, room: str) -> None:
+        """Deliver active pinned announcements for `room` and 'all' to `client`."""
+        for ann in db.list_announcements(room=room, pinned_only=True):
+            self._send_safe(
+                client,
+                {
+                    "type": "chat",
+                    "id": ann["id"],
+                    "from": "server",
+                    "room": ann["room"],
+                    "text": ann["text"],
+                    "announcement": True,
+                    "pinned": True,
+                    "ts": ann["ts"],
+                },
+            )
+
+    def _apply_word_filter(self, client: Client, text: str) -> tuple[bool, str]:
+        """Check `text` against word_filter rules. Returns (allowed, filtered_text)."""
+        rules = db.list_word_filter()
+        if not rules:
+            return True, text
+
+        filtered = text
+        flagged = False
+        for rule in rules:
+            word = rule["word"]
+            if not word:
+                continue
+            pat = re.compile(
+                rf'(?<![^\s.,!?;:\'"()\[\]{{}}<>/\\-]){re.escape(word)}(?![^\s.,!?;:\'"()\[\]{{}}<>/\\-])',
+                re.IGNORECASE | re.UNICODE,
+            )
+            if pat.search(filtered):
+                flagged = True
+                if rule["action"] == "block":
+                    log_app("WARNING", f"Message blocked by word filter from {client.nickname}")
+                    self.emit_admin_event(
+                        "message_flagged",
+                        nickname=client.nickname,
+                        word=word,
+                        action="block",
+                    )
+                    self._send_safe(
+                        client,
+                        {"type": "error", "text": "Message blocked by word filter."},
+                    )
+                    return False, ""
+                filtered = pat.sub(lambda m: "*" * len(m.group(0)), filtered)
+
+        if flagged:
+            self.emit_admin_event("message_flagged", nickname=client.nickname, action="mask")
+        return True, filtered
+
     def _send_room_history(self, client: Client, room: str) -> None:
         """Send up to the last 50 persisted messages of `room` to `client` only."""
         for row in db.get_history(room, limit=50):
@@ -175,6 +230,7 @@ class ChatHub:
             self._send_safe(target, users_msg)
         self._send_safe(client, {"type": "hello", "pubkey": get_public_pem()})
         self._send_safe(client, {"type": "cmd", "name": "room_updated", "room": room, "meta": meta})
+        self._send_pinned_announcements(client, room)
         self._send_room_history(client, room)
         mute = db.get_mute(client.nickname)
         if mute is not None:
@@ -256,6 +312,10 @@ class ChatHub:
             "private": True,
             "ts": int(time.time()),
         }
+        allowed, filtered = self._apply_word_filter(sender, text)
+        if not allowed:
+            return
+        msg["text"] = filtered
         self._send_safe(target, msg)
         if target is not sender:
             self._send_safe(sender, msg)
@@ -322,6 +382,7 @@ class ChatHub:
             self._send_safe(target, join_msg)
             self._send_safe(target, new_users_msg)
         self._send_safe(client, {"type": "cmd", "name": "room_updated", "room": new_room, "meta": meta})
+        self._send_pinned_announcements(client, new_room)
         self._send_room_history(client, new_room)
 
     def list_users(self, room: str | None = None) -> list[str]:
@@ -445,6 +506,10 @@ class ChatHub:
                 )
                 return
 
+            allowed, text = self._apply_word_filter(client, text)
+            if not allowed:
+                return
+
             now = int(time.time())
             msg_id = db.save_message(now, room, client.nickname, text)
             self.broadcast(
@@ -470,6 +535,29 @@ class ChatHub:
                 arg = str(message_dict.get("target") or message_dict.get("text") or "").strip()
                 if name == "encryption":
                     self._set_encryption(client, arg)
+                elif name == "report":
+                    try:
+                        msg_id = int(str(message_dict.get("target", "")).strip())
+                    except ValueError:
+                        self._send_safe(client, {"type": "error", "text": "Invalid message id for report."})
+                        return
+                    reason = str(message_dict.get("text", "other")).strip()
+                    try:
+                        rep = db.create_report(msg_id, client.nickname, reason)
+                    except ValueError as exc:
+                        self._send_safe(client, {"type": "error", "text": str(exc)})
+                        return
+                    self.emit_admin_event("report_created", report=rep)
+                    self._send_safe(
+                        client,
+                        {
+                            "type": "chat",
+                            "from": "server",
+                            "room": client.room,
+                            "text": "Report submitted to moderators.",
+                            "ts": int(time.time()),
+                        },
+                    )
                 elif name == "typing":
                     with self._lock:
                         room = client.room
