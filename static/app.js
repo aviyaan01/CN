@@ -22,6 +22,7 @@
   const typingIndicatorEl = document.getElementById("typing-indicator");
   const messageForm = document.getElementById("message-form");
   const messageInput = document.getElementById("message-input");
+  const sendBtn = messageForm.querySelector('button[type="submit"]');
 
   const encLockEl = document.getElementById("enc-lock");
   const encToggleEl = document.getElementById("enc-toggle");
@@ -94,6 +95,11 @@
   let inHistoryBatch = false;
   let aesKey = null;
   let encEnabled = false;
+  let wantEncOnReconnect = false;
+  let preventReconnect = false;
+  let reconnectAttempt = 0;
+  let reconnectTimer = null;
+  let pingTimer = null;
   let pendingAckResolve = null;
   let layerInfo = null;
   let lastPingSentAt = null;
@@ -382,6 +388,7 @@
     wsStatusEl.textContent = text;
     wsStatusEl.className =
       "ws-badge " + (connected ? "ws-connected" : "ws-reconnecting");
+    sendBtn.disabled = !connected;
   }
 
   function renderTypingIndicator() {
@@ -595,6 +602,10 @@
       if (msg.ok && hasWebCrypto) {
         encToggleEl.disabled = false;
         encNoteEl.textContent = "AES-256-GCM key ready";
+        if (wantEncOnReconnect) {
+          wantEncOnReconnect = false;
+          sendWs({ type: "cmd", name: "encryption", target: "on" });
+        }
       }
       return;
     }
@@ -616,10 +627,18 @@
     }
 
     if (msg.type === "error") {
+      const errText = msg.text || "Error";
+      if (
+        errText.includes("kicked by admin") ||
+        errText.includes("banned by admin") ||
+        errText.includes("Invalid admin password")
+      ) {
+        preventReconnect = true;
+      }
       if (!joined) {
-        showJoinError(msg.text || "Could not join.");
+        showJoinError(errText);
       } else {
-        appendMessageRow({ kind: "error", text: msg.text || "Error" });
+        appendMessageRow({ kind: "error", text: errText });
       }
       return;
     }
@@ -631,6 +650,9 @@
       meLabel.textContent = `Signed in as ${myNick}`;
       renderRooms();
       messageInput.focus();
+      if (currentRoom !== "general") {
+        sendWs({ type: "join", room: currentRoom });
+      }
     }
 
     if (msg.type === "users") {
@@ -723,24 +745,39 @@
     }
   }
 
-  function connectAndJoin(nick) {
+  function connectAndJoin(nick, isReconnect = false) {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (pingTimer) {
+      clearInterval(pingTimer);
+      pingTimer = null;
+    }
     if (ws) {
       ws.close();
     }
     myNick = nick;
-    joined = false;
-    joinError.hidden = true;
+    if (!isReconnect) {
+      joined = false;
+      preventReconnect = false;
+      reconnectAttempt = 0;
+      joinError.hidden = true;
+    }
+    aesKey = null;
+    inHistoryBatch = false;
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const url = `${protocol}//${window.location.host}/ws`;
-    setStatus("Connecting...", false);
+    setStatus(isReconnect ? "Reconnecting..." : "Connecting...", false);
     ws = new WebSocket(url);
 
     ws.addEventListener("open", () => {
+      reconnectAttempt = 0;
       setStatus("Connected", true);
       loadLayerInfo();
       sendWs({ type: "join", user: myNick });
-      setInterval(() => {
+      pingTimer = setInterval(() => {
         if (ws && ws.readyState === WebSocket.OPEN) {
           lastPingSentAt = Date.now();
           ws.send(JSON.stringify({ type: "ping" }));
@@ -759,12 +796,29 @@
     });
 
     ws.addEventListener("close", () => {
-      setStatus("Disconnected", false);
-      if (joined) {
-        appendMessageRow({
-          kind: "system",
-          text: "Disconnected from server. Refresh to rejoin.",
-        });
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      if (encEnabled) {
+        wantEncOnReconnect = true;
+        updateEncUi(false);
+      }
+      if (joined && !preventReconnect) {
+        const delayMs = Math.min(15000, 1000 * (2 ** reconnectAttempt));
+        reconnectAttempt += 1;
+        setStatus(`Reconnecting... (${Math.round(delayMs / 1000)}s)`, false);
+        reconnectTimer = setTimeout(() => {
+          connectAndJoin(myNick, true);
+        }, delayMs);
+      } else {
+        setStatus("Disconnected", false);
+        if (joined && preventReconnect) {
+          appendMessageRow({
+            kind: "system",
+            text: "Disconnected by server.",
+          });
+        }
       }
     });
 
