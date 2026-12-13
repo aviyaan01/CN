@@ -1,0 +1,336 @@
+"""Shared ChatHub for NetChat (Phase 2).
+
+Manages rooms, users, broadcasts, private messages, and slash commands
+independently of transport (TCP or WebSocket) using a threading.Lock.
+"""
+
+from dataclasses import dataclass
+import threading
+import time
+from typing import Any, Callable
+
+from app.config import MAX_MESSAGE_LENGTH
+
+DEFAULT_ROOM = "general"
+
+
+def _is_valid_name(name: str) -> bool:
+    """Return True if a nickname or room name is 1-20 chars with no whitespace."""
+    return 1 <= len(name) <= 20 and not any(ch.isspace() for ch in name)
+
+
+@dataclass
+class Client:
+    """Transport-agnostic representation of a connected chat user."""
+
+    nickname: str
+    kind: str  # "tcp" or "web"
+    addr: str
+    send: Callable[[dict[str, Any]], None]
+    room: str = DEFAULT_ROOM
+    is_admin: bool = False
+
+
+class ChatHub:
+    """Thread-safe central chat state shared by TCP and WebSocket clients."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._clients: dict[str, Client] = {}
+        self._rooms: dict[str, set[str]] = {DEFAULT_ROOM: set()}
+
+    def _send_safe(self, client: Client, message_dict: dict[str, Any]) -> None:
+        """Send a message to one client without letting I/O errors crash the hub."""
+        try:
+            client.send(message_dict)
+        except Exception:
+            pass
+
+    def _room_targets(self, room: str, exclude: Client | None = None) -> list[Client]:
+        """Return a snapshot list of clients in a room (caller must hold _lock)."""
+        members = self._rooms.get(room, set())
+        targets: list[Client] = []
+        for nick in members:
+            c = self._clients.get(nick)
+            if c is not None and c is not exclude:
+                targets.append(c)
+        return targets
+
+    def add_client(self, client: Client) -> None:
+        """Validate and register a client in its initial room, then announce."""
+        if not _is_valid_name(client.nickname):
+            raise ValueError("Nickname must be 1-20 characters with no spaces.")
+
+        with self._lock:
+            if client.nickname in self._clients:
+                raise ValueError(f"Nickname '{client.nickname}' is already taken.")
+            client.room = client.room or DEFAULT_ROOM
+            self._clients[client.nickname] = client
+            self._rooms.setdefault(client.room, set()).add(client.nickname)
+            room = client.room
+            users_list = sorted(self._rooms[room])
+            targets = self._room_targets(room)
+
+        now = int(time.time())
+        join_msg = {"type": "join", "user": client.nickname, "room": room, "ts": now}
+        users_msg = {"type": "users", "room": room, "users": users_list}
+        for target in targets:
+            self._send_safe(target, join_msg)
+            self._send_safe(target, users_msg)
+
+    def remove_client(self, client: Client) -> None:
+        """Unregister a client and notify remaining room members."""
+        removed = False
+        room = client.room
+        users_list: list[str] = []
+        targets: list[Client] = []
+
+        with self._lock:
+            if self._clients.get(client.nickname) is client:
+                del self._clients[client.nickname]
+                removed = True
+                room_members = self._rooms.get(room)
+                if room_members is not None:
+                    room_members.discard(client.nickname)
+                    if not room_members and room != DEFAULT_ROOM:
+                        del self._rooms[room]
+                users_list = sorted(self._rooms.get(room, set()))
+                targets = self._room_targets(room)
+
+        if not removed:
+            return
+
+        now = int(time.time())
+        leave_msg = {"type": "leave", "user": client.nickname, "room": room, "ts": now}
+        users_msg = {"type": "users", "room": room, "users": users_list}
+        for target in targets:
+            self._send_safe(target, leave_msg)
+            self._send_safe(target, users_msg)
+
+    def broadcast(
+        self, room: str, message_dict: dict[str, Any], exclude: Client | None = None
+    ) -> None:
+        """Send a message dictionary to every client in the given room."""
+        with self._lock:
+            targets = self._room_targets(room, exclude=exclude)
+        for target in targets:
+            self._send_safe(target, message_dict)
+
+    def send_private(self, sender: Client, target_nick: str, text: str) -> None:
+        """Deliver a private chat message only to the sender and target user."""
+        with self._lock:
+            target = self._clients.get(target_nick)
+            room = sender.room
+
+        if target is None:
+            self._send_safe(
+                sender, {"type": "error", "text": f"User '{target_nick}' not found."}
+            )
+            return
+
+        msg = {
+            "type": "chat",
+            "from": sender.nickname,
+            "to": target_nick,
+            "room": room,
+            "text": text,
+            "private": True,
+            "ts": int(time.time()),
+        }
+        self._send_safe(target, msg)
+        if target is not sender:
+            self._send_safe(sender, msg)
+
+    def join_room(self, client: Client, new_room: str) -> None:
+        """Move a client from their current room to new_room and update user lists."""
+        if not _is_valid_name(new_room):
+            self._send_safe(
+                client,
+                {
+                    "type": "error",
+                    "text": "Room name must be 1-20 characters with no spaces.",
+                },
+            )
+            return
+
+        with self._lock:
+            old_room = client.room
+            if old_room == new_room:
+                return
+
+            old_members = self._rooms.get(old_room)
+            if old_members is not None:
+                old_members.discard(client.nickname)
+                if not old_members and old_room != DEFAULT_ROOM:
+                    del self._rooms[old_room]
+
+            client.room = new_room
+            self._rooms.setdefault(new_room, set()).add(client.nickname)
+
+            old_users = sorted(self._rooms.get(old_room, set()))
+            old_targets = self._room_targets(old_room)
+            new_users = sorted(self._rooms[new_room])
+            new_targets = self._room_targets(new_room)
+
+        now = int(time.time())
+        leave_msg = {
+            "type": "leave",
+            "user": client.nickname,
+            "room": old_room,
+            "ts": now,
+        }
+        old_users_msg = {"type": "users", "room": old_room, "users": old_users}
+        for target in old_targets:
+            self._send_safe(target, leave_msg)
+            self._send_safe(target, old_users_msg)
+
+        join_msg = {
+            "type": "join",
+            "user": client.nickname,
+            "room": new_room,
+            "ts": now,
+        }
+        new_users_msg = {"type": "users", "room": new_room, "users": new_users}
+        for target in new_targets:
+            self._send_safe(target, join_msg)
+            self._send_safe(target, new_users_msg)
+
+    def list_users(self, room: str | None = None) -> list[str]:
+        """Return sorted nicknames in a room, or across all rooms if room is None."""
+        with self._lock:
+            if room is None:
+                return sorted(self._clients.keys())
+            return sorted(self._rooms.get(room, set()))
+
+    def list_rooms(self) -> list[str]:
+        """Return sorted names of all active rooms."""
+        with self._lock:
+            return sorted(self._rooms.keys())
+
+    def handle_message(self, client: Client, message_dict: dict[str, Any]) -> None:
+        """Route a parsed protocol message from a client."""
+        msg_type = message_dict.get("type")
+
+        if msg_type == "ping":
+            self._send_safe(client, {"type": "pong", "ts": int(time.time())})
+            return
+
+        if msg_type == "chat":
+            text = str(message_dict.get("text", "")).strip()
+            if not text:
+                return
+            if len(text) > MAX_MESSAGE_LENGTH:
+                self._send_safe(
+                    client,
+                    {
+                        "type": "error",
+                        "text": f"Message too long (max {MAX_MESSAGE_LENGTH} chars).",
+                    },
+                )
+                return
+            if text.startswith("/"):
+                self._handle_command(client, text)
+                return
+
+            with self._lock:
+                room = client.room
+            self.broadcast(
+                room,
+                {
+                    "type": "chat",
+                    "from": client.nickname,
+                    "room": room,
+                    "text": text,
+                    "ts": int(time.time()),
+                },
+            )
+            return
+
+        if msg_type == "cmd":
+            self._handle_command(client, str(message_dict.get("text", "")).strip())
+            return
+
+        if msg_type == "join":
+            room = str(message_dict.get("room", "")).strip()
+            if room:
+                self.join_room(client, room)
+            return
+
+        if msg_type == "leave":
+            self.remove_client(client)
+            return
+
+        self._send_safe(
+            client,
+            {"type": "error", "text": f"Unsupported message type: {msg_type!r}"},
+        )
+
+    def _handle_command(self, client: Client, raw_cmd: str) -> None:
+        """Parse and execute slash commands: /msg, /join, /rooms, /users, /help."""
+        parts = raw_cmd.split(maxsplit=2)
+        if not parts:
+            return
+        cmd = parts[0].lower()
+
+        if cmd == "/msg":
+            if len(parts) < 3 or not parts[2].strip():
+                self._send_safe(
+                    client, {"type": "error", "text": "Usage: /msg <user> <text>"}
+                )
+                return
+            self.send_private(client, parts[1], parts[2].strip())
+            return
+
+        if cmd == "/join":
+            if len(parts) < 2:
+                self._send_safe(
+                    client, {"type": "error", "text": "Usage: /join <room>"}
+                )
+                return
+            self.join_room(client, parts[1].strip())
+            return
+
+        if cmd == "/rooms":
+            rooms_str = ", ".join(self.list_rooms())
+            self._send_safe(
+                client,
+                {
+                    "type": "chat",
+                    "from": "server",
+                    "room": client.room,
+                    "text": f"Rooms: {rooms_str}",
+                    "ts": int(time.time()),
+                },
+            )
+            return
+
+        if cmd == "/users":
+            with self._lock:
+                room = client.room
+            self._send_safe(
+                client,
+                {"type": "users", "room": room, "users": self.list_users(room)},
+            )
+            return
+
+        if cmd == "/help":
+            self._send_safe(
+                client,
+                {
+                    "type": "chat",
+                    "from": "server",
+                    "room": client.room,
+                    "text": "Commands: /msg <user> <text>, /join <room>, /rooms, /users, /help",
+                    "ts": int(time.time()),
+                },
+            )
+            return
+
+        self._send_safe(
+            client,
+            {"type": "error", "text": f"Unknown command {cmd!r}. Type /help."},
+        )
+
+
+# Shared singleton hub used by both the TCP server and FastAPI WebSocket routes
+hub = ChatHub()
