@@ -104,3 +104,32 @@ def unsubscribe(callback: Callable[[dict[str, Any]], None]) -> None:
     with _subscribers_lock:
         if callback in _subscribers:
             _subscribers.remove(callback)
+
+
+# Application-level log (join, leave, kick, ban, auth, timeout, protocol errors)
+_app_logs: deque[dict[str, Any]] = deque(maxlen=300)
+_app_logs_lock = threading.Lock()
+_next_app_log_id = 1
+
+
+def log_app(level: str, message: str) -> dict[str, Any]:
+    """Append an application-level log entry to the in-memory ring buffer."""
+    global _next_app_log_id
+    entry = {
+        "id": 0,
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "level": level.upper(),
+        "message": message,
+    }
+    with _app_logs_lock:
+        entry["id"] = _next_app_log_id
+        _next_app_log_id += 1
+        _app_logs.append(entry)
+    print(f"[APP:{entry['level']}] {message}", flush=True)
+    return entry
+
+
+def get_app_logs(since_id: int = 0) -> list[dict[str, Any]]:
+    """Return application log entries with id greater than since_id."""
+    with _app_logs_lock:
+        return [e for e in _app_logs if e["id"] > since_id]
