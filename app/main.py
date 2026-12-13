@@ -23,6 +23,7 @@ from app.config import ADMIN_PASSWORD, BACKLOG, HOST, TCP_PORT, WEB_PORT
 from app.crypto import load_or_create_server_key
 from app.db import init_db
 from app.events import get_app_logs, get_events, log_app, subscribe, unsubscribe
+from app.filetransfer import file_manager
 from app.hub import DEFAULT_ROOM, Client, hub
 from app.protocol import ProtocolError, build, parse
 from app.tcp_server import start_server
@@ -101,6 +102,20 @@ def lifecycle_page() -> FileResponse:
 def dashboard_page() -> FileResponse:
     """Serve the Admin Network Dashboard HTML page."""
     return FileResponse(STATIC_DIR / "dashboard.html")
+
+
+@app.get("/files/{file_id}")
+def download_file(file_id: str) -> FileResponse:
+    """Serve an uploaded file as an attachment, strictly inside uploads/."""
+    resolved = file_manager.resolve_file(file_id)
+    if resolved is None:
+        raise HTTPException(status_code=404, detail="File not found")
+    path, safe_name = resolved
+    return FileResponse(
+        path=str(path),
+        filename=safe_name,
+        media_type="application/octet-stream",
+    )
 
 
 @app.post("/api/admin/login")

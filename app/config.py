@@ -43,6 +43,7 @@ HEARTBEAT_INTERVAL: int = _get_int("HEARTBEAT_INTERVAL", 10)
 HEARTBEAT_TIMEOUT: int = _get_int("HEARTBEAT_TIMEOUT", 30)
 RATE_LIMIT_PER_SEC: int = _get_int("RATE_LIMIT_PER_SEC", 5)
 RATE_BURST: int = _get_int("RATE_BURST", 10)
+FILE_CHUNK_SIZE: int = _get_int("FILE_CHUNK_SIZE", 8192)
 
 # SQLite database path
 DB_PATH: str = os.getenv("DB_PATH", "netchat.db")

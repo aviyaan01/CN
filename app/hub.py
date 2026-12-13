@@ -19,6 +19,7 @@ from app.config import (
 from app import db, netstats
 from app.crypto import aes_decrypt, aes_encrypt, get_public_pem, rsa_decrypt_key
 from app.events import log_app
+from app.filetransfer import file_manager
 from app.protocol import crc32_of
 from app.ratelimit import TokenBucket
 
@@ -156,6 +157,7 @@ class ChatHub:
             return
 
         netstats.unregister(client)
+        file_manager.cleanup_client(client)
         log_app("INFO", f"{client.nickname} left #{room} ({reason})")
 
         now = int(time.time())
@@ -392,6 +394,45 @@ class ChatHub:
 
         if msg_type == "leave":
             self.remove_client(client)
+            return
+
+        if msg_type == "file_start":
+            file_manager.start(
+                client,
+                name=message_dict.get("name", ""),
+                size=message_dict.get("size"),
+                chunk_size=message_dict.get("chunk_size"),
+            )
+            return
+
+        if msg_type == "file_chunk":
+            file_manager.chunk(
+                client,
+                seq=message_dict.get("seq"),
+                data_b64=message_dict.get("data"),
+                crc=message_dict.get("crc"),
+            )
+            return
+
+        if msg_type == "file_end":
+            result = file_manager.end(client, sha256_hex=message_dict.get("sha256"))
+            if result is not None:
+                transfer_id, safe_name, file_size = result
+                with self._lock:
+                    room = client.room
+                self.broadcast(
+                    room,
+                    {
+                        "type": "chat",
+                        "from": "server",
+                        "room": room,
+                        "text": f"{client.nickname} shared file {safe_name} ({file_size} bytes)",
+                        "file_url": f"/files/{transfer_id}",
+                        "file_name": safe_name,
+                        "file_size": file_size,
+                        "ts": int(time.time()),
+                    },
+                )
             return
 
         self._send_safe(
