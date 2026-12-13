@@ -184,7 +184,15 @@
             <span id="conv-subtitle" class="muted" style="font-size:12px;">online</span>
           </button>
           <span id="conv-users-pill" class="badge" hidden>0 members</span>
+          <button id="conv-search-btn" type="button" class="btn-icon" title="Search in chat (Ctrl+F)" aria-label="Search in chat">🔍</button>
         </header>
+        <div id="conv-search-bar" class="composer-banner" hidden>
+          <input id="conv-search-input" type="search" placeholder="Search in conversation..." style="flex:1;" />
+          <span id="conv-search-count" class="muted" style="font-size:12px;">0/0</span>
+          <button id="conv-search-prev" type="button" class="btn">Prev</button>
+          <button id="conv-search-next" type="button" class="btn">Next</button>
+          <button id="conv-search-close" type="button" class="btn btn-ghost">✕</button>
+        </div>
         <div id="conv-messages" class="conv-messages" aria-live="polite"></div>
         <button id="scroll-latest-btn" type="button" class="btn btn-primary scroll-latest-btn" hidden>Latest</button>
         <div id="conv-blocked-banner" class="composer-banner" hidden>
@@ -510,6 +518,35 @@
         <button id="gjoin-close" type="button" class="btn btn-ghost">Close</button>
       </div>
       <div id="gjoin-body" class="stack-sm" style="align-items:center;text-align:center;"></div>
+    </div>
+  </div>
+
+  <!-- Ctrl+K Quick Jump Modal -->
+  <div id="quick-jump-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="qj-title">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <h2 id="qj-title" class="section-title" style="margin:0;">Quick Jump (Ctrl+K)</h2>
+        <button id="qj-close" type="button" class="btn btn-ghost">Esc</button>
+      </div>
+      <input id="qj-input" type="search" placeholder="Jump to chat or contact..." />
+      <div id="qj-results" class="stack-xs" style="margin-top:10px;max-height:260px;overflow-y:auto;"></div>
+    </div>
+  </div>
+
+  <!-- ? Keyboard Shortcuts Modal -->
+  <div id="shortcuts-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="sc-title">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 id="sc-title" class="section-title" style="margin:0;">Keyboard Shortcuts</h2>
+        <button id="sc-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <div class="stack-xs" style="font-size:13px;">
+        <div class="session-row"><span>Quick Jump</span><strong>Ctrl + K</strong></div>
+        <div class="session-row"><span>Search in chat</span><strong>Ctrl + F</strong></div>
+        <div class="session-row"><span>Switch chat</span><strong>Alt + ↑ / ↓</strong></div>
+        <div class="session-row"><span>Close modals / cancel edit</span><strong>Esc</strong></div>
+        <div class="session-row"><span>Show shortcuts</span><strong>?</strong></div>
+      </div>
     </div>
   </div>
 

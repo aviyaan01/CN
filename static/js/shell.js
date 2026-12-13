@@ -2404,11 +2404,128 @@ async function resolveAndPreviewGroupInvite(code) {
   modal.hidden = false;
 }
 
+function initPolishAndShortcuts() {
+  // In-chat search (Ctrl+F)
+  const sBar = document.getElementById("conv-search-bar");
+  const sInp = document.getElementById("conv-search-input");
+  const sCnt = document.getElementById("conv-search-count");
+  let matches = [];
+  let matchIdx = -1;
+
+  const highlightMatch = (idx) => {
+    document.querySelectorAll("#conv-messages .msg-highlight").forEach((n) => n.classList.remove("msg-highlight"));
+    if (!matches.length) { sCnt.textContent = "0/0"; return; }
+    matchIdx = (idx + matches.length) % matches.length;
+    sCnt.textContent = `${matchIdx + 1}/${matches.length}`;
+    const el = matches[matchIdx];
+    el.classList.add("msg-highlight");
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+
+  const runInChatSearch = () => {
+    const q = sInp.value.trim().toLowerCase();
+    matches = [];
+    if (q) {
+      document.querySelectorAll("#conv-messages .msg-bubble-row[data-msg-id]").forEach((row) => {
+        if ((row.textContent || "").toLowerCase().includes(q)) matches.push(row);
+      });
+    }
+    highlightMatch(0);
+  };
+
+  document.getElementById("conv-search-btn").onclick = () => {
+    sBar.hidden = !sBar.hidden;
+    if (!sBar.hidden) sInp.focus();
+    else document.querySelectorAll("#conv-messages .msg-highlight").forEach((n) => n.classList.remove("msg-highlight"));
+  };
+  document.getElementById("conv-search-close").onclick = () => {
+    sBar.hidden = true;
+    document.querySelectorAll("#conv-messages .msg-highlight").forEach((n) => n.classList.remove("msg-highlight"));
+  };
+  sInp.oninput = runInChatSearch;
+  document.getElementById("conv-search-prev").onclick = () => highlightMatch(matchIdx - 1);
+  document.getElementById("conv-search-next").onclick = () => highlightMatch(matchIdx + 1);
+
+  // Ctrl+K Quick Jump
+  const qjModal = document.getElementById("quick-jump-modal");
+  const qjInp = document.getElementById("qj-input");
+  const qjRes = document.getElementById("qj-results");
+  const renderQuickJump = () => {
+    const q = qjInp.value.trim().toLowerCase();
+    qjRes.replaceChildren();
+    for (const c of conversations) {
+      const nm = convDisplayName(c);
+      if (q && !nm.toLowerCase().includes(q)) continue;
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "chat-list-row";
+      b.textContent = `💬 ${nm}`;
+      b.onclick = () => { qjModal.hidden = true; openConversation(c.id); };
+      qjRes.appendChild(b);
+    }
+    for (const ct of contactsList) {
+      if (q && !`${ct.display_label} ${ct.username}`.toLowerCase().includes(q)) continue;
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "chat-list-row";
+      b.textContent = `👤 ${ct.display_label} (@${ct.username})`;
+      b.onclick = async () => {
+        qjModal.hidden = true;
+        const r = await apiFetch("/api/conversations/dm", { method: "POST", body: JSON.stringify({ user_id: ct.user_id }) });
+        if (r.ok) { const dm = await r.json(); await refreshConversations(); openConversation(dm.id); }
+      };
+      qjRes.appendChild(b);
+    }
+  };
+  document.getElementById("qj-close").onclick = () => { qjModal.hidden = true; };
+  qjInp.oninput = renderQuickJump;
+
+  const scModal = document.getElementById("shortcuts-modal");
+  document.getElementById("sc-close").onclick = () => { scModal.hidden = true; };
+
+  document.addEventListener("keydown", (e) => {
+    if (!currentUser) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      qjModal.hidden = false;
+      qjInp.value = "";
+      renderQuickJump();
+      qjInp.focus();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && activeConvId !== null) {
+      e.preventDefault();
+      sBar.hidden = false;
+      sInp.focus();
+    } else if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown") && conversations.length > 0) {
+      e.preventDefault();
+      const idx = conversations.findIndex((c) => c.id === activeConvId);
+      const next = e.key === "ArrowDown"
+        ? conversations[(idx + 1) % conversations.length]
+        : conversations[(idx - 1 + conversations.length) % conversations.length];
+      if (next) openConversation(next.id);
+    } else if (e.key === "?" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName || "")) {
+      scModal.hidden = !scModal.hidden;
+    } else if (e.key === "Escape") {
+      qjModal.hidden = true;
+      scModal.hidden = true;
+      sBar.hidden = true;
+      document.getElementById("create-group-modal").hidden = true;
+      document.getElementById("group-info-modal").hidden = true;
+      document.getElementById("group-join-modal").hidden = true;
+      document.getElementById("my-invite-modal").hidden = true;
+      document.getElementById("invite-preview-modal").hidden = true;
+      document.getElementById("contact-info-modal").hidden = true;
+      if (!document.getElementById("scan-invite-modal").hidden) {
+        stopScanCamera();
+        document.getElementById("scan-invite-modal").hidden = true;
+      }
+    }
+  });
+}
+
 async function boot() {
   initTheme();
   syncThemeButtons();
   initAuthHandlers();
   initShellHandlers();
+  initPolishAndShortcuts();
 
   const invMatch = window.location.hash.match(/#\/?invite\/([A-Za-z0-9_-]+)/);
   if (invMatch) {

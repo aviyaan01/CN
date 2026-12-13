@@ -402,8 +402,9 @@
   background: var(--surface-1);
   border: 1px solid var(--border);
   font-family: "Inter", "Hind Siliguri", sans-serif;
-  line-height: 1.6;
+  line-height: 1.65;
   align-self: flex-start;
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 .msg-bubble-row.own {
