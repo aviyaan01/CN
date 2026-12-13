@@ -113,6 +113,47 @@ class BacklogLabRequest(BaseModel):
     mode: str
 
 
+class ReasonRequest(BaseModel):
+    reason: str = ""
+
+
+class MuteRequest(BaseModel):
+    minutes: int = 10
+    reason: str = ""
+
+
+class TextRequest(BaseModel):
+    text: str
+
+
+class BanRequest(BaseModel):
+    nickname: str
+    reason: str = ""
+    minutes: int | None = None
+
+
+def _validate_nick_param(nickname: str) -> str:
+    clean = (nickname or "").strip()
+    if not (1 <= len(clean) <= 20) or any(ch.isspace() for ch in clean):
+        raise HTTPException(status_code=400, detail="Invalid nickname format")
+    return clean
+
+
+def _validate_minutes(minutes: int | None) -> int | None:
+    if minutes is None:
+        return None
+    if not (1 <= minutes <= 525600):
+        raise HTTPException(status_code=400, detail="Minutes must be between 1 and 525600")
+    return minutes
+
+
+def _validate_reason(reason: str) -> str:
+    clean = (reason or "").strip()
+    if len(clean) > 200:
+        raise HTTPException(status_code=400, detail="Reason must be at most 200 characters")
+    return clean
+
+
 def _extract_bearer(authorization: str | None) -> str | None:
     if not authorization:
         return None
@@ -634,6 +675,176 @@ def admin_kick_user(
         raise HTTPException(status_code=404, detail=f"User '{nickname}' not found")
     db.add_audit(actor["role"], actor["role"], "kick", target=nickname, ip=actor["ip"])
     return {"kicked": nickname}
+
+
+@app.get("/api/admin/users")
+def admin_list_users(
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> list[dict[str, Any]]:
+    """Return live users from hub + netstats + active mute status."""
+    return hub.get_admin_users()
+
+
+@app.post("/api/admin/users/{nickname}/kick")
+def admin_kick_user_v2(
+    nickname: str,
+    body: ReasonRequest | None = None,
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> dict[str, Any]:
+    """Kick an online user with optional reason."""
+    nick = _validate_nick_param(nickname)
+    reason = _validate_reason(body.reason if body else "")
+    if not hub.kick_by_nickname(nick, actor=actor["role"], reason=reason):
+        raise HTTPException(status_code=404, detail=f"User '{nick}' not found")
+    db.add_audit(actor["role"], actor["role"], "kick", target=nick, detail=reason, ip=actor["ip"])
+    return {"kicked": nick}
+
+
+@app.post("/api/admin/users/{nickname}/mute")
+def admin_mute_user(
+    nickname: str,
+    body: MuteRequest,
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> dict[str, Any]:
+    """Mute a user for 1..525600 minutes."""
+    nick = _validate_nick_param(nickname)
+    mins = _validate_minutes(body.minutes) or 10
+    reason = _validate_reason(body.reason)
+    hub.mute_user(nick, mins, reason, actor=actor["role"], actor_role=actor["role"], ip=actor["ip"])
+    return {"muted": nick, "minutes": mins}
+
+
+@app.post("/api/admin/users/{nickname}/unmute")
+def admin_unmute_user(
+    nickname: str,
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> dict[str, Any]:
+    """Remove a user's active mute."""
+    nick = _validate_nick_param(nickname)
+    hub.unmute_user(nick, actor=actor["role"], actor_role=actor["role"], ip=actor["ip"])
+    return {"unmuted": nick}
+
+
+@app.post("/api/admin/users/{nickname}/warn")
+def admin_warn_user(
+    nickname: str,
+    body: TextRequest,
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> dict[str, Any]:
+    """Send a highlighted warning toast to an online user."""
+    nick = _validate_nick_param(nickname)
+    text = _validate_reason(body.text)
+    if not text:
+        raise HTTPException(status_code=400, detail="Warning text cannot be empty")
+    if not hub.warn_user(nick, text, actor=actor["role"], actor_role=actor["role"], ip=actor["ip"]):
+        raise HTTPException(status_code=404, detail=f"User '{nick}' not found")
+    return {"warned": nick}
+
+
+@app.post("/api/admin/users/{nickname}/message")
+def admin_message_user(
+    nickname: str,
+    body: TextRequest,
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> dict[str, Any]:
+    """Send a private system message from Admin to an online user."""
+    nick = _validate_nick_param(nickname)
+    text = (body.text or "").strip()[:500]
+    if not text:
+        raise HTTPException(status_code=400, detail="Message text cannot be empty")
+    if not hub.send_admin_message(nick, text, actor=actor["role"], actor_role=actor["role"], ip=actor["ip"]):
+        raise HTTPException(status_code=404, detail=f"User '{nick}' not found")
+    return {"sent": nick}
+
+
+@app.post("/api/admin/ban")
+def admin_ban_user(
+    body: BanRequest,
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    """Ban a user permanently or for `minutes` (admin only)."""
+    nick = _validate_nick_param(body.nickname)
+    mins = _validate_minutes(body.minutes)
+    reason = _validate_reason(body.reason)
+    hub.ban_user(nick, reason=reason, minutes=mins, actor=actor["role"], actor_role=actor["role"], ip=actor["ip"])
+    return {"banned": nick, "minutes": mins}
+
+
+@app.delete("/api/admin/ban/{nickname}")
+def admin_unban_user(
+    nickname: str,
+    actor: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    """Remove a ban (admin only)."""
+    nick = _validate_nick_param(nickname)
+    removed = db.remove_ban(nick)
+    db.add_audit(actor["role"], actor["role"], "unban", target=nick, ip=actor["ip"])
+    return {"unbanned": nick, "removed": removed}
+
+
+@app.get("/api/admin/bans")
+def admin_list_bans(
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> list[dict[str, Any]]:
+    """Return active bans."""
+    return db.list_bans()
+
+
+@app.get("/api/admin/mutes")
+def admin_list_mutes(
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> list[dict[str, Any]]:
+    """Return active mutes."""
+    return db.list_mutes()
+
+
+@app.websocket("/ws/admin")
+async def ws_admin_stream(websocket: WebSocket) -> None:
+    """Stream live admin moderation events and send initial snapshot."""
+    if not _is_ws_origin_allowed(websocket):
+        await websocket.close(code=1008)
+        return
+    token = websocket.query_params.get("token")
+    if _get_token_session(token) is None:
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    def on_ev(ev: dict[str, Any]) -> None:
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, ev)
+        except RuntimeError:
+            pass
+
+    hub.subscribe_admin(on_ev)
+    disconnect_task = asyncio.create_task(websocket.receive())
+    try:
+        await websocket.send_json(
+            {
+                "type": "snapshot",
+                "users": hub.get_admin_users(),
+                "bans": db.list_bans(),
+                "mutes": db.list_mutes(),
+            }
+        )
+        while True:
+            q_task = asyncio.create_task(queue.get())
+            done, _ = await asyncio.wait(
+                {q_task, disconnect_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if disconnect_task in done:
+                q_task.cancel()
+                break
+            await websocket.send_json(q_task.result())
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        disconnect_task.cancel()
+        hub.unsubscribe_admin(on_ev)
 
 
 @app.websocket("/ws/stats")

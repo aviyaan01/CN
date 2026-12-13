@@ -5,6 +5,7 @@ independently of transport (TCP or WebSocket) using a threading.Lock.
 """
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import hmac
 import threading
 import time
@@ -60,6 +61,31 @@ class ChatHub:
         self._pending_pings: dict[tuple[int, int], float] = {}
         self._ping_seq = 0
         self._heartbeat_started = False
+        self._admin_subs_lock = threading.Lock()
+        self._admin_subs: list[Callable[[dict[str, Any]], None]] = []
+
+    def subscribe_admin(self, cb: Callable[[dict[str, Any]], None]) -> None:
+        """Register a listener for live /ws/admin events."""
+        with self._admin_subs_lock:
+            if cb not in self._admin_subs:
+                self._admin_subs.append(cb)
+
+    def unsubscribe_admin(self, cb: Callable[[dict[str, Any]], None]) -> None:
+        """Remove a /ws/admin event listener."""
+        with self._admin_subs_lock:
+            if cb in self._admin_subs:
+                self._admin_subs.remove(cb)
+
+    def emit_admin_event(self, event_type: str, **data: Any) -> None:
+        """Push a timestamped event to all /ws/admin subscribers."""
+        ev = {"type": event_type, "ts": int(time.time()), **data}
+        with self._admin_subs_lock:
+            cbs = list(self._admin_subs)
+        for cb in cbs:
+            try:
+                cb(ev)
+            except Exception:
+                pass
 
     def _send_safe(self, client: Client, message_dict: dict[str, Any]) -> None:
         """Send a message to one client, adding CRC32 and encrypting if enabled."""
@@ -108,8 +134,16 @@ class ChatHub:
         """Validate and register a client in its initial room, then announce."""
         if not _is_valid_name(client.nickname):
             raise ValueError("Nickname must be 1-20 characters with no spaces.")
-        if db.is_banned(client.nickname):
-            raise ValueError(f"Nickname '{client.nickname}' is banned.")
+        ban = db.get_ban(client.nickname)
+        if ban is not None:
+            if ban["expires_at"] is not None:
+                until_str = datetime.fromtimestamp(ban["expires_at"], tz=timezone.utc).strftime(
+                    "%Y-%m-%d %H:%M UTC"
+                )
+            else:
+                until_str = "permanent"
+            reason = ban["reason"] or "No reason given"
+            raise ValueError(f"Nickname '{client.nickname}' is banned ({reason}; until {until_str}).")
 
         with self._lock:
             if client.nickname in self._clients:
@@ -132,6 +166,18 @@ class ChatHub:
             self._send_safe(target, users_msg)
         self._send_safe(client, {"type": "hello", "pubkey": get_public_pem()})
         self._send_room_history(client, room)
+        mute = db.get_mute(client.nickname)
+        if mute is not None:
+            self._send_safe(
+                client,
+                {
+                    "type": "cmd",
+                    "name": "muted",
+                    "until_ts": mute["until_ts"],
+                    "reason": mute["reason"],
+                },
+            )
+        self.emit_admin_event("user_joined", nickname=client.nickname, kind=client.kind, room=room, addr=client.addr)
 
     def remove_client(self, client: Client, reason: str = "disconnected") -> None:
         """Unregister a client and notify remaining room members."""
@@ -161,6 +207,7 @@ class ChatHub:
         netstats.unregister(client)
         file_manager.cleanup_client(client)
         log_app("INFO", f"{client.nickname} left #{room} ({reason})")
+        self.emit_admin_event("user_left", nickname=client.nickname, room=room, reason=reason)
 
         now = int(time.time())
         leave_msg = {"type": "leave", "user": client.nickname, "room": room, "ts": now}
@@ -356,6 +403,19 @@ class ChatHub:
                 self._handle_command(client, text)
                 return
 
+            mute = db.get_mute(client.nickname)
+            if mute is not None:
+                rem = max(1, mute["until_ts"] - int(time.time()))
+                reason_txt = f" ({mute['reason']})" if mute["reason"] else ""
+                self._send_safe(
+                    client,
+                    {
+                        "type": "error",
+                        "text": f"You are muted for {rem}s{reason_txt}.",
+                    },
+                )
+                return
+
             with self._lock:
                 room = client.room
             now = int(time.time())
@@ -396,7 +456,7 @@ class ChatHub:
                         exclude=client,
                     )
                 else:
-                    self._run_admin_command(client, name, arg)
+                    self._run_admin_command(client, name, arg, message_dict)
             else:
                 self._handle_command(client, str(message_dict.get("text", "")).strip())
             return
@@ -526,7 +586,7 @@ class ChatHub:
             self._set_encryption(client, mode)
             return
 
-        if cmd in {"/kick", "/ban", "/unban", "/announce", "/bans"}:
+        if cmd in {"/kick", "/ban", "/unban", "/announce", "/bans", "/mute", "/unmute", "/warn"}:
             arg = raw_cmd.split(maxsplit=1)[1].strip() if len(parts) >= 2 else ""
             self._run_admin_command(client, cmd[1:], arg)
             return
@@ -613,7 +673,9 @@ class ChatHub:
         self.remove_client(client, reason="auth failure")
         client.close()
 
-    def _run_admin_command(self, client: Client, name: str, arg: str) -> None:
+    def _run_admin_command(
+        self, client: Client, name: str, arg: str, raw_msg: dict[str, Any] | None = None
+    ) -> None:
         """Execute a moderation command after server-side role & permission checks."""
         if not client.is_admin:
             self._send_safe(
@@ -632,53 +694,66 @@ class ChatHub:
             return
 
         now = int(time.time())
+        raw_msg = raw_msg or {}
 
         if name == "kick":
             if not arg:
                 self._send_safe(client, {"type": "error", "text": "Usage: /kick <user>"})
                 return
-            if self.kick_by_nickname(arg, actor=client.nickname):
-                db.add_audit(role, client.nickname, "kick", target=arg, ip=client.addr)
+            reason = str(raw_msg.get("reason", "")).strip()[:200]
+            if self.kick_by_nickname(arg, actor=client.nickname, reason=reason):
+                db.add_audit(role, client.nickname, "kick", target=arg, detail=reason, ip=client.addr)
             else:
                 self._send_safe(client, {"type": "error", "text": f"User '{arg}' not found."})
+            return
+
+        if name == "mute":
+            parts = arg.split(maxsplit=2) if arg else []
+            target_nick = str(raw_msg.get("target") or (parts[0] if parts else "")).strip()
+            mins = raw_msg.get("minutes")
+            if mins is None and len(parts) >= 2 and parts[1].isdigit():
+                mins = int(parts[1])
+            mins = int(mins) if isinstance(mins, int) or (isinstance(mins, str) and mins.isdigit()) else 10
+            mins = max(1, min(525600, mins))
+            reason = str(raw_msg.get("reason") or (parts[2] if len(parts) >= 3 else "")).strip()[:200]
+            if not target_nick:
+                self._send_safe(client, {"type": "error", "text": "Usage: /mute <user> [minutes] [reason]"})
+                return
+            self.mute_user(target_nick, mins, reason, actor=client.nickname, actor_role=role, ip=client.addr)
+            return
+
+        if name == "unmute":
+            if not arg:
+                self._send_safe(client, {"type": "error", "text": "Usage: /unmute <user>"})
+                return
+            self.unmute_user(arg, actor=client.nickname, actor_role=role, ip=client.addr)
+            return
+
+        if name == "warn":
+            parts = arg.split(maxsplit=1) if arg else []
+            target_nick = str(raw_msg.get("target") or (parts[0] if parts else "")).strip()
+            warn_txt = str(raw_msg.get("text") or (parts[1] if len(parts) >= 2 else "")).strip()[:200]
+            if not target_nick or not warn_txt:
+                self._send_safe(client, {"type": "error", "text": "Usage: /warn <user> <text>"})
+                return
+            if not self.warn_user(target_nick, warn_txt, actor=client.nickname, actor_role=role, ip=client.addr):
+                self._send_safe(client, {"type": "error", "text": f"User '{target_nick}' not found."})
             return
 
         if name == "ban":
             if not arg:
                 self._send_safe(client, {"type": "error", "text": "Usage: /ban <user>"})
                 return
-            with self._lock:
-                target = self._clients.get(arg)
-            last_addr = target.addr if target is not None else ""
-            db.add_ban(arg, banned_by=client.nickname, last_addr=last_addr)
-            db.add_audit(role, client.nickname, "ban", target=arg, ip=client.addr)
-            log_app("WARN", f"{arg} banned by {client.nickname}")
-            if target is not None:
-                target_room = target.room
-                self._send_safe(target, {"type": "error", "text": "You were banned by admin"})
-                self.remove_client(target, reason="banned")
-                target.close()
-                self.broadcast(
-                    target_room,
-                    {
-                        "type": "chat",
-                        "from": "server",
-                        "room": target_room,
-                        "text": f"{arg} was banned by admin",
-                        "ts": now,
-                    },
-                )
-            else:
-                self._send_safe(
-                    client,
-                    {
-                        "type": "chat",
-                        "from": "server",
-                        "room": client.room,
-                        "text": f"{arg} has been banned.",
-                        "ts": now,
-                    },
-                )
+            mins = raw_msg.get("minutes")
+            reason = str(raw_msg.get("reason", "")).strip()[:200]
+            self.ban_user(
+                arg,
+                reason=reason,
+                minutes=int(mins) if isinstance(mins, int) else None,
+                actor=client.nickname,
+                actor_role=role,
+                ip=client.addr,
+            )
             return
 
         if name == "unban":
@@ -745,7 +820,7 @@ class ChatHub:
             {"type": "error", "text": f"Unknown admin command {name!r}."},
         )
 
-    def kick_by_nickname(self, target_nick: str, actor: str = "admin") -> bool:
+    def kick_by_nickname(self, target_nick: str, actor: str = "admin", reason: str = "") -> bool:
         """Kick an online user by nickname, notify their room, and close them."""
         with self._lock:
             target = self._clients.get(target_nick)
@@ -754,7 +829,8 @@ class ChatHub:
 
         target_room = target.room
         log_app("WARN", f"{target_nick} kicked by {actor}")
-        self._send_safe(target, {"type": "error", "text": "You were kicked by admin"})
+        msg = f"You were kicked by admin" + (f" ({reason})" if reason else "")
+        self._send_safe(target, {"type": "error", "text": msg})
         self.remove_client(target, reason="kicked")
         target.close()
         self.broadcast(
@@ -767,7 +843,160 @@ class ChatHub:
                 "ts": int(time.time()),
             },
         )
+        self.emit_admin_event("user_kicked", nickname=target_nick, by=actor, reason=reason)
         return True
+
+    def ban_user(
+        self,
+        target_nick: str,
+        reason: str = "",
+        minutes: int | None = None,
+        actor: str = "admin",
+        actor_role: str = "admin",
+        ip: str = "",
+    ) -> None:
+        """Ban a user (permanently or for `minutes`), disconnect if online, and audit."""
+        with self._lock:
+            target = self._clients.get(target_nick)
+        last_addr = target.addr if target is not None else ""
+        expires_at = int(time.time()) + minutes * 60 if minutes is not None else None
+        db.add_ban(
+            target_nick,
+            banned_by=actor,
+            last_addr=last_addr,
+            reason=reason,
+            expires_at=expires_at,
+            banned_by_role=actor_role,
+        )
+        db.add_audit(actor_role, actor, "ban", target=target_nick, detail=f"minutes={minutes} {reason}".strip(), ip=ip)
+        log_app("WARN", f"{target_nick} banned by {actor}")
+        self.emit_admin_event("user_banned", nickname=target_nick, by=actor, reason=reason, minutes=minutes)
+
+        if target is not None:
+            target_room = target.room
+            self._send_safe(target, {"type": "error", "text": f"You were banned by admin ({reason or 'no reason'})"})
+            self.remove_client(target, reason="banned")
+            target.close()
+            self.broadcast(
+                target_room,
+                {
+                    "type": "chat",
+                    "from": "server",
+                    "room": target_room,
+                    "text": f"{target_nick} was banned by admin",
+                    "ts": int(time.time()),
+                },
+            )
+
+    def mute_user(
+        self,
+        target_nick: str,
+        minutes: int,
+        reason: str = "",
+        actor: str = "admin",
+        actor_role: str = "admin",
+        ip: str = "",
+    ) -> None:
+        """Apply a timed mute to a user and notify them if online."""
+        until_ts = int(time.time()) + minutes * 60
+        db.add_mute(target_nick, until_ts, reason, actor)
+        db.add_audit(actor_role, actor, "mute", target=target_nick, detail=f"{minutes}m {reason}".strip(), ip=ip)
+        with self._lock:
+            target = self._clients.get(target_nick)
+        if target is not None:
+            self._send_safe(
+                target,
+                {"type": "cmd", "name": "muted", "until_ts": until_ts, "reason": reason},
+            )
+
+    def unmute_user(
+        self,
+        target_nick: str,
+        actor: str = "admin",
+        actor_role: str = "admin",
+        ip: str = "",
+    ) -> bool:
+        """Remove a user's mute and notify them if online."""
+        removed = db.remove_mute(target_nick)
+        db.add_audit(actor_role, actor, "unmute", target=target_nick, ip=ip)
+        with self._lock:
+            target = self._clients.get(target_nick)
+        if target is not None:
+            self._send_safe(target, {"type": "cmd", "name": "unmuted"})
+        return removed
+
+    def warn_user(
+        self,
+        target_nick: str,
+        text: str,
+        actor: str = "admin",
+        actor_role: str = "admin",
+        ip: str = "",
+    ) -> bool:
+        """Send a highlighted warning to an online user."""
+        with self._lock:
+            target = self._clients.get(target_nick)
+        if target is None:
+            return False
+        db.add_audit(actor_role, actor, "warn", target=target_nick, detail=text, ip=ip)
+        self._send_safe(
+            target,
+            {"type": "cmd", "name": "warn", "text": text, "from": actor, "ts": int(time.time())},
+        )
+        return True
+
+    def send_admin_message(
+        self,
+        target_nick: str,
+        text: str,
+        actor: str = "admin",
+        actor_role: str = "admin",
+        ip: str = "",
+    ) -> bool:
+        """Send a private system message from Admin to a specific online user."""
+        with self._lock:
+            target = self._clients.get(target_nick)
+        if target is None:
+            return False
+        db.add_audit(actor_role, actor, "admin_message", target=target_nick, detail=text, ip=ip)
+        self._send_safe(
+            target,
+            {
+                "type": "chat",
+                "from": "Admin",
+                "to": target_nick,
+                "room": target.room,
+                "text": text,
+                "private": True,
+                "ts": int(time.time()),
+            },
+        )
+        return True
+
+    def get_admin_users(self) -> list[dict[str, Any]]:
+        """Return live user list enriched with netstats and active mute flag."""
+        snap = netstats.snapshot()
+        by_nick = {c["nickname"]: c for c in snap.get("connections", [])}
+        active_mutes = {m["nickname"]: m for m in db.list_mutes()}
+        with self._lock:
+            clients = list(self._clients.values())
+        out: list[dict[str, Any]] = []
+        for c in clients:
+            st = by_nick.get(c.nickname, {})
+            mute = active_mutes.get(c.nickname.lower())
+            out.append(
+                {
+                    "nickname": c.nickname,
+                    "kind": "websocket" if c.kind == "web" else c.kind,
+                    "addr": c.addr,
+                    "room": c.room,
+                    "connected_at": st.get("connected_at"),
+                    "latency_ms": st.get("latency_ms"),
+                    "muted": mute is not None,
+                    "mute_until": mute["until_ts"] if mute else None,
+                }
+            )
+        return out
 
     def start_heartbeat(self) -> None:
         """Start the background heartbeat thread once to ping clients and reap timeouts."""
