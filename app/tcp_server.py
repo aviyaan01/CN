@@ -9,8 +9,9 @@ import threading
 from typing import Any
 
 from app.config import BACKLOG, HOST, TCP_PORT
+from app import netstats
 from app.db import init_db
-from app.events import log_event
+from app.events import log_app, log_event
 from app.hub import DEFAULT_ROOM, Client, hub
 from app.protocol import LineBuffer, ProtocolError, build, parse
 
@@ -67,6 +68,7 @@ class TcpClient(Client):
                 return
             # sendall() guarantees the entire JSON line is written to the socket
             self._conn.sendall(payload)
+            netstats.add_out(self, len(payload))
 
         log_event(
             "send",
@@ -127,16 +129,21 @@ def handle(conn: socket.socket, addr: tuple[str, int]) -> None:
             try:
                 lines = line_buf.feed(data)
             except ProtocolError as exc:
+                log_app("WARN", f"TCP framing error from {addr_str}: {exc}")
                 if client is not None:
                     client.send({"type": "error", "text": str(exc)})
                 else:
                     _send_raw_error(conn, addr_str, str(exc))
                 continue
 
+            if client is not None:
+                netstats.add_in(client, len(data), count_msg=False)
+
             for line in lines:
                 try:
                     msg = parse(line)
                 except ProtocolError as exc:
+                    log_app("WARN", f"TCP protocol error from {addr_str}: {exc}")
                     if client is not None:
                         client.send({"type": "error", "text": str(exc)})
                     else:
@@ -162,8 +169,10 @@ def handle(conn: socket.socket, addr: tuple[str, int]) -> None:
                         _send_raw_error(conn, addr_str, str(exc))
                         return
                     client = candidate
+                    netstats.add_in(client, len(data), count_msg=True)
                     continue
 
+                netstats.add_in(client, 0, count_msg=True)
                 hub.handle_message(client, msg)
 
     except OSError:
@@ -185,6 +194,7 @@ def handle(conn: socket.socket, addr: tuple[str, int]) -> None:
 def start_server() -> None:
     """Create the listening TCP socket and spawn a daemon thread per client."""
     init_db()
+    hub.start_heartbeat()
     # socket(AF_INET, SOCK_STREAM) creates an IPv4 TCP socket
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     log_event("socket", detail="AF_INET, SOCK_STREAM")

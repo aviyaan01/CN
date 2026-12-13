@@ -181,6 +181,13 @@
   }
 
   function handleServerMessage(msg) {
+    if (msg.type === "ping") {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "pong", id: msg.id }));
+      }
+      return;
+    }
+
     if (msg.type === "error") {
       if (!joined) {
         showJoinError(msg.text || "Could not join.");

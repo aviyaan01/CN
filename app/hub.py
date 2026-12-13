@@ -10,8 +10,14 @@ import threading
 import time
 from typing import Any, Callable
 
-from app.config import ADMIN_PASSWORD, MAX_MESSAGE_LENGTH
-from app import db
+from app.config import (
+    ADMIN_PASSWORD,
+    HEARTBEAT_INTERVAL,
+    HEARTBEAT_TIMEOUT,
+    MAX_MESSAGE_LENGTH,
+)
+from app import db, netstats
+from app.events import log_app
 
 DEFAULT_ROOM = "general"
 
@@ -41,6 +47,9 @@ class ChatHub:
         self._lock = threading.Lock()
         self._clients: dict[str, Client] = {}
         self._rooms: dict[str, set[str]] = {DEFAULT_ROOM: set()}
+        self._pending_pings: dict[tuple[int, int], float] = {}
+        self._ping_seq = 0
+        self._heartbeat_started = False
 
     def _send_safe(self, client: Client, message_dict: dict[str, Any]) -> None:
         """Send a message to one client without letting I/O errors crash the hub."""
@@ -91,6 +100,9 @@ class ChatHub:
             users_list = sorted(self._rooms[room])
             targets = self._room_targets(room)
 
+        netstats.register(client)
+        log_app("INFO", f"{client.nickname} ({client.kind}) joined #{room} from {client.addr}")
+
         now = int(time.time())
         join_msg = {"type": "join", "user": client.nickname, "room": room, "ts": now}
         users_msg = {"type": "users", "room": room, "users": users_list}
@@ -99,7 +111,7 @@ class ChatHub:
             self._send_safe(target, users_msg)
         self._send_room_history(client, room)
 
-    def remove_client(self, client: Client) -> None:
+    def remove_client(self, client: Client, reason: str = "disconnected") -> None:
         """Unregister a client and notify remaining room members."""
         removed = False
         room = client.room
@@ -117,9 +129,15 @@ class ChatHub:
                         del self._rooms[room]
                 users_list = sorted(self._rooms.get(room, set()))
                 targets = self._room_targets(room)
+                cid = id(client)
+                for key in [k for k in self._pending_pings if k[0] == cid]:
+                    del self._pending_pings[key]
 
         if not removed:
             return
+
+        netstats.unregister(client)
+        log_app("INFO", f"{client.nickname} left #{room} ({reason})")
 
         now = int(time.time())
         leave_msg = {"type": "leave", "user": client.nickname, "room": room, "ts": now}
@@ -231,10 +249,21 @@ class ChatHub:
 
     def handle_message(self, client: Client, message_dict: dict[str, Any]) -> None:
         """Route a parsed protocol message from a client."""
+        netstats.touch(client)
         msg_type = message_dict.get("type")
 
         if msg_type == "ping":
-            self._send_safe(client, {"type": "pong", "ts": int(time.time())})
+            self._send_safe(client, {"type": "pong", "id": message_dict.get("id"), "ts": int(time.time())})
+            return
+
+        if msg_type == "pong":
+            ping_id = message_dict.get("id")
+            if isinstance(ping_id, int):
+                with self._lock:
+                    sent_at = self._pending_pings.pop((id(client), ping_id), None)
+                if sent_at is not None:
+                    rtt_ms = (time.monotonic() - sent_at) * 1000.0
+                    netstats.set_latency(client, rtt_ms)
             return
 
         if msg_type == "chat":
@@ -393,8 +422,9 @@ class ChatHub:
             )
             return
 
+        log_app("WARN", f"Failed admin auth from {client.nickname} ({client.addr})")
         self._send_safe(client, {"type": "error", "text": "Invalid admin password."})
-        self.remove_client(client)
+        self.remove_client(client, reason="auth failure")
         client.close()
 
     def _run_admin_command(self, client: Client, name: str, arg: str) -> None:
@@ -412,25 +442,8 @@ class ChatHub:
             if not arg:
                 self._send_safe(client, {"type": "error", "text": "Usage: /kick <user>"})
                 return
-            with self._lock:
-                target = self._clients.get(arg)
-            if target is None:
+            if not self.kick_by_nickname(arg, actor=client.nickname):
                 self._send_safe(client, {"type": "error", "text": f"User '{arg}' not found."})
-                return
-            target_room = target.room
-            self._send_safe(target, {"type": "error", "text": "You were kicked by admin"})
-            self.remove_client(target)
-            target.close()
-            self.broadcast(
-                target_room,
-                {
-                    "type": "chat",
-                    "from": "server",
-                    "room": target_room,
-                    "text": f"{arg} was kicked by admin",
-                    "ts": now,
-                },
-            )
             return
 
         if name == "ban":
@@ -441,10 +454,11 @@ class ChatHub:
                 target = self._clients.get(arg)
             last_addr = target.addr if target is not None else ""
             db.add_ban(arg, banned_by=client.nickname, last_addr=last_addr)
+            log_app("WARN", f"{arg} banned by {client.nickname}")
             if target is not None:
                 target_room = target.room
                 self._send_safe(target, {"type": "error", "text": "You were banned by admin"})
-                self.remove_client(target)
+                self.remove_client(target, reason="banned")
                 target.close()
                 self.broadcast(
                     target_room,
@@ -529,6 +543,65 @@ class ChatHub:
             client,
             {"type": "error", "text": f"Unknown admin command {name!r}."},
         )
+
+    def kick_by_nickname(self, target_nick: str, actor: str = "admin") -> bool:
+        """Kick an online user by nickname, notify their room, and close them."""
+        with self._lock:
+            target = self._clients.get(target_nick)
+        if target is None:
+            return False
+
+        target_room = target.room
+        log_app("WARN", f"{target_nick} kicked by {actor}")
+        self._send_safe(target, {"type": "error", "text": "You were kicked by admin"})
+        self.remove_client(target, reason="kicked")
+        target.close()
+        self.broadcast(
+            target_room,
+            {
+                "type": "chat",
+                "from": "server",
+                "room": target_room,
+                "text": f"{target_nick} was kicked by admin",
+                "ts": int(time.time()),
+            },
+        )
+        return True
+
+    def start_heartbeat(self) -> None:
+        """Start the background heartbeat thread once to ping clients and reap timeouts."""
+        with self._lock:
+            if self._heartbeat_started:
+                return
+            self._heartbeat_started = True
+
+        def _loop() -> None:
+            while True:
+                time.sleep(HEARTBEAT_INTERVAL)
+                now_mono = time.monotonic()
+                now_ts = int(time.time())
+
+                with self._lock:
+                    self._ping_seq += 1
+                    ping_id = self._ping_seq
+                    clients = list(self._clients.values())
+                    for c in clients:
+                        self._pending_pings[(id(c), ping_id)] = now_mono
+                    # Prune stale pending ping timestamps
+                    cutoff = now_mono - (HEARTBEAT_TIMEOUT * 2)
+                    for k in [k for k, v in self._pending_pings.items() if v < cutoff]:
+                        del self._pending_pings[k]
+
+                for c in clients:
+                    self._send_safe(c, {"type": "ping", "id": ping_id, "ts": now_ts})
+
+                for stale in netstats.get_stale_clients(HEARTBEAT_TIMEOUT):
+                    log_app("WARN", f"{stale.nickname} timed out (heartbeat timeout)")
+                    self._send_safe(stale, {"type": "error", "text": "Heartbeat timeout"})
+                    self.remove_client(stale, reason="heartbeat timeout")
+                    stale.close()
+
+        threading.Thread(target=_loop, daemon=True, name="heartbeat").start()
 
 
 # Shared singleton hub used by both the TCP server and FastAPI WebSocket routes

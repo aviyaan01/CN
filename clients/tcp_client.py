@@ -64,7 +64,11 @@ def _print_message(msg: dict) -> None:
         print(f"[{mtype}] {msg}", flush=True)
 
 
-def _receive_loop(sock: socket.socket, stop_event: threading.Event) -> None:
+def _receive_loop(
+    sock: socket.socket,
+    stop_event: threading.Event,
+    send_lock: threading.Lock,
+) -> None:
     """Background thread: frame incoming JSON lines and print parsed messages."""
     buf = LineBuffer()
     try:
@@ -85,6 +89,12 @@ def _receive_loop(sock: socket.socket, stop_event: threading.Event) -> None:
             for line in lines:
                 try:
                     msg = parse(line)
+                    if msg.get("type") == "ping":
+                        # Auto-reply to server heartbeat ping without printing
+                        pong_wire = build("pong", id=msg.get("id")).encode("utf-8")
+                        with send_lock:
+                            sock.sendall(pong_wire)
+                        continue
                     _print_message(msg)
                 except ProtocolError as exc:
                     print(f"\n[Protocol error] {exc}", flush=True)
@@ -98,6 +108,7 @@ def run_client(host: str, port: int) -> None:
     """Connect to the TCP server, join with a nickname, and chat."""
     _configure_utf8_stdio()
     stop_event = threading.Event()
+    send_lock = threading.Lock()
 
     # socket(AF_INET, SOCK_STREAM) creates an IPv4 TCP client socket
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -109,10 +120,11 @@ def run_client(host: str, port: int) -> None:
         nickname = input("Enter nickname: ").strip()
         join_wire = build("join", user=nickname)
         # sendall() transmits the initial JSON join line
-        sock.sendall(join_wire.encode("utf-8"))
+        with send_lock:
+            sock.sendall(join_wire.encode("utf-8"))
 
         recv_thread = threading.Thread(
-            target=_receive_loop, args=(sock, stop_event), daemon=True
+            target=_receive_loop, args=(sock, stop_event, send_lock), daemon=True
         )
         recv_thread.start()
 
@@ -130,7 +142,8 @@ def run_client(host: str, port: int) -> None:
 
             wire = build("chat", text=line)
             # sendall() sends the JSON chat line over the TCP stream
-            sock.sendall(wire.encode("utf-8"))
+            with send_lock:
+                sock.sendall(wire.encode("utf-8"))
 
     except KeyboardInterrupt:
         print("\nLeaving chat...", flush=True)

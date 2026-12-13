@@ -18,9 +18,10 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from app import netstats
 from app.config import ADMIN_PASSWORD, BACKLOG, HOST, TCP_PORT, WEB_PORT
 from app.db import init_db
-from app.events import get_events, subscribe, unsubscribe
+from app.events import get_app_logs, get_events, log_app, subscribe, unsubscribe
 from app.hub import DEFAULT_ROOM, Client, hub
 from app.protocol import ProtocolError, build, parse
 from app.tcp_server import start_server
@@ -68,8 +69,9 @@ def _require_admin_header(authorization: str | None = Header(default=None)) -> N
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialize SQLite and start the threaded TCP server when FastAPI boots."""
+    """Initialize SQLite, heartbeat, and the threaded TCP server on boot."""
     init_db()
+    hub.start_heartbeat()
     tcp_thread = threading.Thread(target=start_server, daemon=True, name="tcp-server")
     tcp_thread.start()
     yield
@@ -91,6 +93,12 @@ def chat_page() -> FileResponse:
 def lifecycle_page() -> FileResponse:
     """Serve the Socket Lifecycle Panel HTML page."""
     return FileResponse(STATIC_DIR / "lifecycle.html")
+
+
+@app.get("/dashboard")
+def dashboard_page() -> FileResponse:
+    """Serve the Admin Network Dashboard HTML page."""
+    return FileResponse(STATIC_DIR / "dashboard.html")
 
 
 @app.post("/api/admin/login")
@@ -129,6 +137,44 @@ def list_events(
     """Return socket lifecycle events with id greater than `since` (admin only)."""
     _require_admin_header(authorization)
     return get_events(since_id=since)
+
+
+@app.get("/api/stats")
+def get_stats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """Return connection statistics snapshot (admin only)."""
+    _require_admin_header(authorization)
+    return netstats.snapshot()
+
+
+@app.post("/api/admin/kick/{nickname}")
+def admin_kick_user(
+    nickname: str, authorization: str | None = Header(default=None)
+) -> dict[str, Any]:
+    """Kick an online user from the admin dashboard."""
+    _require_admin_header(authorization)
+    ok = hub.kick_by_nickname(nickname, actor="dashboard-admin")
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"User '{nickname}' not found")
+    return {"kicked": nickname}
+
+
+@app.websocket("/ws/stats")
+async def ws_stats(websocket: WebSocket) -> None:
+    """Push live connection stats and application logs every second (admin only)."""
+    token = websocket.query_params.get("token")
+    if not _verify_admin_token(token):
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+    try:
+        while True:
+            await websocket.send_json(
+                {"stats": netstats.snapshot(), "logs": get_app_logs()[-100:]}
+            )
+            await asyncio.sleep(1.0)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
 
 
 @app.websocket("/ws/events")
@@ -220,8 +266,12 @@ class WebClient(Client):
             pass
 
 
-async def _ws_writer(websocket: WebSocket, queue: asyncio.Queue[str | None]) -> None:
-    """Drain queued JSON strings and send them over the WebSocket."""
+async def _ws_writer(
+    websocket: WebSocket,
+    queue: asyncio.Queue[str | None],
+    client_ref: list["WebClient | None"],
+) -> None:
+    """Drain queued JSON strings, send over WebSocket, and count UTF-8 bytes."""
     try:
         while True:
             payload = await queue.get()
@@ -229,6 +279,8 @@ async def _ws_writer(websocket: WebSocket, queue: asyncio.Queue[str | None]) -> 
                 await websocket.close()
                 break
             await websocket.send_text(payload)
+            if client_ref[0] is not None:
+                netstats.add_out(client_ref[0], len(payload.encode("utf-8")))
     except (WebSocketDisconnect, RuntimeError):
         pass
 
@@ -239,7 +291,8 @@ async def ws_chat(websocket: WebSocket) -> None:
     await websocket.accept()
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[str | None] = asyncio.Queue()
-    writer_task = asyncio.create_task(_ws_writer(websocket, queue))
+    client_ref: list[WebClient | None] = [None]
+    writer_task = asyncio.create_task(_ws_writer(websocket, queue, client_ref))
 
     client_host = websocket.client.host if websocket.client else "unknown"
     client_port = websocket.client.port if websocket.client else 0
@@ -249,9 +302,11 @@ async def ws_chat(websocket: WebSocket) -> None:
     try:
         while True:
             raw_text = await websocket.receive_text()
+            raw_bytes = len(raw_text.encode("utf-8"))
             try:
                 msg = parse(raw_text)
             except ProtocolError as exc:
+                log_app("WARN", f"WebSocket protocol error from {addr_str}: {exc}")
                 err_wire = build("error", text=str(exc)).rstrip("\n")
                 if client is not None:
                     client.send({"type": "error", "text": str(exc)})
@@ -283,8 +338,11 @@ async def ws_chat(websocket: WebSocket) -> None:
                     )
                     return
                 client = candidate
+                client_ref[0] = candidate
+                netstats.add_in(client, raw_bytes)
                 continue
 
+            netstats.add_in(client, raw_bytes)
             hub.handle_message(client, msg)
     except (WebSocketDisconnect, RuntimeError):
         pass
