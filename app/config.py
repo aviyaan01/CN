@@ -40,12 +40,13 @@ ENABLE_TCP_SERVER: bool = _get_bool("ENABLE_TCP_SERVER", True)
 ENABLE_NETWORK_TOOLS: bool = _get_bool("ENABLE_NETWORK_TOOLS", True)
 ENABLE_LAB: bool = _get_bool("ENABLE_LAB", True)
 
-# Admin authentication secret (never hardcode a fallback)
+# Admin & optional moderator authentication secrets (never hardcode a fallback)
 ADMIN_PASSWORD: str = os.getenv("ADMIN_PASSWORD", "").strip()
 if not ADMIN_PASSWORD:
     raise RuntimeError(
         "ADMIN_PASSWORD is missing. Copy .env.example to .env and set ADMIN_PASSWORD."
     )
+MOD_PASSWORD: str = os.getenv("MOD_PASSWORD", "").strip()
 
 # Application limits and heartbeat timings (seconds)
 MAX_MESSAGE_LENGTH: int = _get_int("MAX_MESSAGE_LENGTH", 500)

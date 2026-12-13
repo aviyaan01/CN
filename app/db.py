@@ -162,6 +162,38 @@ def init_db() -> None:
         )
     _run_query("CREATE INDEX IF NOT EXISTS idx_messages_room_id ON messages (room, id)")
 
+    if _use_postgres():
+        _run_query(
+            """
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id BIGSERIAL PRIMARY KEY,
+                ts BIGINT NOT NULL,
+                actor_role TEXT NOT NULL,
+                actor_label TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                ip TEXT NOT NULL
+            )
+            """
+        )
+    else:
+        _run_query(
+            """
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                actor_role TEXT NOT NULL,
+                actor_label TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                ip TEXT NOT NULL
+            )
+            """
+        )
+    _run_query("CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log (ts DESC)")
+
 
 def check_db() -> bool:
     """Run a lightweight SELECT 1 to verify database connectivity."""
@@ -232,3 +264,70 @@ def get_history(room: str, limit: int = 50) -> list[dict[str, Any]]:
         fetch="all",
     )
     return list(reversed(rows))
+
+
+def add_audit(
+    actor_role: str,
+    actor_label: str,
+    action: str,
+    target: str = "",
+    detail: str = "",
+    ip: str = "",
+) -> None:
+    """Append an immutable audit log entry."""
+    _run_query(
+        """
+        INSERT INTO audit_log (ts, actor_role, actor_label, action, target, detail, ip)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (int(time.time()), actor_role, actor_label, action, target, detail, ip),
+    )
+
+
+def list_audit(
+    actor: str = "",
+    action: str = "",
+    date_from: int | None = None,
+    date_to: int | None = None,
+    page: int = 1,
+    page_size: int = 50,
+) -> dict[str, Any]:
+    """Return paginated audit log entries (newest first) with parameterized filters."""
+    page = max(1, page)
+    page_size = max(1, min(100, page_size))
+    clauses = ["1=1"]
+    params: list[Any] = []
+
+    if actor.strip():
+        clauses.append("LOWER(actor_label) LIKE LOWER(?)")
+        params.append(f"%{actor.strip()}%")
+    if action.strip():
+        clauses.append("LOWER(action) LIKE LOWER(?)")
+        params.append(f"%{action.strip()}%")
+    if date_from is not None:
+        clauses.append("ts >= ?")
+        params.append(date_from)
+    if date_to is not None:
+        clauses.append("ts <= ?")
+        params.append(date_to)
+
+    where_sql = " AND ".join(clauses)
+    count_row = _run_query(
+        f"SELECT COUNT(*) AS cnt FROM audit_log WHERE {where_sql}",
+        tuple(params),
+        fetch="one",
+    )
+    total = int(count_row["cnt"]) if count_row else 0
+    offset = (page - 1) * page_size
+    items = _run_query(
+        f"""
+        SELECT id, ts, actor_role, actor_label, action, target, detail, ip
+        FROM audit_log
+        WHERE {where_sql}
+        ORDER BY id DESC
+        LIMIT ? OFFSET ?
+        """,
+        tuple(params + [page_size, offset]),
+        fetch="all",
+    )
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
