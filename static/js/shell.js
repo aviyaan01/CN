@@ -1,3 +1,4 @@
+import { createAttachmentsController } from "/static/js/attachments.js";
 import { apiUrl, initTheme, toast, toggleTheme, wsUrl } from "/static/js/ui.js";
 
 const SESSION_KEY = "netchat_user_token";
@@ -53,6 +54,7 @@ let contactsList = [];
 let activeRail = "chats";
 let scanStream = null;
 let scanRaf = null;
+let attachments = null;
 let pendingInviteCode = sessionStorage.getItem("netchat_pending_invite") || "";
 let pendingGroupCode = sessionStorage.getItem("netchat_pending_group") || "";
 const SENDER_COLORS = ["#818cf8", "#f472b6", "#34d399", "#fbbf24", "#a78bfa", "#22d3ee", "#fb923c", "#a3e635"];
@@ -656,9 +658,13 @@ function renderMessages(convId, preserveScroll = false) {
         row.appendChild(qBox);
       }
 
-      const body = document.createElement("div");
-      body.textContent = m.text;
-      row.appendChild(body);
+      if (m.kind === "file" || m._upload) {
+        attachments?.renderAttachmentBubble(row, m, convId);
+      } else {
+        const body = document.createElement("div");
+        body.textContent = m.text;
+        row.appendChild(body);
+      }
     }
 
     const foot = document.createElement("div");
@@ -987,9 +993,14 @@ function connectChatWs() {
       ws.send(JSON.stringify({ type: "pong", id: msg.id }));
       return;
     }
+    if (msg.type === "file_ack") {
+      attachments?.handleFileAck(msg);
+      return;
+    }
     if (msg.type === "ready") {
       dot.classList.add("online");
       flushOutbox();
+      attachments?.onWsReady();
       refreshConversations();
       return;
     }
@@ -1001,6 +1012,8 @@ function connectChatWs() {
           target.id = msg.id;
           target.ts = msg.ts;
           target.tick = msg.status;
+          if (msg.attachment) target.attachment = msg.attachment;
+          if (target._upload) delete target._upload;
           if (activeConvId === cid) renderMessages(cid);
           break;
         }
@@ -1011,7 +1024,11 @@ function connectChatWs() {
     if (msg.type === "msg_new") {
       const cid = msg.conversation_id;
       const list = convMessages.get(cid) || [];
-      if (!list.some((m) => m.id === msg.id || m.client_msg_id === msg.client_msg_id)) {
+      const existing = list.find((m) => m.id === msg.id || (msg.client_msg_id && m.client_msg_id === msg.client_msg_id));
+      if (existing) {
+        Object.assign(existing, msg);
+        delete existing._upload;
+      } else {
         list.push(msg);
         convMessages.set(cid, list);
       }
@@ -1629,6 +1646,7 @@ function openContactInfoModal(conv) {
   body.append(av, labelEl, subEl, abEl, nickRow);
   if (!u.is_blocked_by_me) body.appendChild(reportChkLbl);
   body.append(blkBtn, delChatBtn);
+  attachments?.renderMediaDrawerSection(body, conv.id);
   modal.hidden = false;
 }
 
@@ -2017,16 +2035,21 @@ function initShellHandlers() {
   }
   document.getElementById("conv-emoji-btn").onclick = () => { emojiPopup.hidden = !emojiPopup.hidden; };
 
-  // Attach file
-  const fileInp = document.getElementById("conv-file-input");
-  document.getElementById("conv-attach-btn").onclick = () => fileInp.click();
-  fileInp.onchange = () => {
-    const f = fileInp.files && fileInp.files[0];
-    if (f && activeConvId !== null) {
-      sendOptimisticMessage(activeConvId, `📎 Shared file: ${f.name} (${Math.ceil(f.size / 1024)} KB)`);
-    }
-    fileInp.value = "";
-  };
+  // Attachments & Voice module
+  attachments = createAttachmentsController({
+    apiFetch,
+    apiUrl,
+    toast,
+    getWs: () => ws,
+    getActiveConvId: () => activeConvId,
+    getCurrentUser: () => currentUser,
+    getConvMessages: () => convMessages,
+    renderMessages,
+    refreshConversations,
+    getReplyTarget: () => replyToMsg,
+    clearReplyTarget,
+  });
+  attachments.init();
 
   // Profile & Settings forms
   document.getElementById("prof-avatar-file").onchange = async (e) => {
@@ -2372,6 +2395,7 @@ async function openGroupInfoModal(groupId) {
       refreshConversations();
     }
   };
+  attachments?.renderMediaDrawerSection(body, groupId);
   body.appendChild(leaveBtn);
 }
 
@@ -2512,6 +2536,7 @@ function initPolishAndShortcuts() {
       document.getElementById("my-invite-modal").hidden = true;
       document.getElementById("invite-preview-modal").hidden = true;
       document.getElementById("contact-info-modal").hidden = true;
+      attachments?.closeLightbox();
       if (!document.getElementById("scan-invite-modal").hidden) {
         stopScanCamera();
         document.getElementById("scan-invite-modal").hidden = true;

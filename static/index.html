@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/static/css/base.css" />
   <link rel="stylesheet" href="/static/css/components.css" />
   <link rel="stylesheet" href="/static/css/shell.css" />
+  <link rel="stylesheet" href="/static/css/attachments.css" />
 </head>
 <body>
   <!-- Auth Screen (Log in / Sign up) -->
@@ -176,6 +177,12 @@
 
       <!-- Active Conversation View -->
       <div id="conv-view" class="conv-view" hidden>
+        <div id="conv-drop-overlay" class="drop-overlay" hidden>
+          <div class="drop-overlay-card">
+            <strong>Drop files to send</strong>
+            <p class="muted" style="margin:4px 0 0;font-size:12px;">Photos, videos, audio, or documents (up to 10 files)</p>
+          </div>
+        </div>
         <header class="conv-header">
           <button id="conv-back-btn" type="button" class="btn-icon mobile-only touch-target" aria-label="Back to list">←</button>
           <span id="conv-avatar" class="avatar-circle"></span>
@@ -215,11 +222,26 @@
             <button id="edit-bar-close" type="button" class="btn btn-ghost" aria-label="Cancel edit">✕</button>
           </div>
           <div id="conv-emoji-popup" class="emoji-popup" hidden></div>
+          <div id="conv-attach-menu" class="attach-menu" hidden>
+            <button type="button" class="attach-menu-item" data-att="media">🖼️ Photo or video</button>
+            <button type="button" class="attach-menu-item" data-att="doc">📄 Document</button>
+            <button type="button" class="attach-menu-item" data-att="camera">📷 Camera</button>
+          </div>
+          <div id="voice-rec-bar" class="voice-rec-bar" hidden>
+            <button id="voice-cancel-btn" type="button" class="btn btn-ghost" aria-label="Cancel recording">🗑</button>
+            <span class="voice-rec-dot" aria-hidden="true"></span>
+            <span id="voice-rec-timer" class="voice-rec-timer">0:00</span>
+            <div class="voice-level-track"><div id="voice-level-fill" class="voice-level-fill"></div></div>
+            <button id="voice-send-btn" type="button" class="btn btn-primary">Send</button>
+          </div>
           <form id="conv-form" class="conv-composer">
             <button id="conv-emoji-btn" type="button" class="btn-icon touch-target" aria-label="Emoji picker">😊</button>
             <button id="conv-attach-btn" type="button" class="btn-icon touch-target" aria-label="Attach file">📎</button>
-            <input id="conv-file-input" type="file" hidden />
+            <input id="att-input-media" type="file" accept="image/*,video/*" multiple hidden />
+            <input id="att-input-doc" type="file" multiple hidden />
+            <input id="att-input-camera" type="file" accept="image/*,video/*" capture="environment" hidden />
             <textarea id="conv-input" rows="1" maxlength="2000" placeholder="Type a message..." autocomplete="off"></textarea>
+            <button id="conv-mic-btn" type="button" class="btn-icon touch-target" aria-label="Record voice message" title="Voice message">🎤</button>
             <button id="conv-send-btn" type="submit" class="btn btn-primary touch-target">Send</button>
           </form>
         </div>
@@ -548,6 +570,35 @@
         <div class="session-row"><span>Show shortcuts</span><strong>?</strong></div>
       </div>
     </div>
+  </div>
+
+  <!-- Attachment Preview & Send Modal -->
+  <div id="att-preview-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="att-preview-title" style="max-width:460px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <h2 id="att-preview-title" class="section-title" style="margin:0;">Send attachment</h2>
+        <button id="att-preview-close" type="button" class="btn btn-ghost">Cancel</button>
+      </div>
+      <div id="att-preview-list" class="att-preview-list"></div>
+      <input id="att-preview-caption" type="text" maxlength="500" placeholder="Add a caption (optional)..." />
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
+        <button id="att-preview-send" type="button" class="btn btn-primary">Send</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Media Lightbox Modal -->
+  <div id="lightbox-modal" class="lightbox-backdrop" hidden>
+    <div class="lightbox-toolbar">
+      <span id="lightbox-title" style="font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+      <div style="display:flex;gap:8px;">
+        <button id="lightbox-download" type="button" class="btn">Download</button>
+        <button id="lightbox-close" type="button" class="btn btn-ghost" style="color:#fff;">✕</button>
+      </div>
+    </div>
+    <button id="lightbox-prev" type="button" class="lightbox-nav prev" aria-label="Previous">‹</button>
+    <div id="lightbox-stage" class="lightbox-stage"></div>
+    <button id="lightbox-next" type="button" class="lightbox-nav next" aria-label="Next">›</button>
   </div>
 
   <script src="/static/config.js"></script>
