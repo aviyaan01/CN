@@ -132,6 +132,366 @@ export function createAttachmentsController(ctx) {
   let lbItems = [];
   let lbIndex = 0;
 
+  // Voice recording & playback state
+  let mediaRecorder = null;
+  let recStream = null;
+  let recChunks = [];
+  let recStartAt = 0;
+  let recTimerId = null;
+  let recRafId = null;
+  let recAudioCtx = null;
+  let recDiscard = false;
+  let recConvId = null;
+
+  let activeAudioEl = null;
+  let activeAudioReset = null;
+  const waveformCache = new Map(); // file_id -> number[40] (0.15..1.0)
+  const PLAYED_VOICES_KEY = "netchat_played_voices";
+  const playedVoices = new Set((() => {
+    try { return JSON.parse(localStorage.getItem(PLAYED_VOICES_KEY) || "[]"); } catch { return []; }
+  })());
+
+  function markVoicePlayed(fileId) {
+    if (!fileId || playedVoices.has(fileId)) return;
+    playedVoices.add(fileId);
+    try {
+      localStorage.setItem(PLAYED_VOICES_KEY, JSON.stringify(Array.from(playedVoices).slice(-300)));
+    } catch {}
+  }
+
+  function fmtDur(sec) {
+    const s = Math.max(0, Math.round(Number(sec || 0)));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${m}:${String(r).padStart(2, "0")}`;
+  }
+
+  function fallbackWaveform(seedStr) {
+    let h = 2166136261;
+    for (let i = 0; i < seedStr.length; i++) {
+      h ^= seedStr.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    const bars = [];
+    for (let i = 0; i < 40; i++) {
+      h = (Math.imul(h, 1664525) + 1013904223) >>> 0;
+      bars.push(0.2 + ((h % 80) / 100));
+    }
+    return bars;
+  }
+
+  async function computeWaveform(fileId, url) {
+    if (waveformCache.has(fileId)) return waveformCache.get(fileId);
+    try {
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error("fetch failed");
+      const arr = await resp.arrayBuffer();
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) throw new Error("no AudioContext");
+      const actx = new AudioCtx();
+      try {
+        const audioBuf = await actx.decodeAudioData(arr.slice(0));
+        const ch = audioBuf.getChannelData(0);
+        const block = Math.max(1, Math.floor(ch.length / 40));
+        const peaks = [];
+        let maxPeak = 0.01;
+        for (let i = 0; i < 40; i++) {
+          let sum = 0;
+          const start = i * block;
+          const end = Math.min(ch.length, start + block);
+          for (let j = start; j < end; j++) sum += Math.abs(ch[j]);
+          const avg = sum / Math.max(1, end - start);
+          peaks.push(avg);
+          if (avg > maxPeak) maxPeak = avg;
+        }
+        const norm = peaks.map((v) => Math.max(0.16, Math.min(1, v / maxPeak)));
+        waveformCache.set(fileId, norm);
+        return norm;
+      } finally {
+        actx.close().catch(() => {});
+      }
+    } catch {
+      const fb = fallbackWaveform(fileId || "voice");
+      waveformCache.set(fileId, fb);
+      return fb;
+    }
+  }
+
+  function pickVoiceMime() {
+    if (typeof MediaRecorder === "undefined") return "";
+    const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
+    for (const c of candidates) {
+      if (MediaRecorder.isTypeSupported(c)) return c;
+    }
+    return "";
+  }
+
+  function stopVoiceTracksAndUi() {
+    if (recTimerId) { clearInterval(recTimerId); recTimerId = null; }
+    if (recRafId) { cancelAnimationFrame(recRafId); recRafId = null; }
+    if (recAudioCtx) { recAudioCtx.close().catch(() => {}); recAudioCtx = null; }
+    if (recStream) {
+      recStream.getTracks().forEach((t) => t.stop());
+      recStream = null;
+    }
+    const bar = document.getElementById("voice-rec-bar");
+    const form = document.getElementById("conv-form");
+    if (bar) bar.hidden = true;
+    if (form) form.hidden = false;
+  }
+
+  async function startVoiceRecording() {
+    const convId = ctx.getActiveConvId();
+    if (convId === null) {
+      ctx.toast("Open a conversation first.", "info");
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+      ctx.toast("Microphone recording is unavailable (requires HTTPS or localhost).", "error");
+      return;
+    }
+    if (mediaRecorder && mediaRecorder.state === "recording") return;
+
+    try {
+      recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      ctx.toast("Microphone permission denied (microphone needs HTTPS or localhost).", "error");
+      return;
+    }
+
+    const mime = pickVoiceMime();
+    recChunks = [];
+    recDiscard = false;
+    recConvId = convId;
+    recStartAt = Date.now();
+
+    try {
+      mediaRecorder = mime ? new MediaRecorder(recStream, { mimeType: mime }) : new MediaRecorder(recStream);
+    } catch {
+      stopVoiceTracksAndUi();
+      ctx.toast("Could not start audio recorder.", "error");
+      return;
+    }
+
+    mediaRecorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) recChunks.push(ev.data);
+    };
+    mediaRecorder.onstop = () => {
+      const elapsedSec = (Date.now() - recStartAt) / 1000;
+      const chosenMime = mediaRecorder?.mimeType || mime || "audio/webm";
+      const targetConv = recConvId;
+      stopVoiceTracksAndUi();
+      if (recDiscard) return;
+      if (elapsedSec < 1.0) {
+        ctx.toast("Voice message too short (min 1 second).", "info");
+        return;
+      }
+      const ext = chosenMime.includes("ogg") ? ".ogg" : chosenMime.includes("mp4") ? ".m4a" : ".webm";
+      const blob = new Blob(recChunks, { type: chosenMime });
+      const file = new File([blob], `voice_${Date.now()}${ext}`, { type: chosenMime });
+      enqueueUpload({ convId: targetConv, file, kind: "voice", duration: Number(elapsedSec.toFixed(1)) });
+    };
+
+    const bar = document.getElementById("voice-rec-bar");
+    const form = document.getElementById("conv-form");
+    const timerEl = document.getElementById("voice-rec-timer");
+    const levelFill = document.getElementById("voice-level-fill");
+    if (form) form.hidden = true;
+    if (bar) bar.hidden = false;
+    if (timerEl) timerEl.textContent = "0:00";
+
+    // Live audio level meter
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        recAudioCtx = new AudioCtx();
+        const src = recAudioCtx.createMediaStreamSource(recStream);
+        const analyser = recAudioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        src.connect(analyser);
+        const data = new Uint8Array(analyser.frequencyBinCount);
+        const drawLevel = () => {
+          if (!recStream) return;
+          analyser.getByteTimeDomainData(data);
+          let peak = 0;
+          for (let i = 0; i < data.length; i++) {
+            const v = Math.abs(data[i] - 128) / 128;
+            if (v > peak) peak = v;
+          }
+          if (levelFill) levelFill.style.width = `${Math.min(100, Math.max(6, Math.round(peak * 180)))}%`;
+          recRafId = requestAnimationFrame(drawLevel);
+        };
+        recRafId = requestAnimationFrame(drawLevel);
+      }
+    } catch {}
+
+    recTimerId = setInterval(() => {
+      const sec = Math.floor((Date.now() - recStartAt) / 1000);
+      if (timerEl) timerEl.textContent = fmtDur(sec);
+      if (sec >= 300 && mediaRecorder && mediaRecorder.state === "recording") {
+        ctx.toast("Voice message reached 5-minute limit and was sent.", "info");
+        mediaRecorder.stop();
+      }
+    }, 250);
+
+    mediaRecorder.start(200);
+  }
+
+  function renderVoicePlayer(row, msg, att) {
+    const user = ctx.getCurrentUser();
+    const isOther = user && msg.sender_id !== user.id;
+    const fileId = att.file_id || "";
+
+    const wrap = document.createElement("div");
+    wrap.className = "voice-bubble";
+
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = "voice-play-btn";
+    playBtn.setAttribute("aria-label", "Play voice message");
+    playBtn.appendChild(makeSvg("M5 3l14 9-14 9V3z", 16));
+
+    let unplayedDot = null;
+    if (isOther && fileId && !playedVoices.has(fileId)) {
+      unplayedDot = document.createElement("span");
+      unplayedDot.className = "voice-unplayed-dot";
+      playBtn.appendChild(unplayedDot);
+    }
+
+    const col = document.createElement("div");
+    col.className = "voice-wave-col";
+
+    const waveEl = document.createElement("div");
+    waveEl.className = "voice-waveform";
+    const barEls = [];
+    const initialBars = waveformCache.get(fileId) || fallbackWaveform(fileId || att.name || "v");
+    for (let i = 0; i < 40; i++) {
+      const b = document.createElement("span");
+      b.className = "voice-bar";
+      b.style.height = `${Math.round(initialBars[i] * 26)}px`;
+      barEls.push(b);
+      waveEl.appendChild(b);
+    }
+
+    const metaRow = document.createElement("div");
+    metaRow.className = "voice-meta-row";
+    const durEl = document.createElement("span");
+    durEl.textContent = fmtDur(att.duration || 0);
+    const speeds = [1, 1.5, 2];
+    let speedIdx = 0;
+    const speedBtn = document.createElement("button");
+    speedBtn.type = "button";
+    speedBtn.className = "voice-speed-btn";
+    speedBtn.textContent = "1x";
+    metaRow.append(durEl, speedBtn);
+
+    col.append(waveEl, metaRow);
+    wrap.append(playBtn, col);
+    row.appendChild(wrap);
+
+    let audio = null;
+    let dragging = false;
+
+    const paintProgress = (ratio) => {
+      const r = Math.max(0, Math.min(1, ratio));
+      const lit = Math.round(r * barEls.length);
+      for (let i = 0; i < barEls.length; i++) {
+        barEls[i].classList.toggle("played", i < lit);
+      }
+    };
+
+    const setPlayIcon = (playing) => {
+      playBtn.replaceChildren(
+        playing
+          ? makeSvg("M6 4h4v16H6z M14 4h4v16h-4z", 16)
+          : makeSvg("M5 3l14 9-14 9V3z", 16)
+      );
+      if (unplayedDot && !playedVoices.has(fileId)) playBtn.appendChild(unplayedDot);
+    };
+
+    async function ensureAudio() {
+      if (audio) return audio;
+      if (!fileId) return null;
+      const url = await getSignedFileUrl(fileId, false);
+      if (!url) {
+        ctx.toast("Audio unavailable.", "error");
+        return null;
+      }
+      computeWaveform(fileId, url).then((bars) => {
+        for (let i = 0; i < Math.min(40, bars.length); i++) {
+          barEls[i].style.height = `${Math.round(bars[i] * 26)}px`;
+        }
+      });
+      audio = new Audio(url);
+      audio.playbackRate = speeds[speedIdx];
+      audio.ontimeupdate = () => {
+        if (!dragging && audio.duration && isFinite(audio.duration)) {
+          paintProgress(audio.currentTime / audio.duration);
+          durEl.textContent = fmtDur(audio.currentTime);
+        }
+      };
+      audio.onloadedmetadata = () => {
+        if (audio.duration && isFinite(audio.duration)) {
+          durEl.textContent = fmtDur(audio.duration);
+        }
+      };
+      audio.onended = () => {
+        setPlayIcon(false);
+        paintProgress(0);
+        durEl.textContent = fmtDur(att.duration || audio.duration || 0);
+        if (activeAudioEl === audio) { activeAudioEl = null; activeAudioReset = null; }
+      };
+      return audio;
+    }
+
+    speedBtn.onclick = () => {
+      speedIdx = (speedIdx + 1) % speeds.length;
+      speedBtn.textContent = `${speeds[speedIdx]}x`;
+      if (audio) audio.playbackRate = speeds[speedIdx];
+    };
+
+    playBtn.onclick = async () => {
+      const a = await ensureAudio();
+      if (!a) return;
+      if (!a.paused) {
+        a.pause();
+        setPlayIcon(false);
+        return;
+      }
+      if (activeAudioEl && activeAudioEl !== a) {
+        activeAudioEl.pause();
+        if (activeAudioReset) activeAudioReset();
+      }
+      activeAudioEl = a;
+      activeAudioReset = () => setPlayIcon(false);
+      if (unplayedDot) {
+        markVoicePlayed(fileId);
+        unplayedDot.remove();
+        unplayedDot = null;
+      }
+      a.playbackRate = speeds[speedIdx];
+      a.play().then(() => setPlayIcon(true)).catch(() => ctx.toast("Playback blocked by browser.", "warning"));
+    };
+
+    const seekFromClientX = async (clientX) => {
+      const rect = waveEl.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+      paintProgress(ratio);
+      const a = await ensureAudio();
+      if (a && a.duration && isFinite(a.duration)) {
+        a.currentTime = ratio * a.duration;
+        durEl.textContent = fmtDur(a.currentTime);
+      }
+    };
+    waveEl.onpointerdown = (e) => {
+      dragging = true;
+      waveEl.setPointerCapture?.(e.pointerId);
+      seekFromClientX(e.clientX);
+    };
+    waveEl.onpointermove = (e) => { if (dragging) seekFromClientX(e.clientX); };
+    waveEl.onpointerup = () => { dragging = false; };
+  }
+
   async function loadLimits() {
     try {
       const r = await fetch(ctx.apiUrl("/api/limits"));
@@ -694,7 +1054,19 @@ export function createAttachmentsController(ctx) {
       return;
     }
 
-    // 4. Generic file / audio card
+    // 4. Voice / Audio waveform bubble
+    if (att.kind === "voice" || att.kind === "audio") {
+      renderVoicePlayer(row, msg, att);
+      if (msg.text) {
+        const cap = document.createElement("div");
+        cap.className = "att-caption";
+        cap.textContent = msg.text;
+        row.appendChild(cap);
+      }
+      return;
+    }
+
+    // 5. Generic file card
     const card = document.createElement("div");
     card.className = "att-file-card";
     const icon = document.createElement("div");
@@ -982,6 +1354,25 @@ export function createAttachmentsController(ctx) {
     if (lbClose) lbClose.onclick = closeLightbox;
     if (lbPrev) lbPrev.onclick = () => { lbIndex = (lbIndex - 1 + lbItems.length) % lbItems.length; renderLightboxSlide(); };
     if (lbNext) lbNext.onclick = () => { lbIndex = (lbIndex + 1) % lbItems.length; renderLightboxSlide(); };
+
+    // Voice recorder controls
+    const micBtn = document.getElementById("conv-mic-btn");
+    const vCancel = document.getElementById("voice-cancel-btn");
+    const vSend = document.getElementById("voice-send-btn");
+    if (micBtn) micBtn.onclick = startVoiceRecording;
+    if (vCancel) {
+      vCancel.onclick = () => {
+        recDiscard = true;
+        if (mediaRecorder && mediaRecorder.state === "recording") mediaRecorder.stop();
+        else stopVoiceTracksAndUi();
+      };
+    }
+    if (vSend) {
+      vSend.onclick = () => {
+        recDiscard = false;
+        if (mediaRecorder && mediaRecorder.state === "recording") mediaRecorder.stop();
+      };
+    }
 
     document.addEventListener("keydown", (e) => {
       const lb = document.getElementById("lightbox-modal");
