@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NetChat E2EE Browser Vector Tests</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0a0e1a; color: #e5e7eb; padding: 24px; max-width: 780px; margin: 0 auto; }
+    .pass { color: #34d399; font-weight: 700; }
+    .fail { color: #f87171; font-weight: 700; }
+    .row { padding: 8px 12px; border-radius: 8px; background: #111827; margin-bottom: 8px; display: flex; justify-content: space-between; font-family: monospace; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <h1>NetChat E2EE WebCrypto Interop Tests</h1>
+  <p>Verifies exact bit-for-bit interoperability with Python <code>tests/test_e2ee_vectors.py</code>.</p>
+  <div id="results"></div>
+  <h2 id="summary">Running...</h2>
+
+  <script type="module">
+    import {
+      aesGcmDecrypt,
+      aesGcmEncrypt,
+      b64ToBytes,
+      buildAad,
+      bytesToB64,
+      bytesToHex,
+      computeKeyId,
+      computeSafetyNumber,
+      deriveRootAndChains,
+      kdfChainStep,
+      unwrapPrivateKeyBackup,
+      wrapPrivateKeyBackup,
+    } from "/static/js/e2ee.js";
+
+    const VEC = {
+      pkcs8_a: "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgERERERERERERERERERERERERERERERERERERERERERGhRANCAAQCF+YX8LZEOSgnj5aZnmmiOk8sFSvfbWzfZuW4AoLU7RlKfevLl3EtLdo8qFqodlpW9F/HWFmWUvKJfGUwbleU",
+      pkcs8_b: "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiKhRANCAATWWpOXfKo9GwgYUv9Xp55GXxZgV3MEuurVBd06SFic81AYXolTct9iIeo6E3VX5HP922dV8FvVB8PFM/zpyRKF",
+      spki_a: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEAhfmF/C2RDkoJ4+WmZ5pojpPLBUr321s32bluAKC1O0ZSn3ry5dxLS3aPKhaqHZaVvRfx1hZllLyiXxlMG5XlA==",
+      spki_b: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE1lqTl3yqPRsIGFL/V6eeRl8WYFdzBLrq1QXdOkhYnPNQGF6JU3LfYiHqOhN1V+Rz/dtnVfBb1QfDxTP86ckShQ==",
+      key_id_a: "76805a63a6980c18",
+      safety_number: "78614 18187 56032 82353 16522 65889 83539 55167 50572 19321 80637 89342",
+      root_hex: "3a5d143681cade17caf9d0b1ccb10b6dc87eafb424d8b0540153c46ba9d11459",
+      mk0_hex: "0bb033ce518b231f26f047d07091adb874fadd4f1eb17511b6b1b9806da61469",
+      ct0_b64: "60C4P/iqtMd2ZOOAEAj6Q/HodPwGwim5x3YwxlOlEW10aEQz7KlHonwJIVqrB+MSEZxnMP6qontJPfLofT+Ugf+4Lg==",
+    };
+
+    const resEl = document.getElementById("results");
+    let passed = 0;
+    let failed = 0;
+
+    function assert(cond, msg) {
+      if (!cond) throw new Error(msg || "Assertion failed");
+    }
+
+    async function runTest(name, fn) {
+      const row = document.createElement("div");
+      row.className = "row";
+      const lbl = document.createElement("span");
+      lbl.textContent = name;
+      const st = document.createElement("span");
+      try {
+        await fn();
+        passed += 1;
+        st.className = "pass";
+        st.textContent = "PASS";
+      } catch (err) {
+        failed += 1;
+        st.className = "fail";
+        st.textContent = `FAIL: ${err.message || err}`;
+      }
+      row.append(lbl, st);
+      resEl.appendChild(row);
+    }
+
+    async function importPriv(pkcs8B64) {
+      return crypto.subtle.importKey("pkcs8", b64ToBytes(pkcs8B64), { name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+    }
+
+    (async () => {
+      await runTest("1. Key ID and Safety Number match Python vectors", async () => {
+        const kid = await computeKeyId(b64ToBytes(VEC.spki_a));
+        assert(kid === VEC.key_id_a, `key_id mismatch: ${kid}`);
+        const sn1 = await computeSafetyNumber(VEC.spki_a, VEC.spki_b);
+        const sn2 = await computeSafetyNumber(VEC.spki_b, VEC.spki_a);
+        assert(sn1 === VEC.safety_number && sn1 === sn2, `safety number mismatch: ${sn1}`);
+      });
+
+      await runTest("2. ECDH + HKDF root, mk0, and AES-GCM ciphertext match Python vectors", async () => {
+        const ka = await importPriv(VEC.pkcs8_a);
+        const kb = await importPriv(VEC.pkcs8_b);
+        const dA = await deriveRootAndChains(ka, VEC.spki_b, 10, 20);
+        const dB = await deriveRootAndChains(kb, VEC.spki_a, 20, 10);
+        assert(bytesToHex(dA.root) === VEC.root_hex, "root mismatch");
+        assert(bytesToHex(dA.root) === bytesToHex(dB.root), "root A != B");
+        const step0 = await kdfChainStep(dA.chainA);
+        assert(bytesToHex(step0.messageKey) === VEC.mk0_hex, "mk0 mismatch");
+        const pt = JSON.stringify({ text: "Hello NetChat E2EE!", reply_preview: null });
+        const nonce = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        const aad = buildAad(42, 10, 0, "vec-0");
+        const enc = await aesGcmEncrypt(step0.messageKey, pt, aad, nonce);
+        assert(bytesToB64(enc.ct) === VEC.ct0_b64, "ct0 mismatch");
+        const dec = await aesGcmDecrypt(step0.messageKey, enc.nonce, enc.ct, aad);
+        assert(dec === pt, "decrypt mismatch");
+      });
+
+      await runTest("3. Ratchet order & out-of-order skipped keys", async () => {
+        const ka = await importPriv(VEC.pkcs8_a);
+        const { chainA } = await deriveRootAndChains(ka, VEC.spki_b, 10, 20);
+        const s0 = await kdfChainStep(chainA);
+        const s1 = await kdfChainStep(s0.nextChainKey);
+        const s2 = await kdfChainStep(s1.nextChainKey);
+        const e0 = await aesGcmEncrypt(s0.messageKey, "msg0", buildAad(7, 10, 0, "m0"));
+        const e2 = await aesGcmEncrypt(s2.messageKey, "msg2", buildAad(7, 10, 2, "m2"));
+        // Decrypt msg2 first, then msg0 using skipped key
+        assert(await aesGcmDecrypt(s2.messageKey, e2.nonce, e2.ct, buildAad(7, 10, 2, "m2")) === "msg2");
+        assert(await aesGcmDecrypt(s0.messageKey, e0.nonce, e0.ct, buildAad(7, 10, 0, "m0")) === "msg0");
+      });
+
+      await runTest("4. Tampered ciphertext fails AES-GCM authentication", async () => {
+        const ka = await importPriv(VEC.pkcs8_a);
+        const { chainA } = await deriveRootAndChains(ka, VEC.spki_b, 10, 20);
+        const { messageKey } = await kdfChainStep(chainA);
+        const aad = buildAad(7, 10, 0, "tamper");
+        const enc = await aesGcmEncrypt(messageKey, "secret", aad);
+        enc.ct[0] ^= 0xff;
+        let threw = false;
+        try { await aesGcmDecrypt(messageKey, enc.nonce, enc.ct, aad); } catch { threw = true; }
+        assert(threw, "Tampered ciphertext should fail");
+      });
+
+      await runTest("5. Replay with different AAD fails", async () => {
+        const ka = await importPriv(VEC.pkcs8_a);
+        const { chainA } = await deriveRootAndChains(ka, VEC.spki_b, 10, 20);
+        const { messageKey } = await kdfChainStep(chainA);
+        const enc = await aesGcmEncrypt(messageKey, "secret", buildAad(7, 10, 0, "orig"));
+        let threw = false;
+        try { await aesGcmDecrypt(messageKey, enc.nonce, enc.ct, buildAad(99, 10, 0, "orig")); } catch { threw = true; }
+        assert(threw, "Wrong AAD should fail");
+      });
+
+      await runTest("6. PBKDF2 + AES-GCM private key backup round-trip", async () => {
+        const raw = b64ToBytes(VEC.pkcs8_a);
+        const bak = await wrapPrivateKeyBackup(raw, "TestPass123!", 10000);
+        const unwrapped = await unwrapPrivateKeyBackup(bak.backup_blob, bak.backup_salt, bak.backup_iterations, "TestPass123!");
+        assert(bytesToB64(unwrapped) === VEC.pkcs8_a, "Backup unwrap mismatch");
+      });
+
+      const sum = document.getElementById("summary");
+      sum.textContent = `${passed} passed, ${failed} failed`;
+      sum.className = failed === 0 ? "pass" : "fail";
+    })();
+  </script>
+</body>
+</html>
