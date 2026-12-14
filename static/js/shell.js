@@ -409,7 +409,14 @@ function renderChatList() {
   container.replaceChildren();
   const q = listQuery.trim().toLowerCase();
 
+  const archChip = document.getElementById("chip-archived");
+  if (archChip) {
+    const archCount = conversations.filter((c) => c.archived).length;
+    archChip.textContent = archCount > 0 ? `Archived (${archCount})` : "Archived";
+  }
+
   for (const c of conversations) {
+    if (listFilter === "archived" && !c.archived) continue;
     if (c.archived && listFilter !== "archived") continue;
     if (listFilter === "unread" && (!c.unread_count || c.unread_count <= 0)) continue;
     if (listFilter === "groups" && c.type !== "group") continue;
@@ -1778,12 +1785,16 @@ function openContactInfoModal(conv) {
   const delChatBtn = document.createElement("button");
   delChatBtn.type = "button";
   delChatBtn.className = "btn";
-  delChatBtn.textContent = "Archive / Hide Chat";
+  delChatBtn.textContent = conv.archived ? "Unarchive Chat" : "Archive / Hide Chat";
   delChatBtn.onclick = async () => {
-    await apiFetch(`/api/conversations/${conv.id}/me`, { method: "PATCH", body: JSON.stringify({ archived: true }) });
+    const nextArch = !conv.archived;
+    await apiFetch(`/api/conversations/${conv.id}/me`, { method: "PATCH", body: JSON.stringify({ archived: nextArch }) });
     modal.hidden = true;
-    activeConvId = null;
-    showDetailPane("empty");
+    if (nextArch) {
+      activeConvId = null;
+      showDetailPane("empty");
+    }
+    toast(nextArch ? "Chat archived" : "Chat unarchived", "info");
     refreshConversations();
   };
 
