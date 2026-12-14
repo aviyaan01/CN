@@ -878,6 +878,86 @@ def message_delivery_info(
     return info
 
 
+class KeyUploadRequest(BaseModel):
+    public_key: str
+    device_id: str = "primary"
+    backup_blob: str | None = None
+    backup_salt: str | None = None
+    backup_iterations: int | None = None
+
+
+@app.put("/api/keys")
+def upload_user_key(
+    body: KeyUploadRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Upload or replace the authenticated user's ECDH public key and optional encrypted backup."""
+    uid = int(ctx["user"]["id"])
+    try:
+        rec, key_changed = db.upsert_user_key(
+            uid,
+            body.public_key,
+            device_id=body.device_id,
+            backup_blob=body.backup_blob,
+            backup_salt=body.backup_salt,
+            backup_iterations=body.backup_iterations,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if key_changed:
+        hub.notify_key_changed(uid, ctx["user"]["display_name"], rec["key_id"])
+    return {**rec, "key_changed": key_changed}
+
+
+@app.get("/api/keys/me/backup")
+def get_my_key_backup(
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Return the authenticated user's own encrypted key backup (never visible to others)."""
+    backup = db.get_user_key_backup(int(ctx["user"]["id"]))
+    if backup is None:
+        raise HTTPException(status_code=404, detail="No key found")
+    return backup
+
+
+@app.delete("/api/keys/me/backup")
+def delete_my_key_backup(
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Delete the authenticated user's encrypted key backup from the server."""
+    db.delete_user_key_backup(int(ctx["user"]["id"]))
+    return {"deleted": True}
+
+
+@app.get("/api/keys/{target_user_id}")
+def get_peer_public_key(
+    target_user_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Return a user's active public key if allowed to message them and not blocked."""
+    uid = int(ctx["user"]["id"])
+    if target_user_id != uid:
+        target = db.get_user_by_id(target_user_id)
+        if target is None or not target.get("is_active"):
+            raise HTTPException(status_code=404, detail="User not found")
+        if db._is_blocked_between(uid, target_user_id):
+            raise HTTPException(status_code=404, detail="Key not available")
+        t_settings = db.get_user_settings(target_user_id)
+        if t_settings["who_can_message"] == "contacts":
+            if not db._is_in_contacts(target_user_id, uid):
+                # Allow if they already share an existing DM
+                dm_key = f"{min(uid, target_user_id)}:{max(uid, target_user_id)}"
+                existing_dm = db._run_query(
+                    "SELECT id FROM conversations WHERE dm_key = ?", (dm_key,), fetch="one"
+                )
+                if existing_dm is None:
+                    raise HTTPException(status_code=403, detail="User only accepts messages from contacts")
+    key = db.get_active_user_key(target_user_id)
+    if key is None:
+        raise HTTPException(status_code=404, detail="No public key found")
+    return key
+
+
 class GroupCreateRequest(BaseModel):
     name: str
     description: str = ""

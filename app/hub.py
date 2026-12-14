@@ -7,6 +7,7 @@ independently of transport (TCP or WebSocket) using a threading.Lock.
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hmac
+import json
 import re
 import threading
 import time
@@ -641,8 +642,14 @@ class ChatHub:
                         self._send_safe(client, {"type": "error", "text": "Invalid message id for report."})
                         return
                     reason = str(message_dict.get("text", "other")).strip()
+                    evidence = message_dict.get("evidence")
                     try:
-                        rep = db.create_report(msg_id, client.nickname, reason)
+                        rep = db.create_report(
+                            msg_id,
+                            client.nickname,
+                            reason,
+                            evidence=str(evidence)[:2000] if evidence else None,
+                        )
                     except ValueError as exc:
                         self._send_safe(client, {"type": "error", "text": str(exc)})
                         return
@@ -1344,6 +1351,7 @@ class ChatHub:
         cid = int(row["conversation_id"])
         mid = int(row["id"])
         is_del = row.get("deleted_at") is not None
+        is_e2ee = bool(row.get("e2ee"))
         r_id = row.get("reply_to_id")
         return {
             "type": "msg_new",
@@ -1356,15 +1364,64 @@ class ChatHub:
             "sender_avatar_data": row.get("sender_avatar_data"),
             "client_msg_id": row["client_msg_id"],
             "kind": row.get("kind") or "text",
-            "text": "This message was deleted" if is_del else row["text"],
+            "e2ee": is_e2ee,
+            "envelope": None if (is_del or not is_e2ee) else db._parse_attachment(row.get("envelope")),
+            "key_id": row.get("key_id"),
+            "text": "This message was deleted" if is_del else (None if is_e2ee else (row["text"] or "")),
             "attachment": None if is_del else db._parse_attachment(row.get("attachment_json")),
             "deleted": is_del,
             "reply_to_id": r_id,
-            "reply_preview": db.get_reply_preview(r_id, cid) if r_id else None,
+            "reply_preview": None if is_e2ee else (db.get_reply_preview(r_id, cid) if r_id else None),
             "reactions": db.get_message_reactions(mid),
             "ts": int(row["ts"]),
             "edited_at": row.get("edited_at"),
         }
+
+    def notify_key_changed(self, user_id: int, display_name: str, new_key_id: str) -> None:
+        """Insert a security-code-changed system message into every DM and notify peers."""
+        dm_list = db.get_user_dm_conversations(user_id)
+        for conv_id, peer_id in dm_list:
+            cmid = f"keychg-{user_id}-{new_key_id}-{int(time.time() * 1000)}"
+            saved, is_dup = db.save_conv_message(
+                conv_id,
+                0,
+                cmid,
+                f"Security code with {display_name} changed",
+                kind="system",
+            )
+            if not is_dup:
+                payload = self._format_msg_new(saved)
+                self.send_to_user(user_id, payload)
+                self.send_to_user(peer_id, payload)
+            ev = {
+                "type": "key_changed",
+                "user_id": user_id,
+                "conversation_id": conv_id,
+                "key_id": new_key_id,
+            }
+            self.send_to_user(peer_id, ev)
+            self.send_to_user(user_id, ev)
+
+    @staticmethod
+    def _validate_e2ee_envelope(env: Any) -> dict[str, Any] | None:
+        """Validate a v1 E2EE envelope object without logging its ciphertext."""
+        if not isinstance(env, dict):
+            return None
+        if env.get("e2ee") != "v1":
+            return None
+        n = env.get("n")
+        nonce = env.get("nonce")
+        ct = env.get("ct")
+        skid = env.get("sender_key_id")
+        if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+            return None
+        if not isinstance(nonce, str) or not nonce or len(nonce) > 64:
+            return None
+        if not isinstance(ct, str) or not ct or len(ct) > 32768:
+            return None
+        if not isinstance(skid, str) or not skid or len(skid) > 64:
+            return None
+        return {"e2ee": "v1", "n": n, "nonce": nonce, "ct": ct, "sender_key_id": skid}
 
     def deliver_offline_messages(self, client: Client) -> None:
         """Send undelivered messages in batches of 200 and notify online senders."""
@@ -1541,82 +1598,147 @@ class ChatHub:
             return
 
         settings = db.get_runtime_settings()
-        if settings["require_encryption"] and msg.get("enc") is not True and not client.is_admin:
-            self._send_safe(
-                client,
-                {"type": "error", "text": "Encryption is required by server settings."},
-            )
-            return
+        raw_env = msg.get("envelope")
+        is_e2ee_msg = raw_env is not None
 
-        raw_text = str(msg.get("text", ""))
-        if msg.get("enc") is True:
-            if client.aes_key is None:
-                self._send_safe(client, {"type": "error", "text": "No AES key exchanged yet."})
+        if is_e2ee_msg:
+            env = self._validate_e2ee_envelope(raw_env)
+            if env is None:
+                self._send_safe(client, {"type": "error", "text": "Invalid E2EE envelope."})
                 return
+            env_str = json.dumps(env, separators=(",", ":"), sort_keys=True)
+            if "crc" in msg:
+                given_crc = msg["crc"]
+                if not isinstance(given_crc, int) or given_crc not in {
+                    crc32_of(env_str),
+                    crc32_of(env["ct"]),
+                }:
+                    self._send_safe(client, {"type": "error", "text": "Checksum mismatch, message dropped"})
+                    return
+            if not client.bucket.allow(
+                rate=settings["rate_limit_per_sec"],
+                capacity=settings["rate_burst"],
+            ):
+                netstats.add_violation(client)
+                self._send_safe(client, {"type": "error", "text": "Rate limit exceeded, slow down"})
+                return
+            max_ct = max(4096, int(settings["max_message_length"]) * 8)
+            if len(env["ct"]) > max_ct:
+                self._send_safe(client, {"type": "error", "text": "Encrypted message too large."})
+                return
+            mute = db.get_mute(client.nickname)
+            if mute is not None:
+                rem = max(1, mute["until_ts"] - int(time.time()))
+                self._send_safe(client, {"type": "error", "text": f"You are muted for {rem}s."})
+                return
+            if settings["global_read_only"] and not client.is_admin:
+                self._send_safe(client, {"type": "error", "text": "Server is currently in global read-only mode."})
+                return
+
+            reply_to = msg.get("reply_to") if isinstance(msg.get("reply_to"), int) else None
             try:
-                raw_text = aes_decrypt(client.aes_key, raw_text)
-            except Exception:
-                self._send_safe(client, {"type": "error", "text": "Failed to decrypt message."})
+                saved, is_dup = db.save_conv_message(
+                    conv_id,
+                    uid,
+                    client_msg_id,
+                    None,
+                    kind="text",
+                    reply_to_id=reply_to,
+                    e2ee=True,
+                    envelope=env,
+                    key_id=env["sender_key_id"],
+                )
+            except ValueError as exc:
+                self._send_safe(client, {"type": "error", "text": str(exc)})
+                return
+        else:
+            # Enforce require_e2ee_for_dm when both DM participants have uploaded public keys
+            conv_row_chk = db._run_query("SELECT type FROM conversations WHERE id = ?", (conv_id,), fetch="one")
+            if conv_row_chk and conv_row_chk["type"] == "dm" and settings.get("require_e2ee_for_dm", True):
+                mids = db.get_conversation_member_ids(conv_id)
+                if len(mids) == 2 and all(db.get_active_user_key(m) is not None for m in mids):
+                    self._send_safe(
+                        client,
+                        {"type": "error", "text": "End-to-end encryption is required for this DM."},
+                    )
+                    return
+
+            if settings["require_encryption"] and msg.get("enc") is not True and not client.is_admin:
+                self._send_safe(
+                    client,
+                    {"type": "error", "text": "Encryption is required by server settings."},
+                )
                 return
 
-        if "crc" in msg:
-            given_crc = msg["crc"]
-            if not isinstance(given_crc, int) or given_crc != crc32_of(raw_text):
-                self._send_safe(client, {"type": "error", "text": "Checksum mismatch, message dropped"})
+            raw_text = str(msg.get("text", ""))
+            if msg.get("enc") is True:
+                if client.aes_key is None:
+                    self._send_safe(client, {"type": "error", "text": "No AES key exchanged yet."})
+                    return
+                try:
+                    raw_text = aes_decrypt(client.aes_key, raw_text)
+                except Exception:
+                    self._send_safe(client, {"type": "error", "text": "Failed to decrypt message."})
+                    return
+
+            if "crc" in msg:
+                given_crc = msg["crc"]
+                if not isinstance(given_crc, int) or given_crc != crc32_of(raw_text):
+                    self._send_safe(client, {"type": "error", "text": "Checksum mismatch, message dropped"})
+                    return
+
+            if not client.bucket.allow(
+                rate=settings["rate_limit_per_sec"],
+                capacity=settings["rate_burst"],
+            ):
+                netstats.add_violation(client)
+                self._send_safe(client, {"type": "error", "text": "Rate limit exceeded, slow down"})
                 return
 
-        if not client.bucket.allow(
-            rate=settings["rate_limit_per_sec"],
-            capacity=settings["rate_burst"],
-        ):
-            netstats.add_violation(client)
-            self._send_safe(client, {"type": "error", "text": "Rate limit exceeded, slow down"})
-            return
-
-        text = raw_text.strip()
-        if not text:
-            return
-        max_len = int(settings["max_message_length"])
-        if len(text) > max_len:
-            self._send_safe(client, {"type": "error", "text": f"Message too long (max {max_len} chars)."})
-            return
-
-        mute = db.get_mute(client.nickname)
-        if mute is not None:
-            rem = max(1, mute["until_ts"] - int(time.time()))
-            self._send_safe(client, {"type": "error", "text": f"You are muted for {rem}s."})
-            return
-
-        if settings["global_read_only"] and not client.is_admin:
-            self._send_safe(client, {"type": "error", "text": "Server is currently in global read-only mode."})
-            return
-
-        conv_info = db.get_conversation_for_user(conv_id, uid)
-        if conv_info and conv_info["type"] == "group":
-            if conv_info.get("announce_only") and conv_info.get("my_role") != "admin" and not client.is_admin:
-                self._send_safe(client, {"type": "error", "text": "Only group admins can send messages in this group."})
+            text = raw_text.strip()
+            if not text:
                 return
-            rmeta = db.get_room_meta(conv_info.get("name", ""))
-            if rmeta and rmeta["read_only"] and not client.is_admin:
-                self._send_safe(client, {"type": "error", "text": f"Group '{conv_info['name']}' is read-only."})
+            max_len = int(settings["max_message_length"])
+            if len(text) > max_len:
+                self._send_safe(client, {"type": "error", "text": f"Message too long (max {max_len} chars)."})
                 return
 
-        allowed, text = self._apply_word_filter(client, text)
-        if not allowed:
-            return
+            mute = db.get_mute(client.nickname)
+            if mute is not None:
+                rem = max(1, mute["until_ts"] - int(time.time()))
+                self._send_safe(client, {"type": "error", "text": f"You are muted for {rem}s."})
+                return
 
-        kind = str(msg.get("kind") or "text")
-        if kind not in {"text", "system", "file"}:
-            kind = "text"
-        reply_to = msg.get("reply_to") if isinstance(msg.get("reply_to"), int) else None
+            if settings["global_read_only"] and not client.is_admin:
+                self._send_safe(client, {"type": "error", "text": "Server is currently in global read-only mode."})
+                return
 
-        try:
-            saved, is_dup = db.save_conv_message(
-                conv_id, uid, client_msg_id, text, kind=kind, reply_to_id=reply_to
-            )
-        except ValueError as exc:
-            self._send_safe(client, {"type": "error", "text": str(exc)})
-            return
+            conv_info = db.get_conversation_for_user(conv_id, uid)
+            if conv_info and conv_info["type"] == "group":
+                if conv_info.get("announce_only") and conv_info.get("my_role") != "admin" and not client.is_admin:
+                    self._send_safe(client, {"type": "error", "text": "Only group admins can send messages in this group."})
+                    return
+                rmeta = db.get_room_meta(conv_info.get("name", ""))
+                if rmeta and rmeta["read_only"] and not client.is_admin:
+                    self._send_safe(client, {"type": "error", "text": f"Group '{conv_info['name']}' is read-only."})
+                    return
+
+            allowed, text = self._apply_word_filter(client, text)
+            if not allowed:
+                return
+
+            kind = str(msg.get("kind") or "text")
+            if kind not in {"text", "system", "file"}:
+                kind = "text"
+            reply_to = msg.get("reply_to") if isinstance(msg.get("reply_to"), int) else None
+
+            try:
+                saved, is_dup = db.save_conv_message(
+                    conv_id, uid, client_msg_id, text, kind=kind, reply_to_id=reply_to
+                )
+            except ValueError as exc:
+                self._send_safe(client, {"type": "error", "text": str(exc)})
+                return
         member_ids = db.get_conversation_member_ids(conv_id)
         sender_rr = db.get_user_settings(uid)["read_receipts"]
 
@@ -1720,6 +1842,45 @@ class ChatHub:
         ):
             netstats.add_violation(client)
             self._send_safe(client, {"type": "error", "text": "Rate limit exceeded, slow down"})
+            return
+
+        raw_env = msg.get("envelope")
+        if raw_env is not None:
+            env = self._validate_e2ee_envelope(raw_env)
+            if env is None:
+                self._send_safe(client, {"type": "error", "text": "Invalid E2EE envelope."})
+                return
+            mute = db.get_mute(client.nickname)
+            if mute is not None:
+                rem = max(1, mute["until_ts"] - int(time.time()))
+                self._send_safe(client, {"type": "error", "text": f"You are muted for {rem}s."})
+                return
+            if settings["global_read_only"] and not client.is_admin:
+                self._send_safe(client, {"type": "error", "text": "Server is currently in global read-only mode."})
+                return
+            try:
+                res = db.edit_conv_message(
+                    msg_id,
+                    client.user_id,
+                    None,
+                    int(settings["edit_window_minutes"]),
+                    new_envelope=env,
+                    new_key_id=env["sender_key_id"],
+                )
+            except ValueError as exc:
+                self._send_safe(client, {"type": "error", "text": str(exc)})
+                return
+            ev = {
+                "type": "msg_edited",
+                "id": res["id"],
+                "conversation_id": res["conversation_id"],
+                "e2ee": True,
+                "envelope": res["envelope"],
+                "text": None,
+                "edited_at": res["edited_at"],
+            }
+            for m_uid in db.get_conversation_member_ids(res["conversation_id"]):
+                self.send_to_user(m_uid, ev)
             return
 
         text = str(msg.get("text") or "").strip()

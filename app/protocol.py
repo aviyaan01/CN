@@ -33,6 +33,7 @@ KNOWN_TYPES: frozenset[str] = frozenset(
         "conversation_updated",
         "member_added",
         "member_removed",
+        "key_changed",
         "chat",
         "join",
         "leave",
