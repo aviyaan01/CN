@@ -8,6 +8,8 @@ import atexit
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import json
+from pathlib import Path
 import re
 import secrets
 import sqlite3
@@ -549,8 +551,40 @@ def init_db() -> None:
         )
         """
     )
+    # Phase A: idempotent migrations for conversation-aware files & attachments
+    _ensure_column("files", "conversation_id", int_type)
+    _ensure_column("files", "message_id", int_type)
+    _ensure_column("files", "uploader_id", int_type)
+    _ensure_column("files", "mime", "TEXT NOT NULL DEFAULT 'application/octet-stream'")
+    _ensure_column("files", "sha256", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column("files", "kind", "TEXT NOT NULL DEFAULT 'file'")
+    _ensure_column("files", "duration", "REAL")
+    _ensure_column("files", "width", "INTEGER")
+    _ensure_column("files", "height", "INTEGER")
+    _ensure_column("files", "thumb", "TEXT")
+    _ensure_column("files", "created_at", int_type)
+    _ensure_column("files", "deleted_at", int_type)
+    _ensure_column("messages", "attachment_json", "TEXT")
+    _run_query("CREATE INDEX IF NOT EXISTS idx_files_conv ON files (conversation_id, created_at DESC)")
+    _run_query("CREATE INDEX IF NOT EXISTS idx_files_msg ON files (message_id)")
     invalidate_settings_cache()
     ensure_lobby_conversation()
+
+
+def _ensure_column(table: str, column: str, col_def: str) -> None:
+    """Idempotently add a column to a table on both SQLite and Postgres."""
+    if _use_postgres():
+        exists = _run_query(
+            "SELECT 1 FROM information_schema.columns WHERE table_name = ? AND column_name = ?",
+            (table, column),
+            fetch="one",
+        )
+        if exists is None:
+            _run_query(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {col_def}")
+    else:
+        cols = _run_query(f"PRAGMA table_info({table})", fetch="all")
+        if not any(c["name"] == column for c in cols):
+            _run_query(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
 
 
 def check_db() -> bool:
@@ -1350,24 +1384,87 @@ def update_settings(
 # --- File manager persistence (Phase 13 Part E) ---
 
 
+def _parse_attachment(raw: Any) -> dict[str, Any] | None:
+    """Parse stored attachment_json safely."""
+    if not raw:
+        return None
+    if isinstance(raw, dict):
+        return raw
+    try:
+        data = json.loads(str(raw))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
 def record_file(
-    file_id: str, name: str, size: int, uploader: str, room: str, path: str
+    file_id: str,
+    name: str,
+    size: int,
+    uploader: str,
+    room: str,
+    path: str,
+    conversation_id: int | None = None,
+    message_id: int | None = None,
+    uploader_id: int | None = None,
+    mime: str = "application/octet-stream",
+    sha256: str = "",
+    kind: str = "file",
+    duration: float | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    thumb: str | None = None,
 ) -> dict[str, Any]:
     """Persist metadata for a completed file upload."""
     now = int(time.time())
     _run_query(
         """
-        INSERT INTO files (id, name, size, uploader, room, ts, path)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO files (
+            id, name, size, uploader, room, ts, path,
+            conversation_id, message_id, uploader_id, mime, sha256,
+            kind, duration, width, height, thumb, created_at, deleted_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
         ON CONFLICT(id) DO UPDATE SET
             name = EXCLUDED.name,
             size = EXCLUDED.size,
             uploader = EXCLUDED.uploader,
             room = EXCLUDED.room,
             ts = EXCLUDED.ts,
-            path = EXCLUDED.path
+            path = EXCLUDED.path,
+            conversation_id = EXCLUDED.conversation_id,
+            message_id = EXCLUDED.message_id,
+            uploader_id = EXCLUDED.uploader_id,
+            mime = EXCLUDED.mime,
+            sha256 = EXCLUDED.sha256,
+            kind = EXCLUDED.kind,
+            duration = EXCLUDED.duration,
+            width = EXCLUDED.width,
+            height = EXCLUDED.height,
+            thumb = EXCLUDED.thumb,
+            created_at = EXCLUDED.created_at,
+            deleted_at = NULL
         """,
-        (file_id, name, size, uploader, room, now, path),
+        (
+            file_id,
+            name,
+            size,
+            uploader,
+            room,
+            now,
+            path,
+            conversation_id,
+            message_id,
+            uploader_id,
+            mime,
+            sha256,
+            kind,
+            duration,
+            width,
+            height,
+            thumb,
+            now,
+        ),
     )
     return {
         "id": file_id,
@@ -1376,14 +1473,37 @@ def record_file(
         "uploader": uploader,
         "room": room,
         "ts": now,
+        "created_at": now,
         "path": path,
+        "conversation_id": conversation_id,
+        "message_id": message_id,
+        "uploader_id": uploader_id,
+        "mime": mime,
+        "sha256": sha256,
+        "kind": kind,
+        "duration": duration,
+        "width": width,
+        "height": height,
+        "thumb": thumb,
+        "deleted_at": None,
     }
 
 
+def link_file_to_message(file_id: str, message_id: int) -> None:
+    """Associate a recorded file row with its created message_id."""
+    _run_query("UPDATE files SET message_id = ? WHERE id = ?", (message_id, file_id))
+
+
 def list_files() -> list[dict[str, Any]]:
-    """Return uploaded files newest first."""
+    """Return active (non-deleted) uploaded files newest first."""
     return _run_query(
-        "SELECT id, name, size, uploader, room, ts, path FROM files ORDER BY ts DESC",
+        """
+        SELECT id, name, size, uploader, room, ts, path,
+               conversation_id, message_id, uploader_id, mime, sha256, kind, created_at
+        FROM files
+        WHERE deleted_at IS NULL
+        ORDER BY ts DESC
+        """,
         fetch="all",
     )
 
@@ -1391,10 +1511,25 @@ def list_files() -> list[dict[str, Any]]:
 def get_file_record(file_id: str) -> dict[str, Any] | None:
     """Return a single file record by transfer id."""
     return _run_query(
-        "SELECT id, name, size, uploader, room, ts, path FROM files WHERE id = ?",
+        """
+        SELECT id, name, size, uploader, room, ts, path,
+               conversation_id, message_id, uploader_id, mime, sha256,
+               kind, duration, width, height, thumb, created_at, deleted_at
+        FROM files
+        WHERE id = ?
+        """,
         (file_id,),
         fetch="one",
     )
+
+
+def mark_file_deleted(file_id: str) -> dict[str, Any] | None:
+    """Soft-delete a file record (sets deleted_at) and return the row."""
+    row = get_file_record(file_id)
+    if row is None:
+        return None
+    _run_query("UPDATE files SET deleted_at = ? WHERE id = ?", (int(time.time()), file_id))
+    return row
 
 
 def delete_file_record(file_id: str) -> dict[str, Any] | None:
@@ -2225,6 +2360,7 @@ def save_conv_message(
     kind: str = "text",
     reply_to_id: int | None = None,
     ts: int | None = None,
+    attachment: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Save message idempotently by (sender_id, client_msg_id). Returns (msg_dict, is_duplicate)."""
     existing = _run_query(
@@ -2251,13 +2387,14 @@ def save_conv_message(
             raise ValueError("Reply target must belong to the same conversation.")
 
     now = int(ts if ts is not None else time.time())
+    att_json = json.dumps(attachment, ensure_ascii=False) if attachment is not None else None
     if _use_postgres():
         r = _run_query(
             """
-            INSERT INTO messages (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts)
-            VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id
+            INSERT INTO messages (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts, attachment_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
             """,
-            (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, now),
+            (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, now, att_json),
             fetch="one",
         )
         mid = int(r["id"])
@@ -2265,10 +2402,10 @@ def save_conv_message(
         mid = int(
             _run_query(
                 """
-                INSERT INTO messages (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO messages (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts, attachment_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, now),
+                (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, now, att_json),
                 fetch="lastrowid",
             )
             or 0
@@ -2468,12 +2605,23 @@ def list_user_conversations(user_id: int, online_user_ids: set[int] | None = Non
             if int(lm["sender_id"]) == user_id:
                 allow_read = bool(my_settings["read_receipts"])
                 tick = get_message_tick_status(int(lm["id"]), user_id, member_ids, allow_read_ticks=allow_read)
+            att = _parse_attachment(lm.get("attachment_json")) if lm["deleted_at"] is None else None
+            preview_text = "This message was deleted" if lm["deleted_at"] is not None else lm["text"]
+            if lm["deleted_at"] is None and lm["kind"] == "file" and att:
+                kind_lbl = {
+                    "image": "📷 Photo",
+                    "video": "🎬 Video",
+                    "voice": "🎤 Voice message",
+                    "audio": "🎵 Audio",
+                }.get(str(att.get("kind") or "file"), f"📎 {att.get('name') or 'File'}")
+                preview_text = f"{kind_lbl} {preview_text}".strip() if preview_text else kind_lbl
             last_msg = {
                 "id": int(lm["id"]),
                 "sender_id": int(lm["sender_id"]),
                 "sender_username": lm["sender_username"] or "system",
-                "text": "This message was deleted" if lm["deleted_at"] is not None else lm["text"],
+                "text": preview_text,
                 "kind": lm["kind"],
+                "attachment": att,
                 "ts": int(lm["ts"]),
                 "tick": tick,
             }
@@ -2595,6 +2743,7 @@ def get_conversation_messages(
                 "client_msg_id": r["client_msg_id"],
                 "kind": r["kind"],
                 "text": "This message was deleted" if is_del else r["text"],
+                "attachment": None if is_del else _parse_attachment(r.get("attachment_json")),
                 "deleted": is_del,
                 "blocked_sender": sid in blocked_ids,
                 "reply_to_id": r["reply_to_id"],
@@ -2980,11 +3129,99 @@ def delete_message_for_everyone(
             raise ValueError("You can only delete your own messages for everyone.")
         if int(time.time()) - int(row["ts"]) > window_minutes * 60:
             raise ValueError("Delete for everyone time limit has expired.")
+    now = int(time.time())
     _run_query(
         "UPDATE messages SET deleted_at = ?, deleted_by = ? WHERE id = ?",
-        (int(time.time()), actor_username, message_id),
+        (now, actor_username, message_id),
     )
+    # Mark any linked attachment file deleted and unlink from uploads/
+    linked_files = _run_query(
+        "SELECT id, path FROM files WHERE message_id = ? AND deleted_at IS NULL",
+        (message_id,),
+        fetch="all",
+    )
+    if linked_files:
+        _run_query(
+            "UPDATE files SET deleted_at = ? WHERE message_id = ?",
+            (now, message_id),
+        )
+        uploads_root = (Path(__file__).resolve().parent.parent / "uploads").resolve()
+        for frow in linked_files:
+            try:
+                p = Path(str(frow["path"])).resolve()
+                if uploads_root in p.parents and p.is_file():
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
     return conv_id
+
+
+def get_conversation_media(
+    conversation_id: int,
+    user_id: int,
+    kind: str = "",
+    before_id: int | None = None,
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    """Return media, files, or links shared in a conversation (newest first)."""
+    limit = max(1, min(100, limit))
+    params: list[Any] = [user_id, conversation_id]
+    before_sql = ""
+    if before_id is not None:
+        before_sql = "AND m.id < ?"
+        params.append(before_id)
+
+    clean_kind = (kind or "").strip().lower()
+    if clean_kind == "links":
+        where_extra = "AND (m.text LIKE '%http://%' OR m.text LIKE '%https://%')"
+        fetch_limit = limit
+    else:
+        where_extra = "AND m.kind = 'file' AND m.attachment_json IS NOT NULL"
+        # Fetch extra rows when filtering by sub-kind in Python (works identically on SQLite & Postgres)
+        fetch_limit = limit * 4 if clean_kind in {"media", "files", "image", "video", "audio", "voice", "file"} else limit
+
+    params.append(fetch_limit)
+    rows = _run_query(
+        f"""
+        SELECT m.id, m.conversation_id, m.sender_id, m.kind, m.text, m.attachment_json, m.ts,
+               u.username AS sender_username, u.display_name AS sender_display_name
+        FROM messages m
+        LEFT JOIN users u ON u.id = m.sender_id
+        LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+        WHERE m.conversation_id = ? AND m.deleted_at IS NULL AND mh.message_id IS NULL
+              {where_extra} {before_sql}
+        ORDER BY m.id DESC
+        LIMIT ?
+        """,
+        tuple(params),
+        fetch="all",
+    )
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        att = _parse_attachment(r.get("attachment_json"))
+        att_kind = str(att.get("kind") or "file") if att else ""
+        if clean_kind == "media" and att_kind not in {"image", "video"}:
+            continue
+        if clean_kind == "files" and att_kind in {"image", "video"}:
+            continue
+        if clean_kind in {"image", "video", "audio", "voice", "file"} and att_kind != clean_kind:
+            continue
+        out.append(
+            {
+                "id": int(r["id"]),
+                "conversation_id": int(r["conversation_id"]),
+                "sender_id": int(r["sender_id"]),
+                "sender_username": r["sender_username"] or "system",
+                "sender_display_name": r["sender_display_name"] or r["sender_username"] or "system",
+                "kind": r["kind"],
+                "text": r["text"],
+                "attachment": att,
+                "ts": int(r["ts"]),
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
 
 
 def get_message_reactions(message_id: int, viewer_id: int | None = None) -> dict[str, Any]:
