@@ -26,9 +26,196 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.config import FILE_CHUNK_SIZE
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from app.config import FILE_CHUNK_SIZE, KEYS_DIR
 from app.crypto import aes_decrypt, aes_encrypt, rsa_encrypt_key
 from app.protocol import LineBuffer, ProtocolError, build, crc32_of, parse
+
+MAX_SKIPPED_KEYS = 100
+
+
+# --- Layer 2 DM End-to-End Encryption (ECDH P-256 + HKDF-SHA-256 + AES-256-GCM) ---
+# Exact same math and wire format as static/js/e2ee.js for browser <-> TCP interop.
+
+
+def e2ee_generate_keypair() -> ec.EllipticCurvePrivateKey:
+    """Generate a new ECDH P-256 identity private key."""
+    return ec.generate_private_key(ec.SECP256R1())
+
+
+def e2ee_public_spki_b64(private_key: ec.EllipticCurvePrivateKey) -> str:
+    """Export the public key as SPKI DER base64 (matching WebCrypto exportKey('spki'))."""
+    spki = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return base64.b64encode(spki).decode("ascii")
+
+
+def e2ee_key_id(spki_b64: str) -> str:
+    """First 16 lowercase hex chars of SHA-256(spki_der_bytes)."""
+    raw = base64.b64decode(spki_b64.strip())
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def e2ee_safety_number(pub_a_b64: str, pub_b_b64: str) -> str:
+    """12 groups of 5 decimal digits from SHA-256 of the two sorted SPKI public keys."""
+    a = base64.b64decode(pub_a_b64.strip())
+    b = base64.b64decode(pub_b_b64.strip())
+    first, second = (a, b) if a <= b else (b, a)
+    h0 = hashlib.sha256(first + second).digest()
+    h1 = hashlib.sha256(h0 + b"\x01").digest()
+    buf = h0 + h1
+    groups = []
+    for i in range(12):
+        off = i * 5
+        val = int.from_bytes(buf[off : off + 5], "big")
+        groups.append(f"{val % 100000:05d}")
+    return " ".join(groups)
+
+
+def e2ee_hkdf(ikm: bytes, salt: bytes, info: str, length: int = 32) -> bytes:
+    """Derive key bytes using HKDF-SHA-256 (matches WebCrypto HKDF)."""
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=length,
+        salt=salt if salt else None,
+        info=info.encode("utf-8"),
+    ).derive(ikm)
+
+
+def e2ee_derive_root_and_chains(
+    my_private_key: ec.EllipticCurvePrivateKey,
+    peer_pub_b64: str,
+    user_id_a: int,
+    user_id_b: int,
+) -> tuple[bytes, bytes, bytes]:
+    """Compute (root, chain_a, chain_b) from ECDH shared secret and sorted user IDs."""
+    peer_pub = serialization.load_der_public_key(base64.b64decode(peer_pub_b64.strip()))
+    assert isinstance(peer_pub, ec.EllipticCurvePublicKey)
+    shared = my_private_key.exchange(ec.ECDH(), peer_pub)
+    lo, hi = sorted((int(user_id_a), int(user_id_b)))
+    root = e2ee_hkdf(shared, f"{lo}:{hi}".encode("utf-8"), "netchat-dm-v1", 32)
+    chain_a = e2ee_hkdf(root, b"", f"chain:{user_id_a}", 32)
+    chain_b = e2ee_hkdf(root, b"", f"chain:{user_id_b}", 32)
+    return root, chain_a, chain_b
+
+
+def e2ee_kdf_step(chain_key: bytes) -> tuple[bytes, bytes]:
+    """One ratchet-lite step: returns (message_key, next_chain_key)."""
+    mk = e2ee_hkdf(chain_key, b"", "mk", 32)
+    next_ck = e2ee_hkdf(chain_key, b"", "ck", 32)
+    return mk, next_ck
+
+
+def e2ee_build_aad(conv_id: int, sender_id: int, n: int, client_msg_id: str) -> bytes:
+    """Build AES-GCM AAD binding ciphertext to conversation, sender, index, and message id."""
+    return f"{conv_id}:{sender_id}:{n}:{client_msg_id}".encode("utf-8")
+
+
+def e2ee_encrypt(
+    message_key: bytes, plaintext_str: str, aad: bytes, nonce: bytes | None = None
+) -> tuple[bytes, bytes]:
+    """Encrypt UTF-8 plaintext with AES-256-GCM + AAD. Returns (nonce, ct_with_tag)."""
+    iv = nonce if nonce is not None else os.urandom(12)
+    ct = AESGCM(message_key).encrypt(iv, plaintext_str.encode("utf-8"), aad)
+    return iv, ct
+
+
+def e2ee_decrypt(message_key: bytes, nonce: bytes, ct: bytes, aad: bytes) -> str:
+    """Decrypt AES-256-GCM ciphertext with AAD back to UTF-8 string."""
+    pt = AESGCM(message_key).decrypt(nonce, ct, aad)
+    return pt.decode("utf-8")
+
+
+def e2ee_load_or_create_key(
+    username: str, password: str, keys_dir: Path | None = None
+) -> ec.EllipticCurvePrivateKey:
+    """Load or create keys/client_<username>.pem encrypted with the user's password."""
+    root = keys_dir if keys_dir is not None else (PROJECT_ROOT / KEYS_DIR)
+    root.mkdir(parents=True, exist_ok=True)
+    safe_u = "".join(ch for ch in username if ch.isalnum() or ch in "._-") or "user"
+    key_path = root / f"client_{safe_u}.pem"
+    pw_bytes = password.encode("utf-8")
+    if key_path.is_file():
+        return serialization.load_pem_private_key(key_path.read_bytes(), password=pw_bytes)
+    priv = e2ee_generate_keypair()
+    pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.BestAvailableEncryption(pw_bytes),
+    )
+    key_path.write_bytes(pem)
+    return priv
+
+
+class DmRatchetSession:
+    """Per-DM ratchet-lite state with out-of-order skipped key cache (max 100)."""
+
+    def __init__(
+        self,
+        my_priv: ec.EllipticCurvePrivateKey,
+        my_user_id: int,
+        peer_pub_b64: str,
+        peer_user_id: int,
+        conv_id: int,
+    ) -> None:
+        self.my_user_id = int(my_user_id)
+        self.peer_user_id = int(peer_user_id)
+        self.conv_id = int(conv_id)
+        self.my_key_id = e2ee_key_id(e2ee_public_spki_b64(my_priv))
+        _root, send_ck, recv_ck = e2ee_derive_root_and_chains(
+            my_priv, peer_pub_b64, self.my_user_id, self.peer_user_id
+        )
+        self.send_ck = send_ck
+        self.send_n = 0
+        self.recv_ck = recv_ck
+        self.recv_n = 0
+        self.skipped: dict[int, bytes] = {}
+
+    def encrypt_envelope(
+        self, client_msg_id: str, text: str, reply_preview: dict | None = None, nonce: bytes | None = None
+    ) -> dict:
+        n = self.send_n
+        mk, next_ck = e2ee_kdf_step(self.send_ck)
+        aad = e2ee_build_aad(self.conv_id, self.my_user_id, n, client_msg_id)
+        inner = json.dumps({"text": text, "reply_preview": reply_preview}, ensure_ascii=False)
+        iv, ct = e2ee_encrypt(mk, inner, aad, nonce=nonce)
+        self.send_ck = next_ck
+        self.send_n = n + 1
+        return {
+            "e2ee": "v1",
+            "n": n,
+            "nonce": base64.b64encode(iv).decode("ascii"),
+            "ct": base64.b64encode(ct).decode("ascii"),
+            "sender_key_id": self.my_key_id,
+        }
+
+    def decrypt_envelope(self, sender_id: int, client_msg_id: str, envelope: dict) -> dict:
+        n = int(envelope["n"])
+        if n < self.recv_n:
+            mk = self.skipped.pop(n, None)
+            if mk is None:
+                raise ValueError("Skipped message key missing or already consumed")
+        else:
+            if n - self.recv_n > MAX_SKIPPED_KEYS:
+                raise ValueError("Too many skipped messages (>100); reset session required")
+            while self.recv_n < n:
+                smk, self.recv_ck = e2ee_kdf_step(self.recv_ck)
+                self.skipped[self.recv_n] = smk
+                self.recv_n += 1
+            mk, self.recv_ck = e2ee_kdf_step(self.recv_ck)
+            self.recv_n += 1
+
+        aad = e2ee_build_aad(self.conv_id, sender_id, n, client_msg_id)
+        iv = base64.b64decode(envelope["nonce"])
+        ct = base64.b64decode(envelope["ct"])
+        plain_json = e2ee_decrypt(mk, iv, ct, aad)
+        return json.loads(plain_json)
 
 
 def _configure_utf8_stdio() -> None:
@@ -137,6 +324,7 @@ def _receive_loop(
                         continue
                     if mtype == "ready":
                         u = msg.get("user") or {}
+                        crypto_state["user"] = u
                         if msg.get("token"):
                             crypto_state["token"] = msg["token"]
                         crypto_state["logged_in"].set()
@@ -148,18 +336,18 @@ def _receive_loop(
                         ack_state["event"].set()
                         continue
                     if mtype == "msg_new":
-        sender = msg.get("sender_username", "?")
-        cid = msg.get("conversation_id", "?")
-        text = msg.get("text", "")
-        print(f"[{ts_str}] [conv:{cid}] {sender}: {text}", flush=True)
-    elif mtype == "msg_ack":
-        print(f"[{ts_str}] [ack id={msg.get('id')} status={msg.get('status')}]", flush=True)
-    elif mtype == "receipt":
-        print(f"[{ts_str}] [receipt conv={msg.get('conversation_id')} {msg.get('status')} by user:{msg.get('user_id')}]", flush=True)
-    elif mtype == "presence":
-        st = "online" if msg.get("online") else "offline"
-        print(f"[{ts_str}] [presence user:{msg.get('user_id')} -> {st}]", flush=True)
-    elif mtype == "chat":
+                        if msg.get("e2ee") and isinstance(msg.get("envelope"), dict):
+                            dec_fn = crypto_state.get("decrypt_dm")
+                            if callable(dec_fn):
+                                try:
+                                    msg["text"] = f"🔒 {dec_fn(msg)}"
+                                except Exception as exc:
+                                    msg["text"] = f"🔒 <cannot decrypt: {exc}>"
+                            else:
+                                msg["text"] = "🔒 <encrypted>"
+                        _print_message(msg)
+                        continue
+                    if mtype == "chat":
                         if "encryption" in msg:
                             crypto_state["enc_on"] = bool(msg["encryption"])
                         if msg.get("enc") is True and crypto_state["aes_key"] is not None:
@@ -367,6 +555,45 @@ def run_client(host: str, port: int, corrupt_chunk: int | None = None, web_port:
             pass
 
         print("Commands: /dm <username> <text>, /groups, /read, /enc on|off, /sendfile <path>, /corrupt (Ctrl+C to quit):", flush=True)
+        # Phase B: auto-load/generate P-256 E2EE key and upload public key
+        e2ee_priv = None
+        e2ee_sessions: dict[tuple[int, int], DmRatchetSession] = {}
+        my_user = crypto_state.get("user") or {}
+        if my_user.get("id") and crypto_state.get("token"):
+            try:
+                e2ee_priv = e2ee_load_or_create_key(username, password)
+                pub_b64 = e2ee_public_spki_b64(e2ee_priv)
+                _api_req("/api/keys", method="PUT", payload={"public_key": pub_b64, "device_id": "tcp"})
+                print(f"[E2EE] Identity key ready (key_id={e2ee_key_id(pub_b64)})", flush=True)
+            except Exception as exc:
+                print(f"[E2EE] Key setup warning: {exc}", flush=True)
+
+        def _get_dm_session(conv_id: int, peer_id: int) -> DmRatchetSession:
+            key = (conv_id, peer_id)
+            if key in e2ee_sessions:
+                return e2ee_sessions[key]
+            assert e2ee_priv is not None
+            peer_key = _api_req(f"/api/keys/{peer_id}")
+            if not peer_key or not peer_key.get("public_key"):
+                raise RuntimeError("Peer has no E2EE public key")
+            sess = DmRatchetSession(
+                e2ee_priv, int(my_user["id"]), peer_key["public_key"], peer_id, conv_id
+            )
+            e2ee_sessions[key] = sess
+            return sess
+
+        def _decrypt_incoming_dm(msg: dict) -> str:
+            if e2ee_priv is None or not my_user.get("id"):
+                raise RuntimeError("No local E2EE key")
+            sender_id = int(msg["sender_id"])
+            if sender_id == int(my_user["id"]):
+                return "(sent from this account)"
+            sess = _get_dm_session(int(msg["conversation_id"]), sender_id)
+            parsed = sess.decrypt_envelope(sender_id, str(msg["client_msg_id"]), msg["envelope"])
+            return str(parsed.get("text", ""))
+
+        crypto_state["decrypt_dm"] = _decrypt_incoming_dm
+
         corrupt_next = False
         msg_seq = 0
         while not stop_event.is_set():
@@ -415,7 +642,23 @@ def run_client(host: str, port: int, corrupt_chunk: int | None = None, web_port:
                     dm = _api_req("/api/conversations/dm", method="POST", payload={"user_id": match["id"]})
                     msg_seq += 1
                     cmid = f"tcp-{os.getpid()}-{msg_seq}"
-                    wire = build("msg_send", conversation_id=int(dm["id"]), client_msg_id=cmid, text=dm_text, crc=crc32_of(dm_text))
+                    dm_id = int(dm["id"])
+                    if e2ee_priv is not None:
+                        try:
+                            sess = _get_dm_session(dm_id, int(match["id"]))
+                            env = sess.encrypt_envelope(cmid, dm_text)
+                            wire = build(
+                                "msg_send",
+                                conversation_id=dm_id,
+                                client_msg_id=cmid,
+                                envelope=env,
+                                crc=crc32_of(env["ct"]),
+                            )
+                        except Exception as e2ee_exc:
+                            print(f"[E2EE] Fallback/error: {e2ee_exc}", flush=True)
+                            wire = build("msg_send", conversation_id=dm_id, client_msg_id=cmid, text=dm_text, crc=crc32_of(dm_text))
+                    else:
+                        wire = build("msg_send", conversation_id=dm_id, client_msg_id=cmid, text=dm_text, crc=crc32_of(dm_text))
                     with send_lock:
                         sock.sendall(wire.encode("utf-8"))
                 except Exception as exc:

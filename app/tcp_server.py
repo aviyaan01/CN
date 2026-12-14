@@ -129,14 +129,14 @@ def handle(conn: socket.socket, addr: tuple[str, int]) -> None:
                 break
             received_any = True
 
-            is_sensitive = b'"password"' in data or b"/admin" in data
+            is_sensitive = b'"password"' in data or b"/admin" in data or b'"envelope"' in data
             log_event(
                 "recv",
                 detail=f"from={client.nickname}" if client else "handshake",
                 addr=addr_str,
                 nbytes=len(data),
                 raw=b"<redacted>" if is_sensitive else data,
-                text="<redacted auth>"
+                text="<redacted e2ee/auth>"
                 if is_sensitive
                 else data.decode("utf-8", errors="replace").rstrip("\r\n"),
             )
