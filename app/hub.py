@@ -657,6 +657,8 @@ class ChatHub:
                             "ts": int(time.time()),
                         },
                     )
+                elif name == "file_cancel":
+                    file_manager.cancel(client)
                 elif name == "typing":
                     with self._lock:
                         room = client.room
@@ -692,6 +694,16 @@ class ChatHub:
                 name=message_dict.get("name", ""),
                 size=message_dict.get("size"),
                 chunk_size=message_dict.get("chunk_size"),
+                conversation_id=message_dict.get("conversation_id"),
+                mime=message_dict.get("mime"),
+                kind=message_dict.get("kind", "file"),
+                duration=message_dict.get("duration"),
+                width=message_dict.get("width"),
+                height=message_dict.get("height"),
+                thumb=message_dict.get("thumb"),
+                caption=message_dict.get("caption", ""),
+                client_msg_id=message_dict.get("client_msg_id"),
+                reply_to=message_dict.get("reply_to"),
             )
             return
 
@@ -708,21 +720,29 @@ class ChatHub:
             result = file_manager.end(client, sha256_hex=message_dict.get("sha256"))
             if result is not None:
                 transfer_id, safe_name, file_size = result
-                with self._lock:
-                    room = client.room
-                self.broadcast(
-                    room,
-                    {
-                        "type": "chat",
-                        "from": "server",
-                        "room": room,
-                        "text": f"{client.nickname} shared file {safe_name} ({file_size} bytes)",
-                        "file_url": f"/files/{transfer_id}",
-                        "file_name": safe_name,
-                        "file_size": file_size,
-                        "ts": int(time.time()),
-                    },
-                )
+                meta = file_manager.get_completed_meta(transfer_id)
+                if (
+                    meta is not None
+                    and meta.get("conversation_id") is not None
+                    and client.user_id is not None
+                ):
+                    self._finalize_conv_file_message(client, meta)
+                else:
+                    with self._lock:
+                        room = client.room
+                    self.broadcast(
+                        room,
+                        {
+                            "type": "chat",
+                            "from": "server",
+                            "room": room,
+                            "text": f"{client.nickname} shared file {safe_name} ({file_size} bytes)",
+                            "file_url": f"/files/{transfer_id}",
+                            "file_name": safe_name,
+                            "file_size": file_size,
+                            "ts": int(time.time()),
+                        },
+                    )
             return
 
         self._send_safe(
@@ -1337,6 +1357,7 @@ class ChatHub:
             "client_msg_id": row["client_msg_id"],
             "kind": row.get("kind") or "text",
             "text": "This message was deleted" if is_del else row["text"],
+            "attachment": None if is_del else db._parse_attachment(row.get("attachment_json")),
             "deleted": is_del,
             "reply_to_id": r_id,
             "reply_preview": db.get_reply_preview(r_id, cid) if r_id else None,
@@ -1418,6 +1439,91 @@ class ChatHub:
                         "user_id": reader_id,
                     },
                 )
+
+    def _finalize_conv_file_message(self, client: Client, meta: dict[str, Any]) -> None:
+        """Create and deliver a normal kind='file' message with attachment metadata."""
+        if client.user_id is None:
+            return
+        uid = client.user_id
+        conv_id = int(meta["conversation_id"])
+        caption = str(meta.get("caption") or "").strip()
+        if caption:
+            allowed, caption = self._apply_word_filter(client, caption)
+            if not allowed:
+                caption = ""
+
+        attachment = {
+            "file_id": meta["file_id"],
+            "name": meta["name"],
+            "size": meta["size"],
+            "mime": meta["mime"],
+            "kind": meta["kind"],
+            "duration": meta.get("duration"),
+            "width": meta.get("width"),
+            "height": meta.get("height"),
+            "thumb": meta.get("thumb"),
+        }
+        client_msg_id = str(meta.get("client_msg_id") or f"file-{meta['file_id']}")
+        reply_to = meta.get("reply_to") if isinstance(meta.get("reply_to"), int) else None
+
+        try:
+            saved, is_dup = db.save_conv_message(
+                conv_id,
+                uid,
+                client_msg_id,
+                caption,
+                kind="file",
+                reply_to_id=reply_to,
+                attachment=attachment,
+            )
+        except ValueError as exc:
+            self._send_safe(client, {"type": "error", "text": str(exc)})
+            return
+
+        db.link_file_to_message(meta["file_id"], int(saved["id"]))
+        member_ids = db.get_conversation_member_ids(conv_id)
+        sender_rr = db.get_user_settings(uid)["read_receipts"]
+
+        if is_dup:
+            tick = db.get_message_tick_status(int(saved["id"]), uid, member_ids, allow_read_ticks=sender_rr)
+            self._send_safe(
+                client,
+                {
+                    "type": "msg_ack",
+                    "client_msg_id": client_msg_id,
+                    "id": int(saved["id"]),
+                    "ts": int(saved["ts"]),
+                    "status": tick,
+                    "attachment": attachment,
+                },
+            )
+            return
+
+        payload = self._format_msg_new(saved)
+        conv_row = db._run_query("SELECT type FROM conversations WHERE id = ?", (conv_id,), fetch="one")
+        conv_type = conv_row["type"] if conv_row else "group"
+        for m_uid in member_ids:
+            if m_uid != uid and conv_type == "dm" and db.is_blocked(m_uid, uid):
+                continue
+            out_p = payload
+            if m_uid != uid and db.is_blocked(m_uid, uid):
+                out_p = {**payload, "blocked_sender": True}
+            delivered = self.send_to_user(m_uid, out_p)
+            if m_uid != uid and delivered:
+                db.mark_message_delivered(int(saved["id"]), m_uid)
+
+        tick = db.get_message_tick_status(int(saved["id"]), uid, member_ids, allow_read_ticks=sender_rr)
+        self.send_to_user(
+            uid,
+            {
+                "type": "msg_ack",
+                "client_msg_id": client_msg_id,
+                "id": int(saved["id"]),
+                "ts": int(saved["ts"]),
+                "status": tick,
+                "attachment": attachment,
+            },
+        )
 
     def _handle_msg_send(self, client: Client, msg: dict[str, Any]) -> None:
         """Handle conversation-based msg_send with idempotency, receipts, and security checks."""
@@ -1635,15 +1741,17 @@ class ChatHub:
             self._send_safe(client, {"type": "error", "text": "Server is currently in global read-only mode."})
             return
 
-        conv_info = db.get_conversation_for_user(conv_id, uid)
-        if conv_info and conv_info["type"] == "group":
-            if conv_info.get("announce_only") and conv_info.get("my_role") != "admin" and not client.is_admin:
-                self._send_safe(client, {"type": "error", "text": "Only group admins can send messages in this group."})
-                return
-            rmeta = db.get_room_meta(conv_info.get("name", ""))
-            if rmeta and rmeta["read_only"] and not client.is_admin:
-                self._send_safe(client, {"type": "error", "text": f"Group '{conv_info['name']}' is read-only."})
-                return
+        orig_row = db.get_message_by_id(msg_id)
+        if orig_row is not None:
+            conv_info = db.get_conversation_for_user(int(orig_row["conversation_id"]), client.user_id)
+            if conv_info and conv_info["type"] == "group":
+                if conv_info.get("announce_only") and conv_info.get("my_role") != "admin" and not client.is_admin:
+                    self._send_safe(client, {"type": "error", "text": "Only group admins can send messages in this group."})
+                    return
+                rmeta = db.get_room_meta(conv_info.get("name", ""))
+                if rmeta and rmeta["read_only"] and not client.is_admin:
+                    self._send_safe(client, {"type": "error", "text": f"Group '{conv_info['name']}' is read-only."})
+                    return
 
         allowed, text = self._apply_word_filter(client, text)
         if not allowed:

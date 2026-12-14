@@ -44,7 +44,13 @@ from app.config import (
 from app.crypto import load_or_create_server_key
 from app.db import check_db, init_db
 from app.events import get_app_logs, get_events, log_app, subscribe, unsubscribe
-from app.filetransfer import file_manager
+from app.filetransfer import (
+    INLINE_SAFE_MIMES,
+    cleanup_stale_parts,
+    create_signed_file_token,
+    file_manager,
+    verify_signed_file_token,
+)
 from app.hub import DEFAULT_ROOM, Client, hub
 from app.protocol import ProtocolError, build, parse
 from app.tcp_server import start_server
@@ -342,6 +348,7 @@ async def lifespan(app: FastAPI):
     """Initialize SQLite, RSA keys, heartbeat, and optional TCP server on boot."""
     init_db()
     load_or_create_server_key()
+    cleanup_stale_parts(3600)
     hub.start_heartbeat()
     if ENABLE_TCP_SERVER:
         tcp_thread = threading.Thread(target=start_server, daemon=True, name="tcp-server")
@@ -365,10 +372,12 @@ async def add_security_headers(request: Request, call_next):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     connect_src = " ".join(["'self'", "ws:", "wss:", *FRONTEND_ORIGINS])
+    media_src = " ".join(["'self'", "blob:", *FRONTEND_ORIGINS])
+    img_src = " ".join(["'self'", "data:", "blob:", *FRONTEND_ORIGINS])
     response.headers.setdefault(
         "Content-Security-Policy",
         f"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-        f"font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src {connect_src};",
+        f"font-src 'self' https://fonts.gstatic.com; img-src {img_src}; media-src {media_src}; connect-src {connect_src};",
     )
     return response
 
@@ -811,6 +820,22 @@ def conversations_messages(
     if not db.is_conversation_member(conv_id, ctx["user"]["id"]):
         raise HTTPException(status_code=404, detail="Conversation not found")
     return db.get_conversation_messages(conv_id, ctx["user"]["id"], before_id=before_id, limit=limit)
+
+
+@app.get("/api/conversations/{conv_id}/media")
+def conversations_media(
+    conv_id: int,
+    kind: str = Query(default=""),
+    before_id: int | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
+    ctx: dict[str, Any] = Depends(require_user),
+) -> list[dict[str, Any]]:
+    """Return shared media, files, or links in a conversation (membership checked)."""
+    if not db.is_conversation_member(conv_id, ctx["user"]["id"]):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return db.get_conversation_media(
+        conv_id, ctx["user"]["id"], kind=kind, before_id=before_id, limit=limit
+    )
 
 
 @app.post("/api/conversations/{conv_id}/read")
@@ -1272,6 +1297,140 @@ def layer_info(request: Request) -> dict[str, Any]:
         "ttl_note": "IPv4 packet with TTL (hop limit)",
         "link_note": "MAC addresses are not visible to the app; see arp -a and Wireshark",
     }
+
+
+@app.get("/api/limits")
+def get_public_limits() -> dict[str, Any]:
+    """Return runtime upload and message limits for client-side pre-validation."""
+    settings = db.get_runtime_settings()
+    return {
+        "max_file_size_mb": int(settings.get("max_file_size_mb", 10)),
+        "max_message_length": int(settings.get("max_message_length", 500)),
+        "chunk_size": 8192,
+    }
+
+
+@app.post("/api/files/{file_id}/url")
+def create_file_signed_url(
+    file_id: str,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Issue a short-lived (60s) signed URL so <img>/<video>/<audio> can fetch protected files."""
+    if not file_id or not file_id.isalnum():
+        raise HTTPException(status_code=404, detail="File not found")
+    row = db.get_file_record(file_id)
+    if row is None or row.get("deleted_at") is not None:
+        raise HTTPException(status_code=404, detail="File not found")
+    uid = int(ctx["user"]["id"])
+    conv_id = row.get("conversation_id")
+    if conv_id is not None and not db.is_conversation_member(int(conv_id), uid):
+        raise HTTPException(status_code=404, detail="File not found")
+    token, exp = create_signed_file_token(file_id, uid)
+    return {"url": f"/api/files/{file_id}?t={token}", "expires_at": exp}
+
+
+def _parse_range_header(range_header: str, file_size: int) -> tuple[int, int] | None:
+    """Parse a single HTTP byte range 'bytes=start-end'. Returns None if invalid."""
+    if not range_header or not range_header.lower().startswith("bytes="):
+        return None
+    spec = range_header[6:].strip().split(",")[0].strip()
+    if "-" not in spec:
+        return None
+    start_s, end_s = spec.split("-", 1)
+    try:
+        if start_s == "":
+            # Suffix range: bytes=-N
+            suffix = int(end_s)
+            if suffix <= 0:
+                return None
+            start = max(0, file_size - suffix)
+            end = file_size - 1
+        else:
+            start = int(start_s)
+            end = int(end_s) if end_s else file_size - 1
+    except ValueError:
+        return None
+    if start < 0 or end < start or start >= file_size:
+        return None
+    end = min(end, file_size - 1)
+    return start, end
+
+
+@app.get("/api/files/{file_id}")
+def download_protected_file(
+    file_id: str,
+    request: Request,
+    t: str | None = Query(default=None),
+    download: int = Query(default=0),
+    authorization: str | None = Header(default=None),
+) -> Response:
+    """Serve a conversation attachment with auth, membership check, safe MIME, and HTTP Range."""
+    uid: int | None = None
+    bearer = _extract_bearer(authorization)
+    if bearer:
+        sess = db.get_session_by_token(bearer)
+        if sess is not None:
+            uid = int(sess["user"]["id"])
+    elif t:
+        uid = verify_signed_file_token(file_id, t)
+
+    if uid is None:
+        raise HTTPException(status_code=401, detail="Authentication required")
+
+    if not file_id or not file_id.isalnum():
+        raise HTTPException(status_code=404, detail="File not found")
+
+    row = db.get_file_record(file_id)
+    if row is None or row.get("deleted_at") is not None:
+        raise HTTPException(status_code=404, detail="File not found")
+
+    conv_id = row.get("conversation_id")
+    if conv_id is not None and not db.is_conversation_member(int(conv_id), uid):
+        raise HTTPException(status_code=404, detail="File not found")
+
+    resolved = file_manager.resolve_file(file_id)
+    if resolved is None:
+        raise HTTPException(status_code=404, detail="File not found")
+
+    path, safe_name = resolved
+    mime = str(row.get("mime") or "application/octet-stream")
+    is_inline = (mime in INLINE_SAFE_MIMES) and not bool(download)
+    disposition = "inline" if is_inline else "attachment"
+    safe_hdr_name = safe_name.replace('"', "_")
+    file_size = path.stat().st_size
+
+    base_headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": f'{disposition}; filename="{safe_hdr_name}"',
+        "Cache-Control": "private, max-age=60",
+    }
+
+    range_header = request.headers.get("range")
+    if range_header and file_size > 0:
+        parsed = _parse_range_header(range_header, file_size)
+        if parsed is None:
+            return Response(
+                status_code=416,
+                headers={"Content-Range": f"bytes */{file_size}", "X-Content-Type-Options": "nosniff"},
+            )
+        start, end = parsed
+        length = end - start + 1
+        with open(path, "rb") as fh:
+            fh.seek(start)
+            data = fh.read(length)
+        headers = {
+            **base_headers,
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Content-Length": str(len(data)),
+        }
+        return Response(content=data, status_code=206, media_type=mime, headers=headers)
+
+    return FileResponse(
+        path=str(path),
+        media_type=mime,
+        headers=base_headers,
+    )
 
 
 @app.get("/files/{file_id}")
