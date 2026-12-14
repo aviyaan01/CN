@@ -3145,11 +3145,13 @@ def delete_message_for_everyone(
             "UPDATE files SET deleted_at = ? WHERE message_id = ?",
             (now, message_id),
         )
-        uploads_root = (Path(__file__).resolve().parent.parent / "uploads").resolve()
+        from app import filetransfer as _ft
+
+        uploads_root = _ft.UPLOADS_DIR.resolve()
         for frow in linked_files:
             try:
                 p = Path(str(frow["path"])).resolve()
-                if uploads_root in p.parents and p.is_file():
+                if (p.parent == uploads_root or uploads_root in p.parents) and p.is_file():
                     p.unlink(missing_ok=True)
             except OSError:
                 pass

@@ -1368,9 +1368,10 @@ def download_protected_file(
     uid: int | None = None
     bearer = _extract_bearer(authorization)
     if bearer:
-        sess = db.get_session_by_token(bearer)
-        if sess is not None:
-            uid = int(sess["user"]["id"])
+        res = db.get_session_by_token(bearer)
+        if res is not None:
+            _sess, user = res
+            uid = int(user["id"])
     elif t:
         uid = verify_signed_file_token(file_id, t)
 
