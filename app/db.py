@@ -33,6 +33,7 @@ from app.config import (
     MAX_MESSAGE_LENGTH,
     RATE_BURST,
     RATE_LIMIT_PER_SEC,
+    REQUIRE_E2EE_FOR_DM,
 )
 
 _db_lock = threading.Lock()
@@ -222,7 +223,7 @@ def init_db() -> None:
                 sender_id BIGINT NOT NULL,
                 client_msg_id TEXT NOT NULL,
                 kind TEXT NOT NULL DEFAULT 'text',
-                text TEXT NOT NULL,
+                text TEXT,
                 reply_to_id BIGINT,
                 ts BIGINT NOT NULL,
                 edited_at BIGINT,
@@ -309,7 +310,7 @@ def init_db() -> None:
                 sender_id INTEGER NOT NULL,
                 client_msg_id TEXT NOT NULL,
                 kind TEXT NOT NULL DEFAULT 'text',
-                text TEXT NOT NULL,
+                text TEXT,
                 reply_to_id INTEGER,
                 ts INTEGER NOT NULL,
                 edited_at INTEGER,
@@ -565,6 +566,34 @@ def init_db() -> None:
     _ensure_column("files", "created_at", int_type)
     _ensure_column("files", "deleted_at", int_type)
     _ensure_column("messages", "attachment_json", "TEXT")
+    # Phase B: E2EE user keys, message envelope columns, and report evidence
+    _run_query(
+        f"""
+        CREATE TABLE IF NOT EXISTS user_keys (
+            id {pk_type},
+            user_id {int_type} NOT NULL,
+            device_id TEXT NOT NULL DEFAULT 'primary',
+            public_key TEXT NOT NULL,
+            key_id TEXT NOT NULL,
+            created_at {int_type} NOT NULL,
+            revoked_at {int_type},
+            backup_blob TEXT,
+            backup_salt TEXT,
+            backup_iterations INTEGER
+        )
+        """
+    )
+    _run_query("CREATE INDEX IF NOT EXISTS idx_user_keys_uid ON user_keys (user_id, revoked_at)")
+    _ensure_column("messages", "e2ee", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column("messages", "envelope", "TEXT")
+    _ensure_column("messages", "key_id", "TEXT")
+    _ensure_column("reports", "is_e2ee", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column("reports", "evidence", "TEXT")
+    if _use_postgres():
+        try:
+            _run_query("ALTER TABLE messages ALTER COLUMN text DROP NOT NULL")
+        except Exception:
+            pass
     _run_query("CREATE INDEX IF NOT EXISTS idx_files_conv ON files (conversation_id, created_at DESC)")
     _run_query("CREATE INDEX IF NOT EXISTS idx_files_msg ON files (message_id)")
     invalidate_settings_cache()
@@ -970,7 +999,7 @@ def list_messages(
     items = _run_query(
         f"""
         SELECT m.id, m.ts, COALESCE(c.name, 'dm') AS room, COALESCE(u.username, 'system') AS sender,
-               m.text, (CASE WHEN m.deleted_at IS NOT NULL THEN 1 ELSE 0 END) AS deleted,
+               m.text, m.e2ee, (CASE WHEN m.deleted_at IS NOT NULL THEN 1 ELSE 0 END) AS deleted,
                m.deleted_by, m.deleted_at
         FROM messages m
         LEFT JOIN conversations c ON c.id = m.conversation_id
@@ -984,14 +1013,20 @@ def list_messages(
     )
     for it in items:
         it["deleted"] = bool(it["deleted"])
+        it["e2ee"] = bool(it.get("e2ee"))
+        if it["e2ee"]:
+            # Never expose ciphertext as text in admin views
+            it["text"] = "Encrypted, content not available"
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
-def create_report(message_id: int, reporter: str, reason: str) -> dict[str, Any]:
+def create_report(
+    message_id: int, reporter: str, reason: str, evidence: str | None = None
+) -> dict[str, Any]:
     """Create a message report enforcing duplicate and 5/hour rate limits."""
     msg = _run_query(
         """
-        SELECT m.id, COALESCE(u.username, 'system') AS sender, m.text
+        SELECT m.id, COALESCE(u.username, 'system') AS sender, m.text, m.e2ee
         FROM messages m
         LEFT JOIN users u ON u.id = m.sender_id
         WHERE m.id = ?
@@ -1021,14 +1056,20 @@ def create_report(message_id: int, reporter: str, reason: str) -> dict[str, Any]
 
     now = int(time.time())
     clean_reason = (reason or "other").strip()[:200]
+    is_e2ee = 1 if bool(msg.get("e2ee")) else 0
+    clean_evidence = str(evidence).strip()[:2000] if evidence else None
+    if is_e2ee:
+        snapshot = clean_evidence or "Encrypted message (no evidence attached)"
+    else:
+        snapshot = str(msg.get("text") or "")[:500]
     if _use_postgres():
         row = _run_query(
             """
-            INSERT INTO reports (ts, message_id, reported_nick, message_text_snapshot, reporter, reason, status)
-            VALUES (?, ?, ?, ?, ?, ?, 'open')
+            INSERT INTO reports (ts, message_id, reported_nick, message_text_snapshot, reporter, reason, status, is_e2ee, evidence)
+            VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)
             RETURNING id
             """,
-            (now, message_id, msg["sender"], msg["text"][:500], reporter, clean_reason),
+            (now, message_id, msg["sender"], snapshot[:500], reporter, clean_reason, is_e2ee, clean_evidence),
             fetch="one",
         )
         rid = int(row["id"])
@@ -1036,10 +1077,10 @@ def create_report(message_id: int, reporter: str, reason: str) -> dict[str, Any]
         rid = int(
             _run_query(
                 """
-                INSERT INTO reports (ts, message_id, reported_nick, message_text_snapshot, reporter, reason, status)
-                VALUES (?, ?, ?, ?, ?, ?, 'open')
+                INSERT INTO reports (ts, message_id, reported_nick, message_text_snapshot, reporter, reason, status, is_e2ee, evidence)
+                VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)
                 """,
-                (now, message_id, msg["sender"], msg["text"][:500], reporter, clean_reason),
+                (now, message_id, msg["sender"], snapshot[:500], reporter, clean_reason, is_e2ee, clean_evidence),
                 fetch="lastrowid",
             )
             or 0
@@ -1049,19 +1090,21 @@ def create_report(message_id: int, reporter: str, reason: str) -> dict[str, Any]
         "ts": now,
         "message_id": message_id,
         "reported_nick": msg["sender"],
-        "message_text_snapshot": msg["text"][:500],
+        "message_text_snapshot": snapshot[:500],
         "reporter": reporter,
         "reason": clean_reason,
         "status": "open",
+        "is_e2ee": bool(is_e2ee),
+        "evidence": clean_evidence,
     }
 
 
 def list_reports(status: str = "") -> list[dict[str, Any]]:
     """Return reports filtered optionally by status ('open', 'resolved', 'dismissed')."""
     if status.strip():
-        return _run_query(
+        rows = _run_query(
             """
-            SELECT id, ts, message_id, reported_nick, message_text_snapshot, reporter, reason, status, resolved_by, resolved_at
+            SELECT id, ts, message_id, reported_nick, message_text_snapshot, reporter, reason, status, resolved_by, resolved_at, is_e2ee, evidence
             FROM reports
             WHERE status = ?
             ORDER BY id DESC
@@ -1069,14 +1112,18 @@ def list_reports(status: str = "") -> list[dict[str, Any]]:
             (status.strip(),),
             fetch="all",
         )
-    return _run_query(
-        """
-        SELECT id, ts, message_id, reported_nick, message_text_snapshot, reporter, reason, status, resolved_by, resolved_at
-        FROM reports
-        ORDER BY id DESC
-        """,
-        fetch="all",
-    )
+    else:
+        rows = _run_query(
+            """
+            SELECT id, ts, message_id, reported_nick, message_text_snapshot, reporter, reason, status, resolved_by, resolved_at, is_e2ee, evidence
+            FROM reports
+            ORDER BY id DESC
+            """,
+            fetch="all",
+        )
+    for r in rows:
+        r["is_e2ee"] = bool(r.get("is_e2ee"))
+    return rows
 
 
 def update_report_status(report_id: int, status: str, resolved_by: str) -> dict[str, Any] | None:
@@ -1249,6 +1296,7 @@ _SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
     "maintenance_mode": {"type": "bool", "default": False},
     "global_read_only": {"type": "bool", "default": False},
     "require_encryption": {"type": "bool", "default": False},
+    "require_e2ee_for_dm": {"type": "bool", "default": REQUIRE_E2EE_FOR_DM},
     "welcome_message": {"type": "str", "max": 200, "default": ""},
     "heartbeat_timeout": {"type": "int", "min": 10, "max": 120, "default": HEARTBEAT_TIMEOUT},
     "auto_join_lobby": {"type": "bool", "default": True},
@@ -2356,11 +2404,14 @@ def save_conv_message(
     conversation_id: int,
     sender_id: int,
     client_msg_id: str,
-    text: str,
+    text: str | None,
     kind: str = "text",
     reply_to_id: int | None = None,
     ts: int | None = None,
     attachment: dict[str, Any] | None = None,
+    e2ee: bool = False,
+    envelope: dict[str, Any] | None = None,
+    key_id: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Save message idempotently by (sender_id, client_msg_id). Returns (msg_dict, is_duplicate)."""
     existing = _run_query(
@@ -2388,13 +2439,31 @@ def save_conv_message(
 
     now = int(ts if ts is not None else time.time())
     att_json = json.dumps(attachment, ensure_ascii=False) if attachment is not None else None
+    env_json = json.dumps(envelope, ensure_ascii=False) if envelope is not None else None
+    stored_text = None if e2ee else (text if text is not None else "")
+    e2ee_flag = 1 if e2ee else 0
     if _use_postgres():
         r = _run_query(
             """
-            INSERT INTO messages (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts, attachment_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+            INSERT INTO messages (
+                conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts,
+                attachment_json, e2ee, envelope, key_id
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
             """,
-            (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, now, att_json),
+            (
+                conversation_id,
+                sender_id,
+                client_msg_id,
+                kind,
+                stored_text,
+                reply_to_id,
+                now,
+                att_json,
+                e2ee_flag,
+                env_json,
+                key_id,
+            ),
             fetch="one",
         )
         mid = int(r["id"])
@@ -2402,10 +2471,25 @@ def save_conv_message(
         mid = int(
             _run_query(
                 """
-                INSERT INTO messages (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts, attachment_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO messages (
+                    conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts,
+                    attachment_json, e2ee, envelope, key_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, now, att_json),
+                (
+                    conversation_id,
+                    sender_id,
+                    client_msg_id,
+                    kind,
+                    stored_text,
+                    reply_to_id,
+                    now,
+                    att_json,
+                    e2ee_flag,
+                    env_json,
+                    key_id,
+                ),
                 fetch="lastrowid",
             )
             or 0
@@ -2606,7 +2690,10 @@ def list_user_conversations(user_id: int, online_user_ids: set[int] | None = Non
                 allow_read = bool(my_settings["read_receipts"])
                 tick = get_message_tick_status(int(lm["id"]), user_id, member_ids, allow_read_ticks=allow_read)
             att = _parse_attachment(lm.get("attachment_json")) if lm["deleted_at"] is None else None
-            preview_text = "This message was deleted" if lm["deleted_at"] is not None else lm["text"]
+            is_e2ee_msg = bool(lm.get("e2ee"))
+            preview_text = "This message was deleted" if lm["deleted_at"] is not None else (
+                "🔒" if is_e2ee_msg else (lm["text"] or "")
+            )
             if lm["deleted_at"] is None and lm["kind"] == "file" and att:
                 kind_lbl = {
                     "image": "📷 Photo",
@@ -2621,6 +2708,8 @@ def list_user_conversations(user_id: int, online_user_ids: set[int] | None = Non
                 "sender_username": lm["sender_username"] or "system",
                 "text": preview_text,
                 "kind": lm["kind"],
+                "e2ee": is_e2ee_msg,
+                "envelope": None if lm["deleted_at"] is not None else _parse_attachment(lm.get("envelope")),
                 "attachment": att,
                 "ts": int(lm["ts"]),
                 "tick": tick,
@@ -2664,10 +2753,15 @@ def list_user_conversations(user_id: int, online_user_ids: set[int] | None = Non
                         "is_blocked_by_me": is_blocked(user_id, ou["id"]),
                     }
 
+        dm_e2ee = False
+        if r["type"] == "dm" and other_user is not None:
+            dm_e2ee = bool(get_active_user_key(user_id) and get_active_user_key(other_user["id"]))
+
         out.append(
             {
                 "id": cid,
                 "type": r["type"],
+                "e2ee": dm_e2ee,
                 "name": r["name"],
                 "description": r["description"],
                 "avatar_color": int(r["avatar_color"]),
@@ -2730,6 +2824,7 @@ def get_conversation_messages(
         is_del = r["deleted_at"] is not None
         uname = r["sender_username"] or "system"
         dname = r["sender_display_name"] or uname
+        is_e2ee_row = bool(r.get("e2ee"))
         out.append(
             {
                 "id": mid,
@@ -2742,7 +2837,10 @@ def get_conversation_messages(
                 "sender_avatar_data": r["sender_avatar_data"],
                 "client_msg_id": r["client_msg_id"],
                 "kind": r["kind"],
-                "text": "This message was deleted" if is_del else r["text"],
+                "e2ee": is_e2ee_row,
+                "envelope": None if (is_del or not is_e2ee_row) else _parse_attachment(r.get("envelope")),
+                "key_id": r.get("key_id"),
+                "text": "This message was deleted" if is_del else (None if is_e2ee_row else (r["text"] or "")),
                 "attachment": None if is_del else _parse_attachment(r.get("attachment_json")),
                 "deleted": is_del,
                 "blocked_sender": sid in blocked_ids,
@@ -3064,10 +3162,12 @@ def get_reply_preview(reply_to_id: int | None, conversation_id: int) -> dict[str
 def edit_conv_message(
     message_id: int,
     user_id: int,
-    new_text: str,
+    new_text: str | None,
     window_minutes: int,
+    new_envelope: dict[str, Any] | None = None,
+    new_key_id: str | None = None,
 ) -> dict[str, Any]:
-    """Edit a text message within edit_window_minutes and archive old_text in message_edits."""
+    """Edit a text or E2EE message within edit_window_minutes."""
     row = get_message_by_id(message_id)
     if row is None:
         raise ValueError("Message not found.")
@@ -3080,18 +3180,36 @@ def edit_conv_message(
     now = int(time.time())
     if now - int(row["ts"]) > window_minutes * 60:
         raise ValueError("Edit time is over.")
+    is_e2ee = bool(row.get("e2ee"))
+    if is_e2ee:
+        if new_envelope is None:
+            raise ValueError("Encrypted messages require an encrypted envelope to edit.")
+        env_json = json.dumps(new_envelope, ensure_ascii=False)
+        _run_query(
+            "UPDATE messages SET text = NULL, envelope = ?, key_id = ?, edited_at = ? WHERE id = ?",
+            (env_json, new_key_id or row.get("key_id"), now, message_id),
+        )
+        return {
+            "id": int(row["id"]),
+            "conversation_id": int(row["conversation_id"]),
+            "e2ee": True,
+            "envelope": new_envelope,
+            "text": None,
+            "edited_at": now,
+        }
     _run_query(
         "INSERT INTO message_edits (message_id, old_text, edited_at) VALUES (?, ?, ?)",
-        (message_id, row["text"], now),
+        (message_id, row["text"] or "", now),
     )
     _run_query(
         "UPDATE messages SET text = ?, edited_at = ? WHERE id = ?",
-        (new_text, now, message_id),
+        (new_text or "", now, message_id),
     )
     return {
         "id": int(row["id"]),
         "conversation_id": int(row["conversation_id"]),
-        "text": new_text,
+        "e2ee": False,
+        "text": new_text or "",
         "edited_at": now,
     }
 
@@ -3765,3 +3883,169 @@ def admin_delete_user_account(user_id: int) -> dict[str, Any] | None:
     )
     delete_all_sessions(user_id)
     return {"id": user_id, "username": old_username}
+
+
+# --- E2EE User Keys & Encrypted Backup (Phase B) ---
+
+
+def compute_key_id(public_key_b64: str) -> str:
+    """Return the first 16 hex chars of SHA-256 of the raw SPKI public key bytes."""
+    import base64
+
+    try:
+        raw = base64.b64decode(public_key_b64.strip(), validate=True)
+    except Exception:
+        raw = public_key_b64.strip().encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def upsert_user_key(
+    user_id: int,
+    public_key: str,
+    device_id: str = "primary",
+    backup_blob: str | None = None,
+    backup_salt: str | None = None,
+    backup_iterations: int | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Upload or replace a user's active E2EE public key and optional encrypted backup.
+
+    Returns (key_record, key_changed_bool). When replacing a different public key,
+    all previous active keys for user_id are marked revoked_at = now.
+    """
+    clean_pub = str(public_key or "").strip()
+    if not clean_pub or len(clean_pub) > 2048:
+        raise ValueError("Invalid public_key.")
+    clean_dev = str(device_id or "primary").strip()[:64] or "primary"
+    key_id = compute_key_id(clean_pub)
+    now = int(time.time())
+
+    prev = _run_query(
+        "SELECT id, key_id, public_key FROM user_keys WHERE user_id = ? AND revoked_at IS NULL ORDER BY id DESC LIMIT 1",
+        (user_id,),
+        fetch="one",
+    )
+    key_changed = False
+    if prev is not None and prev["key_id"] == key_id and prev["public_key"] == clean_pub:
+        # Same key: only update backup fields if provided
+        if backup_blob is not None:
+            _run_query(
+                """
+                UPDATE user_keys
+                SET backup_blob = ?, backup_salt = ?, backup_iterations = ?
+                WHERE id = ?
+                """,
+                (backup_blob, backup_salt, backup_iterations, int(prev["id"])),
+            )
+    else:
+        if prev is not None:
+            key_changed = True
+            _run_query(
+                "UPDATE user_keys SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                (now, user_id),
+            )
+        _run_query(
+            """
+            INSERT INTO user_keys (
+                user_id, device_id, public_key, key_id, created_at, revoked_at,
+                backup_blob, backup_salt, backup_iterations
+            )
+            VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)
+            """,
+            (
+                user_id,
+                clean_dev,
+                clean_pub,
+                key_id,
+                now,
+                backup_blob,
+                backup_salt,
+                backup_iterations,
+            ),
+        )
+
+    rec = get_active_user_key(user_id)
+    assert rec is not None
+    return rec, key_changed
+
+
+def get_active_user_key(user_id: int) -> dict[str, Any] | None:
+    """Return the active (non-revoked) public key for user_id, or None."""
+    row = _run_query(
+        """
+        SELECT user_id, device_id, public_key, key_id, created_at
+        FROM user_keys
+        WHERE user_id = ? AND revoked_at IS NULL
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (user_id,),
+        fetch="one",
+    )
+    if row is None:
+        return None
+    return {
+        "user_id": int(row["user_id"]),
+        "device_id": row["device_id"],
+        "public_key": row["public_key"],
+        "key_id": row["key_id"],
+        "created_at": int(row["created_at"]),
+    }
+
+
+def get_user_key_backup(user_id: int) -> dict[str, Any] | None:
+    """Return the active key + encrypted backup metadata for the owner only."""
+    row = _run_query(
+        """
+        SELECT user_id, device_id, public_key, key_id, created_at,
+               backup_blob, backup_salt, backup_iterations
+        FROM user_keys
+        WHERE user_id = ? AND revoked_at IS NULL
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (user_id,),
+        fetch="one",
+    )
+    if row is None:
+        return None
+    return {
+        "user_id": int(row["user_id"]),
+        "device_id": row["device_id"],
+        "public_key": row["public_key"],
+        "key_id": row["key_id"],
+        "created_at": int(row["created_at"]),
+        "has_backup": bool(row.get("backup_blob")),
+        "backup_blob": row.get("backup_blob"),
+        "backup_salt": row.get("backup_salt"),
+        "backup_iterations": int(row["backup_iterations"]) if row.get("backup_iterations") else None,
+    }
+
+
+def delete_user_key_backup(user_id: int) -> bool:
+    """Remove the encrypted backup blob from the user's active key."""
+    cnt = _run_query(
+        """
+        UPDATE user_keys
+        SET backup_blob = NULL, backup_salt = NULL, backup_iterations = NULL
+        WHERE user_id = ? AND revoked_at IS NULL
+        """,
+        (user_id,),
+        fetch="rowcount",
+    )
+    return bool(cnt and cnt > 0)
+
+
+def get_user_dm_conversations(user_id: int) -> list[tuple[int, int]]:
+    """Return [(conversation_id, peer_user_id), ...] for all DMs involving user_id."""
+    rows = _run_query(
+        """
+        SELECT c.id AS conv_id, cm2.user_id AS peer_id
+        FROM conversations c
+        JOIN conversation_members cm1 ON cm1.conversation_id = c.id AND cm1.user_id = ?
+        JOIN conversation_members cm2 ON cm2.conversation_id = c.id AND cm2.user_id != ?
+        WHERE c.type = 'dm'
+        """,
+        (user_id, user_id),
+        fetch="all",
+    )
+    return [(int(r["conv_id"]), int(r["peer_id"])) for r in rows]

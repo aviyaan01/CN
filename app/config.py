@@ -59,6 +59,7 @@ RATE_LIMIT_PER_SEC: int = _get_int("RATE_LIMIT_PER_SEC", 5)
 RATE_BURST: int = _get_int("RATE_BURST", 10)
 FILE_CHUNK_SIZE: int = _get_int("FILE_CHUNK_SIZE", 8192)
 FILE_URL_TTL_SECONDS: int = _get_int("FILE_URL_TTL_SECONDS", 60)
+REQUIRE_E2EE_FOR_DM: bool = _get_bool("REQUIRE_E2EE_FOR_DM", True)
 
 # SQLite database path, optional Postgres DATABASE_URL, and RSA key directory
 DB_PATH: str = os.getenv("DB_PATH", "netchat.db")
