@@ -1007,11 +1007,21 @@ async function loadReports() {
       el("strong", "", `#${r.id} · ${r.reported_nick} (${r.reason})`),
       el("span", `badge ${r.status === "open" ? "badge-danger" : "badge-success"}`, r.status.toUpperCase())
     );
+    if (r.is_e2ee) {
+      hdr.appendChild(el("span", "badge badge-primary", "🔒 E2EE"));
+    }
     const snap = el("p", "", r.message_text_snapshot);
     snap.style.cssText = "margin:6px 0;padding:8px;border-radius:8px;background:var(--surface-2);";
+    if (r.is_e2ee) {
+      const eNote = el("div", "muted", "🔒 Encrypted message — message content is only available because the reporter shared it.");
+      eNote.style.cssText = "font-size:11px;margin-bottom:4px;";
+      card.append(hdr, eNote, snap);
+    } else {
+      card.append(hdr, snap);
+    }
     const meta = el("div", "muted", `Reported by ${r.reporter} at ${fmtTime(r.ts)}`);
     meta.style.fontSize = "var(--fs-xs)";
-    card.append(hdr, snap, meta);
+    card.append(meta);
 
     if (r.status === "open") {
       const acts = el("div", "row-actions");

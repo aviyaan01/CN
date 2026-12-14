@@ -308,3 +308,34 @@ Open `/admin` to access the role-based administration and moderation console (pr
 - `docs/screenshots/auth-and-shell.png` — Auth card & 3-pane WhatsApp-style chat shell
 - `docs/screenshots/ticks-and-actions.png` — Delivery ticks, replies, reactions & edit/delete dialog
 - `docs/screenshots/qr-and-groups.png` — Invite QR modal, scanner & 3-step Create Group wizard
+
+
+---
+
+## End-to-End Encryption for Direct Messages (Phase B — Layer 2)
+
+NetChat uses **two layers of encryption**:
+1. **Layer 1 (Transport):** WSS/TLS in the browser, and RSA-OAEP + AES-256-GCM on raw TCP sockets. This protects packets in transit, but the server decrypts Layer 1.
+2. **Layer 2 (DM E2EE):** Direct messages are encrypted on the sender's device and decrypted only on the receiver's device. The server and database **only ever store ciphertext** (`messages.text` is `NULL`, `messages.envelope` holds the JSON envelope).
+
+### How it works (step by step)
+- **Identity Key:** Each user generates an **ECDH P-256** key pair on their device. The public key (SPKI) is uploaded to `PUT /api/keys`. In the browser, the private key is backed up encrypted with **PBKDF2-SHA-256 (600,000 iterations) + AES-256-GCM** using the user's password, then stored **non-extractable in IndexedDB** (never in `localStorage`).
+- **Session Root Key:** Both DM users compute the same shared secret `ECDH(my_private, their_public)` and derive:
+  - `root = HKDF-SHA-256(shared, salt="minUserId:maxUserId", info="netchat-dm-v1")`
+  - Two independent directional chains: `chainKey_0 = HKDF-SHA-256(root, salt="", info="chain:<senderId>")`.
+- **Per-Message Ratchet-Lite:** For every message `n`, the sender derives:
+  - `messageKey_n = HKDF-SHA-256(chainKey_n, info="mk")`
+  - `chainKey_{n+1} = HKDF-SHA-256(chainKey_n, info="ck")`
+  - Old `chainKey_n` and `messageKey_n` are deleted immediately after use (providing forward secrecy for already-deleted keys within a session).
+- **Authenticated Encryption & Replay Protection:** Each message is encrypted with **AES-256-GCM** using a fresh random **96-bit nonce** and **AAD** = `conversation_id:sender_id:n:client_msg_id` so ciphertext cannot be replayed or moved to another chat.
+- **Out-of-Order Delivery:** The envelope carries `n`. Up to 100 skipped message keys can be cached and consumed once; larger gaps require a session reset.
+- **Safety Number:** `SHA-256` of the two sorted SPKI public keys formatted as **12 groups of 5 digits** (plus a scannable QR code) to verify there is no MITM attack.
+
+### Honest Security Limitations
+- This is a **ratchet-lite** design for educational clarity, **not** the full Signal Double Ratchet.
+- The identity key is static per device and there is **no DH ratchet / post-compromise security** (if a device's current chain key is stolen, future messages in that session could be derived until keys are reset).
+- Group chats and the public Lobby are not E2EE in Phase B (planned for Phase C).
+- To verify that the database only stores ciphertext for DMs, run:
+  ```powershell
+  python tools/show_db_messages.py
+  ```

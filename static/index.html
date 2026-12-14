@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="/static/css/components.css" />
   <link rel="stylesheet" href="/static/css/shell.css" />
   <link rel="stylesheet" href="/static/css/attachments.css" />
+  <link rel="stylesheet" href="/static/css/e2ee.css" />
 </head>
 <body>
   <!-- Auth Screen (Log in / Sign up) -->
@@ -187,14 +188,22 @@
           <button id="conv-back-btn" type="button" class="btn-icon mobile-only touch-target" aria-label="Back to list">←</button>
           <span id="conv-avatar" class="avatar-circle"></span>
           <button id="conv-header-info-btn" type="button" class="conv-header-info" style="background:none;border:none;color:inherit;text-align:left;cursor:pointer;padding:0;">
-            <h2 id="conv-title" class="conv-title">Lobby</h2>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <h2 id="conv-title" class="conv-title">Lobby</h2>
+              <span id="conv-e2ee-badge" hidden title="End-to-end encrypted">🔒</span>
+            </div>
             <span id="conv-subtitle" class="muted" style="font-size:12px;">online</span>
           </button>
           <span id="conv-users-pill" class="badge" hidden>0 members</span>
           <button id="conv-search-btn" type="button" class="btn-icon" title="Search in chat (Ctrl+F)" aria-label="Search in chat">🔍</button>
         </header>
+        <div id="conv-key-warn-banner" class="e2ee-key-warning" hidden>
+          <span>⚠️ Security code changed. Verify the new key before sending.</span>
+          <button id="conv-accept-key-btn" type="button" class="btn btn-primary">Accept new key</button>
+        </div>
         <div id="conv-search-bar" class="composer-banner" hidden>
-          <input id="conv-search-input" type="search" placeholder="Search in conversation..." style="flex:1;" />
+          <input id="conv-search-input" type="search" placeholder="Search in conversation (runs on this device)..." style="flex:1;" />
+          <span class="muted" style="font-size:11px;">Search runs on this device</span>
           <span id="conv-search-count" class="muted" style="font-size:12px;">0/0</span>
           <button id="conv-search-prev" type="button" class="btn">Prev</button>
           <button id="conv-search-next" type="button" class="btn">Next</button>
@@ -351,6 +360,22 @@
             <div id="sessions-list" class="stack-xs"></div>
           </div>
 
+          <!-- Encryption Card (Phase B) -->
+          <div class="card settings-card">
+            <h3 class="section-title">🔒 End-to-End Encryption</h3>
+            <p class="muted" style="font-size:12px;">Direct messages are end-to-end encrypted with ECDH P-256 + HKDF-SHA-256 + AES-256-GCM. E2EE cannot be turned off.</p>
+            <div class="stack-xs" style="font-size:13px;margin:8px 0;">
+              <div class="session-row"><span>My Key ID</span><strong id="enc-key-id" class="mono">—</strong></div>
+              <div class="session-row"><span>Key Created</span><span id="enc-key-created" class="muted">—</span></div>
+              <div class="session-row"><span>Encrypted Backup</span><span id="enc-backup-status" class="muted">—</span></div>
+            </div>
+            <form id="enc-reset-form" class="stack-sm" style="margin-top:8px;">
+              <input id="enc-reset-confirm" type="text" placeholder="Type RESET to generate new keys" />
+              <input id="enc-reset-pw" type="password" placeholder="Your password (to back up new key)" />
+              <button type="submit" class="btn btn-danger touch-target">Reset encryption keys</button>
+            </form>
+          </div>
+
           <!-- Danger Zone -->
           <div class="card settings-card danger-card">
             <h3 class="section-title" style="color:var(--danger);">Danger Zone</h3>
@@ -394,6 +419,7 @@
     <div id="msg-react-bar" class="reaction-picker-row"></div>
     <button type="button" class="pop-menu-item" data-mact="reply">Reply</button>
     <button type="button" class="pop-menu-item" data-mact="copy">Copy</button>
+    <button type="button" class="pop-menu-item" data-mact="journey">Packet journey</button>
     <button type="button" class="pop-menu-item" data-mact="info">Message info</button>
     <button type="button" class="pop-menu-item" data-mact="edit">Edit</button>
     <button type="button" class="pop-menu-item danger" data-mact="delete">Delete</button>
@@ -599,6 +625,33 @@
     <button id="lightbox-prev" type="button" class="lightbox-nav prev" aria-label="Previous">‹</button>
     <div id="lightbox-stage" class="lightbox-stage"></div>
     <button id="lightbox-next" type="button" class="lightbox-nav next" aria-label="Next">›</button>
+  </div>
+
+  <!-- E2EE Backup Unlock Modal (new device) -->
+  <div id="e2ee-unlock-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="e2ee-unlock-title">
+      <h2 id="e2ee-unlock-title" class="section-title">Unlock Encryption Keys</h2>
+      <p class="muted" style="font-size:12px;">Enter your account password to restore your encrypted identity key backup on this device.</p>
+      <form id="e2ee-unlock-form" class="stack-sm" style="margin-top:10px;">
+        <input id="e2ee-unlock-pw" type="password" placeholder="Account password" required />
+        <p id="e2ee-unlock-err" class="error-text" hidden></p>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button id="e2ee-unlock-new" type="button" class="btn btn-ghost">Create new key instead</button>
+          <button type="submit" class="btn btn-primary">Unlock</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Packet Journey Side/Modal Panel -->
+  <div id="packet-journey-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="pj-title" style="max-width:680px;max-height:86dvh;overflow-y:auto;">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <h2 id="pj-title" class="section-title" style="margin:0;">📦 Packet Journey (Layer 2 E2EE)</h2>
+        <button id="pj-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <div id="pj-body" style="margin-top:8px;"></div>
+    </div>
   </div>
 
   <script src="/static/config.js"></script>

@@ -1,4 +1,5 @@
-import { createAttachmentsController } from "/static/js/attachments.js";
+import { createAttachmentsController, crc32Bytes } from "/static/js/attachments.js";
+import { createE2eeController } from "/static/js/e2ee.js";
 import { apiUrl, initTheme, toast, toggleTheme, wsUrl } from "/static/js/ui.js";
 
 const SESSION_KEY = "netchat_user_token";
@@ -55,6 +56,9 @@ let activeRail = "chats";
 let scanStream = null;
 let scanRaf = null;
 let attachments = null;
+let e2ee = null;
+let pendingBackupUnlock = null;
+let verifyScanCallback = null;
 let pendingInviteCode = sessionStorage.getItem("netchat_pending_invite") || "";
 let pendingGroupCode = sessionStorage.getItem("netchat_pending_group") || "";
 const SENDER_COLORS = ["#818cf8", "#f472b6", "#34d399", "#fbbf24", "#a78bfa", "#22d3ee", "#fb923c", "#a3e635"];
@@ -295,10 +299,11 @@ function initAuthHandlers() {
         errEl.hidden = false;
         return;
       }
+      const loginPw = document.getElementById("login-password").value;
       storeToken(data.token, document.getElementById("login-remember").checked);
       currentUser = data.user;
       document.getElementById("login-password").value = "";
-      enterAppShell();
+      enterAppShell(loginPw);
     } finally {
       btn.disabled = false;
       btn.textContent = "Log in";
@@ -358,9 +363,10 @@ function initAuthHandlers() {
         errEl.hidden = false;
         return;
       }
+      const regPw = document.getElementById("reg-password").value;
       storeToken(data.token, true);
       currentUser = data.user;
-      enterAppShell();
+      enterAppShell(regPw);
     } finally {
       btn.disabled = false;
       btn.textContent = "Create account";
@@ -509,6 +515,36 @@ function updateConvHeader() {
   }
   const blocked = Boolean(c.type === "dm" && c.other_user && c.other_user.is_blocked_by_me);
   const announceLocked = Boolean(c.type === "group" && c.announce_only && c.my_role !== "admin");
+  const isDmE2ee = Boolean(c.type === "dm" && c.e2ee);
+  const badge = document.getElementById("conv-e2ee-badge");
+  const warnBar = document.getElementById("conv-key-warn-banner");
+  if (badge) {
+    badge.hidden = !isDmE2ee;
+    badge.textContent = "🔒";
+    badge.className = "";
+    if (isDmE2ee && c.other_user && e2ee) {
+      e2ee.getSafetyNumberForPeer(c.other_user.id).then((sn) => {
+        if (!sn || activeConvId !== c.id) return;
+        if (sn.keyChangedWarning) {
+          badge.textContent = "⚠️";
+          badge.className = "e2ee-shield-warn";
+          badge.title = "Security code changed";
+          if (warnBar) warnBar.hidden = false;
+        } else if (sn.verified) {
+          badge.textContent = "🛡️";
+          badge.className = "e2ee-shield-ok";
+          badge.title = "End-to-end encrypted & verified";
+          if (warnBar) warnBar.hidden = true;
+        } else {
+          badge.textContent = "🔒";
+          badge.title = "End-to-end encrypted";
+          if (warnBar) warnBar.hidden = true;
+        }
+      });
+    } else if (warnBar) {
+      warnBar.hidden = true;
+    }
+  }
   const blkBanner = document.getElementById("conv-blocked-banner");
   const compWrap = document.getElementById("conv-composer-wrap");
   if (blkBanner && compWrap) {
@@ -520,7 +556,11 @@ function updateConvHeader() {
   if (inp && sbtn) {
     inp.disabled = announceLocked;
     sbtn.disabled = announceLocked;
-    inp.placeholder = announceLocked ? "Only group admins can send messages" : "Type a message...";
+    inp.placeholder = announceLocked
+      ? "Only group admins can send messages"
+      : isDmE2ee
+        ? "Type a message (encrypted)"
+        : "Type a message...";
   }
 }
 
@@ -537,6 +577,13 @@ function renderMessages(convId, preserveScroll = false) {
   let shownUnreadDivider = false;
   let lastDay = "";
   let lastSender = null;
+
+  if (conv && conv.type === "dm" && conv.e2ee) {
+    const eb = document.createElement("div");
+    eb.className = "e2ee-banner";
+    eb.textContent = "🔒 Messages are end to end encrypted. Not even the server can read them.";
+    box.appendChild(eb);
+  }
 
   if (list.length === 0) {
     const empty = document.createElement("div");
@@ -745,7 +792,14 @@ async function openConversation(convId) {
     if (resp.ok) {
       const rows = await resp.json(); // newest first
       convHasMore.set(convId, rows.length === 50);
-      convMessages.set(convId, rows.reverse());
+      const ordered = rows.reverse();
+      const conv = conversations.find((x) => x.id === convId);
+      const peerId = conv && conv.type === "dm" && conv.other_user ? conv.other_user.id : null;
+      const decrypted = [];
+      for (const r of ordered) {
+        decrypted.push(r.e2ee && peerId && e2ee ? await e2ee.decryptDmMessage(convId, peerId, r) : r);
+      }
+      convMessages.set(convId, decrypted);
     }
   }
   renderMessages(convId);
@@ -914,13 +968,30 @@ async function openMessageInfo(msg) {
   }
 }
 
-function sendOptimisticMessage(convId, text, existingCmid = null) {
+async function sendOptimisticMessage(convId, text, existingCmid = null) {
   const cmid = existingCmid || `w-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const replyId = replyToMsg ? replyToMsg.id : null;
   const replyPrev = replyToMsg
-    ? { id: replyToMsg.id, sender: replyToMsg.sender_display_name || replyToMsg.sender_username, text: replyToMsg.text.slice(0, 100), deleted: false }
+    ? { id: replyToMsg.id, sender: replyToMsg.sender_display_name || replyToMsg.sender_username, text: (replyToMsg.text || "").slice(0, 100), deleted: false }
     : null;
   clearReplyTarget();
+
+  const conv = conversations.find((x) => x.id === convId);
+  const peerId = conv && conv.type === "dm" && conv.other_user ? conv.other_user.id : null;
+  let envelope = null;
+  if (conv && conv.type === "dm" && peerId && e2ee && e2ee.getIdentity()) {
+    try {
+      envelope = await e2ee.encryptDmMessage(convId, peerId, cmid, text, replyPrev);
+    } catch (err) {
+      if (err && err.message === "KEY_CHANGED") {
+        toast("Peer security code changed. Accept the new key before sending.", "warning");
+        updateConvHeader();
+        return;
+      }
+      toast("Encryption failed. Message not sent.", "error");
+      return;
+    }
+  }
 
   const msgObj = {
     id: null,
@@ -930,6 +1001,8 @@ function sendOptimisticMessage(convId, text, existingCmid = null) {
     sender_display_name: currentUser.display_name,
     client_msg_id: cmid,
     kind: "text",
+    e2ee: Boolean(envelope),
+    envelope,
     text,
     reply_to_id: replyId,
     reply_preview: replyPrev,
@@ -944,11 +1017,16 @@ function sendOptimisticMessage(convId, text, existingCmid = null) {
     const found = list.find((m) => m.client_msg_id === cmid);
     if (found) found.tick = "pending";
   }
-  outbox.set(cmid, { convId, text, reply_to: replyId });
+  outbox.set(cmid, { convId, text, envelope, reply_to: replyId });
   if (activeConvId === convId) renderMessages(convId);
 
   if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: "msg_send", conversation_id: convId, client_msg_id: cmid, text, reply_to: replyId }));
+    if (envelope) {
+      const crc = crc32Bytes(new TextEncoder().encode(envelope.ct));
+      ws.send(JSON.stringify({ type: "msg_send", conversation_id: convId, client_msg_id: cmid, envelope, crc, reply_to: replyId }));
+    } else {
+      ws.send(JSON.stringify({ type: "msg_send", conversation_id: convId, client_msg_id: cmid, text, reply_to: replyId }));
+    }
   } else {
     const item = list.find((m) => m.client_msg_id === cmid);
     if (item) item.tick = "failed";
@@ -959,13 +1037,25 @@ function sendOptimisticMessage(convId, text, existingCmid = null) {
 function flushOutbox() {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   for (const [cmid, entry] of outbox.entries()) {
-    ws.send(JSON.stringify({
-      type: "msg_send",
-      conversation_id: entry.convId,
-      client_msg_id: cmid,
-      text: entry.text,
-      reply_to: entry.reply_to || null,
-    }));
+    if (entry.envelope) {
+      const crc = crc32Bytes(new TextEncoder().encode(entry.envelope.ct));
+      ws.send(JSON.stringify({
+        type: "msg_send",
+        conversation_id: entry.convId,
+        client_msg_id: cmid,
+        envelope: entry.envelope,
+        crc,
+        reply_to: entry.reply_to || null,
+      }));
+    } else {
+      ws.send(JSON.stringify({
+        type: "msg_send",
+        conversation_id: entry.convId,
+        client_msg_id: cmid,
+        text: entry.text,
+        reply_to: entry.reply_to || null,
+      }));
+    }
   }
 }
 
@@ -986,11 +1076,17 @@ function connectChatWs() {
       reconnectTimer = setTimeout(connectChatWs, 3000);
     }
   };
-  ws.onmessage = (ev) => {
+  ws.onmessage = async (ev) => {
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg.type === "ping") {
       ws.send(JSON.stringify({ type: "pong", id: msg.id }));
+      return;
+    }
+    if (msg.type === "key_changed") {
+      await e2ee?.handleKeyChangedEvent(msg);
+      if (activeConvId === msg.conversation_id) updateConvHeader();
+      refreshConversations();
       return;
     }
     if (msg.type === "file_ack") {
@@ -1014,6 +1110,9 @@ function connectChatWs() {
           target.tick = msg.status;
           if (msg.attachment) target.attachment = msg.attachment;
           if (target._upload) delete target._upload;
+          if (target.e2ee && e2ee) {
+            e2ee.cacheOwnMessageId(msg.client_msg_id, msg.id, cid, target.text, target.reply_preview);
+          }
           if (activeConvId === cid) renderMessages(cid);
           break;
         }
@@ -1023,23 +1122,29 @@ function connectChatWs() {
     }
     if (msg.type === "msg_new") {
       const cid = msg.conversation_id;
+      const conv = conversations.find((x) => x.id === cid);
+      const peerId = conv && conv.type === "dm" && conv.other_user ? conv.other_user.id : null;
+      const finalMsg = msg.e2ee && peerId && e2ee ? await e2ee.decryptDmMessage(cid, peerId, msg) : msg;
       const list = convMessages.get(cid) || [];
-      const existing = list.find((m) => m.id === msg.id || (msg.client_msg_id && m.client_msg_id === msg.client_msg_id));
+      const existing = list.find((m) => m.id === finalMsg.id || (finalMsg.client_msg_id && m.client_msg_id === finalMsg.client_msg_id));
       if (existing) {
-        Object.assign(existing, msg);
+        Object.assign(existing, finalMsg);
         delete existing._upload;
       } else {
-        list.push(msg);
+        list.push(finalMsg);
         convMessages.set(cid, list);
       }
       if (activeConvId === cid) {
         renderMessages(cid);
-        if (currentUser && msg.sender_id !== currentUser.id) {
-          markConversationRead(cid, msg.id);
+        if (currentUser && finalMsg.sender_id !== currentUser.id) {
+          markConversationRead(cid, finalMsg.id);
         }
-      } else if (currentUser && msg.sender_id !== currentUser.id) {
+      } else if (currentUser && finalMsg.sender_id !== currentUser.id) {
         playNotifySound();
-        maybeDesktopNotify(msg.sender_display_name || msg.sender_username, msg.text);
+        maybeDesktopNotify(
+          finalMsg.e2ee ? "NetChat" : (finalMsg.sender_display_name || finalMsg.sender_username),
+          finalMsg.e2ee ? "New message" : finalMsg.text
+        );
       }
       refreshConversations();
       return;
@@ -1090,7 +1195,21 @@ function connectChatWs() {
       const list = convMessages.get(msg.conversation_id) || [];
       const target = list.find((m) => m.id === msg.id);
       if (target) {
-        target.text = msg.text;
+        if (msg.e2ee && msg.envelope && e2ee) {
+          const conv = conversations.find((x) => x.id === msg.conversation_id);
+          const peerId = conv && conv.type === "dm" && conv.other_user ? conv.other_user.id : null;
+          if (peerId && currentUser && target.sender_id !== currentUser.id) {
+            const dec = await e2ee.decryptDmMessage(msg.conversation_id, peerId, {
+              ...target,
+              envelope: msg.envelope,
+              edited_at: msg.edited_at,
+            });
+            target.text = dec.text;
+          }
+          target.envelope = msg.envelope;
+        } else {
+          target.text = msg.text;
+        }
         target.edited_at = msg.edited_at;
         if (activeConvId === msg.conversation_id) renderMessages(msg.conversation_id);
       }
@@ -1177,9 +1296,10 @@ async function openSettingsView(focusTab = "settings") {
   document.getElementById("set-notif-toggle").checked = notifEnabled;
 
   try {
-    const [privResp, sessResp] = await Promise.all([
+    const [privResp, sessResp, bakResp] = await Promise.all([
       apiFetch("/api/me/settings"),
       apiFetch("/api/auth/sessions"),
+      apiFetch("/api/keys/me/backup"),
     ]);
     if (privResp.ok) {
       const p = await privResp.json();
@@ -1189,6 +1309,20 @@ async function openSettingsView(focusTab = "settings") {
       document.getElementById("priv-discoverable").checked = Boolean(p.discoverable);
     }
     if (sessResp.ok) renderSessions(await sessResp.json());
+    const idRec = e2ee?.getIdentity();
+    const kidEl = document.getElementById("enc-key-id");
+    const kcrEl = document.getElementById("enc-key-created");
+    const kbkEl = document.getElementById("enc-backup-status");
+    if (kidEl) kidEl.textContent = idRec ? idRec.keyId : "Not initialized";
+    if (kcrEl) kcrEl.textContent = idRec ? new Date(idRec.createdAt * 1000).toLocaleString() : "—";
+    if (kbkEl) {
+      if (bakResp.ok) {
+        const b = await bakResp.json();
+        kbkEl.textContent = b.has_backup ? "Encrypted backup stored" : "No server backup";
+      } else {
+        kbkEl.textContent = "No server backup";
+      }
+    }
   } catch {}
 }
 
@@ -1287,13 +1421,17 @@ function doLogout(msg = "") {
   if (msg) toast(msg, "info");
 }
 
-function enterAppShell() {
+function enterAppShell(loginPassword = null) {
   document.getElementById("auth-view").hidden = true;
   document.getElementById("app-shell").hidden = false;
   applyAvatarEl(document.getElementById("rail-avatar"), currentUser);
   const isAdminOrMod = currentUser && (currentUser.role === "admin" || currentUser.role === "moderator");
   document.getElementById("rail-admin-link").hidden = !isAdminOrMod;
   showDetailPane("empty");
+  e2ee?.initForUser(currentUser, loginPassword).then(() => {
+    refreshConversations();
+    if (activeConvId !== null) updateConvHeader();
+  });
   refreshConversations();
   refreshContacts();
   connectChatWs();
@@ -1491,6 +1629,12 @@ function openScanModal() {
 }
 
 async function resolveAndPreviewInvite(rawInput) {
+  if (verifyScanCallback) {
+    const cb = verifyScanCallback;
+    verifyScanCallback = null;
+    await cb(rawInput);
+    return;
+  }
   let code = String(rawInput || "").trim();
   const match = code.match(/\/invite\/([A-Za-z0-9_-]+)/);
   if (match) code = match[1];
@@ -1646,6 +1790,93 @@ function openContactInfoModal(conv) {
   body.append(av, labelEl, subEl, abEl, nickRow);
   if (!u.is_blocked_by_me) body.appendChild(reportChkLbl);
   body.append(blkBtn, delChatBtn);
+
+  // Phase B: Encryption & Safety Number verification section
+  if (e2ee && e2ee.getIdentity()) {
+    const encSec = document.createElement("div");
+    encSec.className = "e2ee-section";
+    const eh = document.createElement("strong");
+    eh.textContent = "🔒 Encryption";
+    const ep = document.createElement("div");
+    ep.className = "muted";
+    ep.style.fontSize = "12px";
+    ep.textContent = "Messages are end to end encrypted. Compare this safety number with your contact:";
+    const snGrid = document.createElement("div");
+    snGrid.className = "safety-num-grid";
+    snGrid.textContent = "Loading...";
+    const qrCanv = document.createElement("canvas");
+    qrCanv.width = 160;
+    qrCanv.height = 160;
+    qrCanv.style.cssText = "margin:4px auto;border-radius:8px;display:block;";
+
+    const verRow = document.createElement("div");
+    verRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
+    const verLbl = document.createElement("label");
+    verLbl.className = "checkbox-row";
+    const verChk = document.createElement("input");
+    verChk.type = "checkbox";
+    verLbl.append(verChk, document.createTextNode("Mark as verified"));
+    const scanBtn = document.createElement("button");
+    scanBtn.type = "button";
+    scanBtn.className = "btn";
+    scanBtn.textContent = "Scan to verify";
+    verRow.append(verLbl, scanBtn);
+
+    encSec.append(eh, ep, snGrid, qrCanv, verRow);
+    body.appendChild(encSec);
+
+    e2ee.getSafetyNumberForPeer(u.id).then((sn) => {
+      snGrid.replaceChildren();
+      if (!sn) {
+        snGrid.textContent = "Peer has not uploaded an E2EE key yet.";
+        qrCanv.hidden = true;
+        verRow.hidden = true;
+        return;
+      }
+      for (const grp of sn.safetyNumber.split(" ")) {
+        const sp = document.createElement("span");
+        sp.textContent = grp;
+        snGrid.appendChild(sp);
+      }
+      verChk.checked = sn.verified;
+      verChk.onchange = async () => {
+        await e2ee.setPeerVerified(u.id, verChk.checked);
+        toast(verChk.checked ? "Contact marked as verified" : "Verification cleared", "info");
+        if (activeConvId === conv.id) updateConvHeader();
+      };
+      if (typeof window.qrcode === "function") {
+        const qr = window.qrcode(0, "M");
+        qr.addData(`netchat-safety:${sn.safetyNumber}`);
+        qr.make();
+        const cnt = qr.getModuleCount();
+        const qctx = qrCanv.getContext("2d");
+        const cell = (160 - 16) / cnt;
+        qctx.fillStyle = "#fff";
+        qctx.fillRect(0, 0, 160, 160);
+        qctx.fillStyle = "#0f172a";
+        for (let r = 0; r < cnt; r++) {
+          for (let c = 0; c < cnt; c++) {
+            if (qr.isDark(r, c)) qctx.fillRect(8 + c * cell, 8 + r * cell, Math.ceil(cell), Math.ceil(cell));
+          }
+        }
+      }
+      scanBtn.onclick = () => {
+        verifyScanCallback = async (scanned) => {
+          const clean = String(scanned || "").replace(/^netchat-safety:/, "").trim();
+          if (clean === sn.safetyNumber) {
+            await e2ee.setPeerVerified(u.id, true);
+            verChk.checked = true;
+            toast("Safety number matched! Contact verified.", "success");
+            if (activeConvId === conv.id) updateConvHeader();
+          } else {
+            toast("Safety number did NOT match!", "error");
+          }
+        };
+        openScanModal();
+      };
+    });
+  }
+
   attachments?.renderMediaDrawerSection(body, conv.id);
   modal.hidden = false;
 }
@@ -1943,15 +2174,31 @@ function initShellHandlers() {
       document.getElementById("conv-form").requestSubmit();
     }
   };
-  document.getElementById("conv-form").onsubmit = (e) => {
+  document.getElementById("conv-form").onsubmit = async (e) => {
     e.preventDefault();
     if (activeConvId === null) return;
     const txt = convInput.value.trim();
     if (!txt) return;
     if (editingMsg) {
-      const eid = editingMsg.id;
+      const targetMsg = editingMsg;
+      const eid = targetMsg.id;
       cancelEditMode();
       if (ws && ws.readyState === WebSocket.OPEN) {
+        if (targetMsg.e2ee && e2ee) {
+          const conv = conversations.find((x) => x.id === activeConvId);
+          const peerId = conv && conv.type === "dm" && conv.other_user ? conv.other_user.id : null;
+          if (peerId) {
+            const newEnv = await e2ee.encryptDmMessage(activeConvId, peerId, targetMsg.client_msg_id, txt, targetMsg.reply_preview);
+            if (newEnv) {
+              targetMsg.text = txt;
+              targetMsg.envelope = newEnv;
+              await e2ee.cacheOwnMessageId(targetMsg.client_msg_id, eid, activeConvId, txt, targetMsg.reply_preview, Math.floor(Date.now() / 1000));
+              ws.send(JSON.stringify({ type: "msg_edit", id: eid, envelope: newEnv }));
+              renderMessages(activeConvId);
+              return;
+            }
+          }
+        }
         ws.send(JSON.stringify({ type: "msg_edit", id: eid, text: txt }));
       }
       return;
@@ -1988,12 +2235,18 @@ function initShellHandlers() {
     else if (act === "copy") {
       navigator.clipboard?.writeText(msg.text || "");
       toast("Message copied", "info");
+    } else if (act === "journey") {
+      openPacketJourney(msg);
     } else if (act === "info") openMessageInfo(msg);
     else if (act === "edit") startEditMode(msg);
     else if (act === "delete") openDeleteModal(msg);
     else if (act === "report") {
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "cmd", name: "report", target: String(msg.id), text: "reported" }));
+        const payload = { type: "cmd", name: "report", target: String(msg.id), text: "reported" };
+        if (msg.e2ee && msg.text && !msg._decryptFailed) {
+          payload.evidence = String(msg.text).slice(0, 2000);
+        }
+        ws.send(JSON.stringify(payload));
         toast("Report submitted", "info");
       }
     }
@@ -2034,6 +2287,67 @@ function initShellHandlers() {
     emojiPopup.appendChild(b);
   }
   document.getElementById("conv-emoji-btn").onclick = () => { emojiPopup.hidden = !emojiPopup.hidden; };
+
+  // E2EE controller + UI bindings (Phase B)
+  e2ee = createE2eeController({
+    apiFetch,
+    toast,
+    onNeedBackupUnlock: (backup) => {
+      pendingBackupUnlock = backup;
+      document.getElementById("e2ee-unlock-err").hidden = true;
+      document.getElementById("e2ee-unlock-pw").value = "";
+      document.getElementById("e2ee-unlock-modal").hidden = false;
+    },
+  });
+
+  document.getElementById("conv-accept-key-btn").onclick = async () => {
+    const conv = conversations.find((x) => x.id === activeConvId);
+    if (!conv || conv.type !== "dm" || !conv.other_user) return;
+    await e2ee.acceptChangedPeerKey(conv.id, conv.other_user.id);
+    toast("New security key accepted. Please verify the safety number.", "info");
+    updateConvHeader();
+  };
+
+  document.getElementById("e2ee-unlock-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById("e2ee-unlock-err");
+    errEl.hidden = true;
+    const pw = document.getElementById("e2ee-unlock-pw").value;
+    try {
+      await e2ee.restoreFromBackup(currentUser.id, pendingBackupUnlock, pw);
+      document.getElementById("e2ee-unlock-modal").hidden = true;
+      toast("Encryption keys restored from backup.", "success");
+      refreshConversations();
+    } catch {
+      errEl.textContent = "Wrong password — could not decrypt key backup.";
+      errEl.hidden = false;
+    }
+  };
+  document.getElementById("e2ee-unlock-new").onclick = async () => {
+    await e2ee.generateAndUploadNewIdentity(currentUser.id, null);
+    document.getElementById("e2ee-unlock-modal").hidden = true;
+    toast("Generated new encryption keypair for this device.", "warning");
+    refreshConversations();
+  };
+
+  document.getElementById("enc-reset-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const conf = document.getElementById("enc-reset-confirm").value.trim();
+    if (conf !== "RESET") {
+      toast('Type "RESET" to confirm resetting encryption keys.', "error");
+      return;
+    }
+    const pw = document.getElementById("enc-reset-pw").value;
+    await e2ee.generateAndUploadNewIdentity(currentUser.id, pw || null);
+    document.getElementById("enc-reset-confirm").value = "";
+    document.getElementById("enc-reset-pw").value = "";
+    toast("Encryption keys reset. Contacts will see a security code change.", "warning");
+    openSettingsView("settings");
+  };
+
+  document.getElementById("pj-close").onclick = () => {
+    document.getElementById("packet-journey-modal").hidden = true;
+  };
 
   // Attachments & Voice module
   attachments = createAttachmentsController({
@@ -2125,6 +2439,72 @@ function initShellHandlers() {
     if (r.ok) doLogout("Your account has been deleted.");
     else { const err = await r.json().catch(() => ({})); toast(err.detail || "Delete failed", "error"); }
   };
+}
+
+function openPacketJourney(msg) {
+  const modal = document.getElementById("packet-journey-modal");
+  const body = document.getElementById("pj-body");
+  body.replaceChildren();
+
+  const note = document.createElement("div");
+  note.className = "e2ee-banner";
+  note.style.margin = "0 0 8px";
+  note.textContent = msg.e2ee
+    ? "Server stored: ciphertext only (AES-256-GCM + per-message ratchet). The server never sees plaintext."
+    : "Standard message (not DM E2EE — protected by Layer 1 TLS/WSS transport only).";
+  body.appendChild(note);
+
+  const grid = document.createElement("div");
+  grid.className = "pj-grid";
+
+  const left = document.createElement("div");
+  left.className = "pj-box";
+  const lh = document.createElement("strong");
+  lh.textContent = "Decrypted Plaintext (on your device)";
+  const lCode = document.createElement("div");
+  lCode.className = "pj-code";
+  lCode.textContent = msg.text || "";
+  left.append(lh, lCode);
+
+  const right = document.createElement("div");
+  right.className = "pj-box";
+  const rh = document.createElement("strong");
+  rh.textContent = msg.e2ee ? "Wire Envelope (what server stores)" : "Message Payload";
+  right.appendChild(rh);
+
+  if (msg.e2ee && msg.envelope) {
+    const env = msg.envelope;
+    const crcVal = crc32Bytes(new TextEncoder().encode(env.ct || ""));
+    const fields = [
+      ["Version", `${env.e2ee} (ECDH P-256 + HKDF + AES-256-GCM)`],
+      ["Ratchet index (n)", `${env.n} — advances chain key per message`],
+      ["Sender Key ID", `${env.sender_key_id} — SHA-256 fingerprint of SPKI pubkey`],
+      ["Nonce (96-bit)", `${env.nonce} (${Math.round((env.nonce.length * 3) / 4)} B random IV)`],
+      ["Ciphertext size", `${env.ct.length} b64 chars (~${Math.round((env.ct.length * 3) / 4)} B incl. 16 B GCM tag)`],
+      ["CRC32 (wire)", `0x${crcVal.toString(16).toUpperCase()}`],
+    ];
+    for (const [k, v] of fields) {
+      const r = document.createElement("div");
+      r.className = "pj-row";
+      const sk = document.createElement("span"); sk.className = "muted"; sk.textContent = k;
+      const sv = document.createElement("span"); sv.className = "mono"; sv.textContent = v;
+      r.append(sk, sv);
+      right.appendChild(r);
+    }
+    const ctBox = document.createElement("div");
+    ctBox.className = "pj-code";
+    ctBox.textContent = env.ct;
+    right.appendChild(ctBox);
+  } else {
+    const raw = document.createElement("div");
+    raw.className = "pj-code";
+    raw.textContent = JSON.stringify({ id: msg.id, kind: msg.kind, text: msg.text }, null, 2);
+    right.appendChild(raw);
+  }
+
+  grid.append(left, right);
+  body.appendChild(grid);
+  modal.hidden = false;
 }
 
 function openCreateGroupWizard() {
