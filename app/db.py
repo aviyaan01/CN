@@ -1,7 +1,8 @@
-"""Database persistence for NetChat (Phase 12: Neon Postgres + SQLite fallback).
+"""Database persistence for NetChat (Turso/libSQL, Postgres, and local SQLite fallback).
 
-Uses psycopg_pool.ConnectionPool when DATABASE_URL starts with "postgres",
-otherwise falls back to local SQLite (DB_PATH). Never logs DATABASE_URL.
+Uses libsql_client when TURSO_DATABASE_URL is configured, psycopg_pool.ConnectionPool
+when DATABASE_URL starts with "postgres", and otherwise falls back to local SQLite
+(DB_PATH). Never logs connection URLs or auth tokens.
 """
 
 import atexit
@@ -34,16 +35,26 @@ from app.config import (
     RATE_BURST,
     RATE_LIMIT_PER_SEC,
     REQUIRE_E2EE_FOR_DM,
+    TURSO_AUTH_TOKEN,
+    TURSO_DATABASE_URL,
 )
 
 _db_lock = threading.Lock()
 _pg_pool: Any = None
 _pg_pool_lock = threading.Lock()
+_turso_client: Any = None
+_turso_config_key: tuple[str, str] | None = None
+_turso_lock = threading.Lock()
+
+
+def _use_turso() -> bool:
+    """Return True when configured with a Turso/libSQL TURSO_DATABASE_URL."""
+    return bool(TURSO_DATABASE_URL.strip())
 
 
 def _use_postgres() -> bool:
-    """Return True when configured with a PostgreSQL DATABASE_URL."""
-    return DATABASE_URL.startswith("postgres")
+    """Return True when configured with a PostgreSQL DATABASE_URL (and not Turso)."""
+    return (not _use_turso()) and DATABASE_URL.startswith("postgres")
 
 
 def _sql(query: str) -> str:
@@ -84,6 +95,88 @@ def _close_pg_pool() -> None:
         _pg_pool = None
 
 
+def _close_client_safely(client: Any) -> None:
+    """Close a libsql_client ClientSync instance without raising."""
+    if client is None:
+        return
+    try:
+        client.close()
+    except Exception:
+        pass
+
+
+def _get_turso_client():
+    """Lazily create and return a synchronous libsql_client ClientSync for Turso."""
+    global _turso_client, _turso_config_key
+    url = TURSO_DATABASE_URL.strip()
+    token = TURSO_AUTH_TOKEN.strip()
+    key = (url, token)
+    with _turso_lock:
+        if (
+            _turso_client is not None
+            and _turso_config_key == key
+            and not getattr(_turso_client, "closed", False)
+        ):
+            return _turso_client
+        if _turso_client is not None:
+            _close_client_safely(_turso_client)
+            _turso_client = None
+        import libsql_client
+
+        _turso_client = libsql_client.create_client_sync(
+            url,
+            auth_token=token or None,
+        )
+        _turso_config_key = key
+        return _turso_client
+
+
+def _reset_turso_client(expected_client: Any = None) -> None:
+    """Close and clear the cached Turso client so the next query reconnects."""
+    global _turso_client, _turso_config_key
+    with _turso_lock:
+        if expected_client is not None and _turso_client is not expected_client:
+            return
+        _close_client_safely(_turso_client)
+        _turso_client = None
+        _turso_config_key = None
+
+
+@atexit.register
+def _close_turso_client() -> None:
+    """Close the Turso client cleanly before interpreter shutdown."""
+    _reset_turso_client()
+
+
+def _is_retryable_turso_error(exc: BaseException) -> bool:
+    """Return True for transient Turso/libSQL transport or closed-client errors."""
+    code = str(getattr(exc, "code", "") or "")
+    if code.startswith(("SQLITE", "SQL_")):
+        return False
+    if code in {"CLIENT_CLOSED", "HRANA_CLOSED_ERROR"} or "WS" in code:
+        return True
+    if isinstance(exc, (OSError, TimeoutError)):
+        return True
+    mro_names = {cls.__name__ for cls in type(exc).__mro__}
+    return "ClientError" in mro_names
+
+
+def _turso_result_to_value(res: Any, fetch: str) -> Any:
+    """Convert a libsql_client ResultSet to the dict/scalar shape expected by callers."""
+    if fetch == "one":
+        if not res.rows:
+            return None
+        return dict(zip(res.columns, res.rows[0].astuple()))
+    if fetch == "all":
+        cols = res.columns
+        return [dict(zip(cols, row.astuple())) for row in res.rows]
+    if fetch == "rowcount":
+        return res.rows_affected
+    if fetch == "lastrowid":
+        return res.last_insert_rowid
+    return None
+
+
 def _connect_sqlite() -> sqlite3.Connection:
     """Open a SQLite connection with row dictionary access."""
     conn = sqlite3.connect(DB_PATH)
@@ -97,8 +190,20 @@ def _run_query(
     *,
     fetch: str = "none",
 ) -> Any:
-    """Execute a query on Postgres (with 1 OperationalError retry) or SQLite."""
+    """Execute a query on Turso/libSQL, Postgres (with retry), or local SQLite."""
     sql = _sql(query)
+    if _use_turso():
+        arg_list = list(params)
+        for attempt in range(2):
+            client = _get_turso_client()
+            try:
+                res = client.execute(sql, arg_list)
+                return _turso_result_to_value(res, fetch)
+            except Exception as exc:
+                if attempt == 0 and _is_retryable_turso_error(exc):
+                    _reset_turso_client(client)
+                    continue
+                raise
     if _use_postgres():
         import psycopg
 
@@ -138,16 +243,6 @@ def _run_query(
                     res = None
                 conn.commit()
                 return res
-
-
-def _ensure_column(table: str, column: str, col_def: str) -> None:
-    """Idempotently add a column to an existing table on SQLite or Postgres."""
-    if _use_postgres():
-        _run_query(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {col_def}")
-    else:
-        rows = _run_query(f"PRAGMA table_info({table})", fetch="all")
-        if not any(r["name"] == column for r in rows):
-            _run_query(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
 
 
 def init_db() -> None:
@@ -1657,7 +1752,7 @@ def get_db_overview_stats(now_ts: int | None = None) -> dict[str, Any]:
         "open_reports": int(rep_row["cnt"]) if rep_row else 0,
         "active_bans": int(ban_row["cnt"]) if ban_row else 0,
         "active_mutes": int(mute_row["cnt"]) if mute_row else 0,
-        "deployment_mode": "Postgres" if _use_postgres() else "SQLite",
+        "deployment_mode": "Turso" if _use_turso() else ("Postgres" if _use_postgres() else "SQLite"),
     }
 
 

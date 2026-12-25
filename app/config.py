@@ -61,8 +61,10 @@ FILE_CHUNK_SIZE: int = _get_int("FILE_CHUNK_SIZE", 8192)
 FILE_URL_TTL_SECONDS: int = _get_int("FILE_URL_TTL_SECONDS", 60)
 REQUIRE_E2EE_FOR_DM: bool = _get_bool("REQUIRE_E2EE_FOR_DM", True)
 
-# SQLite database path, optional Postgres DATABASE_URL, and RSA key directory
+# SQLite database path, optional Turso / Postgres URLs, and RSA key directory
 DB_PATH: str = os.getenv("DB_PATH", "netchat.db")
+TURSO_DATABASE_URL: str = os.getenv("TURSO_DATABASE_URL", "").strip()
+TURSO_AUTH_TOKEN: str = os.getenv("TURSO_AUTH_TOKEN", "").strip()
 DATABASE_URL: str = os.getenv("DATABASE_URL", "").strip()
 KEYS_DIR: str = os.getenv("KEYS_DIR", "keys")
 
