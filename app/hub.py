@@ -51,6 +51,7 @@ class Client:
     session_id: int | None = None
     aes_key: bytes | None = None
     encryption_on: bool = False
+    protocol: str = "v1"
     bucket: TokenBucket = field(default_factory=TokenBucket)
     last_rate_warn: float = 0.0
 
@@ -475,28 +476,36 @@ class ChatHub:
                     netstats.set_latency(client, rtt_ms)
             return
 
-        if msg_type == "msg_send":
+        if msg_type in {"msg_send", "message:send"}:
             self._handle_msg_send(client, message_dict)
             return
 
-        if msg_type == "msg_edit":
+        if msg_type in {"msg_edit", "message:edit"}:
             self._handle_msg_edit(client, message_dict)
             return
 
-        if msg_type == "msg_delete":
+        if msg_type in {"msg_delete", "message:delete", "message:unsend"}:
             self._handle_msg_delete(client, message_dict)
             return
 
-        if msg_type == "msg_react":
+        if msg_type in {"msg_react", "reaction:toggle"}:
             self._handle_msg_react(client, message_dict)
             return
 
-        if msg_type == "receipt":
+        if msg_type in {"receipt", "message:read"}:
             self._handle_receipt(client, message_dict)
             return
 
-        if msg_type == "typing":
+        if msg_type == "message:delivered":
+            self._handle_message_delivered(client, message_dict)
+            return
+
+        if msg_type in {"typing", "typing:start", "typing:stop"}:
             self._handle_typing(client, message_dict)
+            return
+
+        if msg_type == "message:pin":
+            self._handle_message_pin(client, message_dict)
             return
 
         if msg_type == "key":
@@ -1326,10 +1335,29 @@ class ChatHub:
             self._send_safe(t, message_dict)
         return len(targets) > 0
 
-    def broadcast_to_conv(self, conversation_id: int, message_dict: dict[str, Any]) -> None:
+    def send_to_user_protocol(
+        self,
+        user_id: int,
+        v1_dict: dict[str, Any],
+        v2_dict: dict[str, Any] | None = None,
+    ) -> bool:
+        """Send protocol-matched payload to all active sessions of user_id."""
+        with self._lock:
+            targets = list(self._user_clients.get(user_id, []))
+        for t in targets:
+            payload = v2_dict if (v2_dict is not None and t.protocol == "v2") else v1_dict
+            self._send_safe(t, payload)
+        return len(targets) > 0
+
+    def broadcast_to_conv(
+        self,
+        conversation_id: int,
+        message_dict: dict[str, Any],
+        v2_dict: dict[str, Any] | None = None,
+    ) -> None:
         """Send message_dict to every online member of conversation_id."""
         for m_uid in db.get_conversation_member_ids(conversation_id):
-            self.send_to_user(m_uid, message_dict)
+            self.send_to_user_protocol(m_uid, message_dict, v2_dict)
 
     def _broadcast_presence(self, user_id: int, online: bool, last_seen: int | None) -> None:
         """Push presence event to shared-conversation users who are allowed to see it."""
@@ -1337,13 +1365,48 @@ class ChatHub:
         for peer_id in peer_ids:
             if not db.can_see_presence(peer_id, user_id):
                 continue
-            self.send_to_user(
+            self.send_to_user_protocol(
                 peer_id,
                 {
                     "type": "presence",
                     "user_id": user_id,
                     "online": online,
                     "last_seen": last_seen,
+                },
+                {
+                    "type": "presence:update",
+                    "user_id": user_id,
+                    "is_online": online,
+                    "online": online,
+                    "last_seen_at": last_seen,
+                },
+            )
+
+    def refresh_presence_for_user(self, user_id: int) -> None:
+        """Re-broadcast presence state after privacy settings change (e.g. show_active)."""
+        with self._lock:
+            is_online = user_id in self._user_clients
+        u = db.get_user_by_id(user_id)
+        last_seen = None if is_online else (u["last_seen_at"] if u else int(time.time()))
+        peer_ids = db.get_shared_conversation_user_ids(user_id)
+        for peer_id in peer_ids:
+            can_see = db.can_see_presence(peer_id, user_id)
+            out_online = is_online if can_see else False
+            out_last_seen = last_seen if can_see else None
+            self.send_to_user_protocol(
+                peer_id,
+                {
+                    "type": "presence",
+                    "user_id": user_id,
+                    "online": out_online,
+                    "last_seen": out_last_seen,
+                },
+                {
+                    "type": "presence:update",
+                    "user_id": user_id,
+                    "is_online": out_online,
+                    "online": out_online,
+                    "last_seen_at": out_last_seen,
                 },
             )
 
@@ -1353,9 +1416,12 @@ class ChatHub:
         is_del = row.get("deleted_at") is not None
         is_e2ee = bool(row.get("e2ee"))
         r_id = row.get("reply_to_id")
+        txt = "This message was deleted" if is_del else (None if is_e2ee else (row["text"] or ""))
+        ts_val = int(row["ts"])
         return {
             "type": "msg_new",
             "id": mid,
+            "server_msg_id": mid,
             "conversation_id": cid,
             "sender_id": int(row["sender_id"]),
             "sender_username": row.get("sender_username") or "system",
@@ -1367,15 +1433,57 @@ class ChatHub:
             "e2ee": is_e2ee,
             "envelope": None if (is_del or not is_e2ee) else db._parse_attachment(row.get("envelope")),
             "key_id": row.get("key_id"),
-            "text": "This message was deleted" if is_del else (None if is_e2ee else (row["text"] or "")),
+            "text": txt,
+            "content": txt,
             "attachment": None if is_del else db._parse_attachment(row.get("attachment_json")),
             "deleted": is_del,
+            "deleted_for_all_at": row.get("deleted_for_all_at") or row.get("deleted_at"),
+            "deleted_by": row.get("deleted_by"),
+            "forwarded": bool(row.get("forwarded_from_id")),
+            "forwarded_from_id": row.get("forwarded_from_id"),
+            "pinned_at": row.get("pinned_at"),
+            "pinned_by": row.get("pinned_by"),
             "reply_to_id": r_id,
             "reply_preview": None if is_e2ee else (db.get_reply_preview(r_id, cid) if r_id else None),
             "reactions": db.get_message_reactions(mid),
-            "ts": int(row["ts"]),
+            "ts": ts_val,
+            "created_at": ts_val,
             "edited_at": row.get("edited_at"),
         }
+
+    @staticmethod
+    def _as_v2_msg_new(payload: dict[str, Any]) -> dict[str, Any]:
+        return {**payload, "type": "message:new"}
+
+    @staticmethod
+    def _ack_pair(
+        client_msg_id: str,
+        saved: dict[str, Any],
+        status: str,
+        attachment: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        mid = int(saved["id"])
+        ts_val = int(saved["ts"])
+        v1 = {
+            "type": "msg_ack",
+            "client_msg_id": client_msg_id,
+            "id": mid,
+            "ts": ts_val,
+            "status": status,
+        }
+        v2 = {
+            "type": "message:ack",
+            "client_msg_id": client_msg_id,
+            "id": mid,
+            "server_msg_id": mid,
+            "created_at": ts_val,
+            "ts": ts_val,
+            "status": status,
+        }
+        if attachment is not None:
+            v1["attachment"] = attachment
+            v2["attachment"] = attachment
+        return v1, v2
 
     def notify_key_changed(self, user_id: int, display_name: str, new_key_id: str) -> None:
         """Insert a security-code-changed system message into every DM and notify peers."""
@@ -1391,8 +1499,9 @@ class ChatHub:
             )
             if not is_dup:
                 payload = self._format_msg_new(saved)
-                self.send_to_user(user_id, payload)
-                self.send_to_user(peer_id, payload)
+                v2_payload = self._as_v2_msg_new(payload)
+                self.send_to_user_protocol(user_id, payload, v2_payload)
+                self.send_to_user_protocol(peer_id, payload, v2_payload)
             ev = {
                 "type": "key_changed",
                 "user_id": user_id,
@@ -1434,7 +1543,8 @@ class ChatHub:
                 break
             delivered_by_sender_conv: dict[tuple[int, int], list[int]] = {}
             for m in batch:
-                self._send_safe(client, self._format_msg_new(m))
+                v1_m = self._format_msg_new(m)
+                self._send_safe(client, self._as_v2_msg_new(v1_m) if client.protocol == "v2" else v1_m)
                 newly = db.mark_message_delivered(int(m["id"]), uid)
                 if newly:
                     key = (int(m["sender_id"]), int(m["conversation_id"]))
@@ -1449,12 +1559,20 @@ class ChatHub:
                     in {"delivered", "read"}
                 ]
                 if ready_ids:
-                    self.send_to_user(
+                    self.send_to_user_protocol(
                         sender_id,
                         {
                             "type": "receipt",
                             "conversation_id": conv_id,
                             "message_ids": ready_ids,
+                            "status": "delivered",
+                            "user_id": uid,
+                        },
+                        {
+                            "type": "message:delivered",
+                            "conversation_id": conv_id,
+                            "message_ids": ready_ids,
+                            "message_id": ready_ids[-1],
                             "status": "delivered",
                             "user_id": uid,
                         },
@@ -1486,12 +1604,20 @@ class ChatHub:
                 if db.get_message_tick_status(mid, sid, member_ids, allow_read_ticks=True) == "read"
             ]
             if read_ids:
-                self.send_to_user(
+                self.send_to_user_protocol(
                     sid,
                     {
                         "type": "receipt",
                         "conversation_id": conversation_id,
                         "message_ids": read_ids,
+                        "status": "read",
+                        "user_id": reader_id,
+                    },
+                    {
+                        "type": "message:read",
+                        "conversation_id": conversation_id,
+                        "message_ids": read_ids,
+                        "last_read_message_id": max(read_ids),
                         "status": "read",
                         "user_id": reader_id,
                     },
@@ -1543,44 +1669,29 @@ class ChatHub:
 
         if is_dup:
             tick = db.get_message_tick_status(int(saved["id"]), uid, member_ids, allow_read_ticks=sender_rr)
-            self._send_safe(
-                client,
-                {
-                    "type": "msg_ack",
-                    "client_msg_id": client_msg_id,
-                    "id": int(saved["id"]),
-                    "ts": int(saved["ts"]),
-                    "status": tick,
-                    "attachment": attachment,
-                },
-            )
+            v1_ack, v2_ack = self._ack_pair(client_msg_id, saved, tick, attachment=attachment)
+            self._send_safe(client, v2_ack if client.protocol == "v2" else v1_ack)
             return
 
         payload = self._format_msg_new(saved)
+        v2_payload = self._as_v2_msg_new(payload)
         conv_row = db._run_query("SELECT type FROM conversations WHERE id = ?", (conv_id,), fetch="one")
         conv_type = conv_row["type"] if conv_row else "group"
         for m_uid in member_ids:
             if m_uid != uid and conv_type == "dm" and db.is_blocked(m_uid, uid):
                 continue
-            out_p = payload
+            out_v1 = payload
+            out_v2 = v2_payload
             if m_uid != uid and db.is_blocked(m_uid, uid):
-                out_p = {**payload, "blocked_sender": True}
-            delivered = self.send_to_user(m_uid, out_p)
+                out_v1 = {**payload, "blocked_sender": True}
+                out_v2 = {**v2_payload, "blocked_sender": True}
+            delivered = self.send_to_user_protocol(m_uid, out_v1, out_v2)
             if m_uid != uid and delivered:
                 db.mark_message_delivered(int(saved["id"]), m_uid)
 
         tick = db.get_message_tick_status(int(saved["id"]), uid, member_ids, allow_read_ticks=sender_rr)
-        self.send_to_user(
-            uid,
-            {
-                "type": "msg_ack",
-                "client_msg_id": client_msg_id,
-                "id": int(saved["id"]),
-                "ts": int(saved["ts"]),
-                "status": tick,
-                "attachment": attachment,
-            },
-        )
+        v1_ack, v2_ack = self._ack_pair(client_msg_id, saved, tick, attachment=attachment)
+        self.send_to_user_protocol(uid, v1_ack, v2_ack)
 
     def _handle_msg_send(self, client: Client, msg: dict[str, Any]) -> None:
         """Handle conversation-based msg_send with idempotency, receipts, and security checks."""
@@ -1635,7 +1746,20 @@ class ChatHub:
                 self._send_safe(client, {"type": "error", "text": "Server is currently in global read-only mode."})
                 return
 
-            reply_to = msg.get("reply_to") if isinstance(msg.get("reply_to"), int) else None
+            reply_to = (
+                msg.get("reply_to")
+                if isinstance(msg.get("reply_to"), int)
+                else (
+                    msg.get("reply_to_id")
+                    if isinstance(msg.get("reply_to_id"), int)
+                    else (
+                        msg.get("reply_to_message_id")
+                        if isinstance(msg.get("reply_to_message_id"), int)
+                        else None
+                    )
+                )
+            )
+            fwd_from = msg.get("forwarded_from_id") if isinstance(msg.get("forwarded_from_id"), int) else None
             try:
                 saved, is_dup = db.save_conv_message(
                     conv_id,
@@ -1647,6 +1771,7 @@ class ChatHub:
                     e2ee=True,
                     envelope=env,
                     key_id=env["sender_key_id"],
+                    forwarded_from_id=fwd_from,
                 )
             except ValueError as exc:
                 self._send_safe(client, {"type": "error", "text": str(exc)})
@@ -1670,7 +1795,8 @@ class ChatHub:
                 )
                 return
 
-            raw_text = str(msg.get("text", ""))
+            raw_val = msg.get("text") if msg.get("text") is not None else msg.get("content", "")
+            raw_text = str(raw_val)
             if msg.get("enc") is True:
                 if client.aes_key is None:
                     self._send_safe(client, {"type": "error", "text": "No AES key exchanged yet."})
@@ -1730,11 +1856,30 @@ class ChatHub:
             kind = str(msg.get("kind") or "text")
             if kind not in {"text", "system", "file"}:
                 kind = "text"
-            reply_to = msg.get("reply_to") if isinstance(msg.get("reply_to"), int) else None
+            reply_to = (
+                msg.get("reply_to")
+                if isinstance(msg.get("reply_to"), int)
+                else (
+                    msg.get("reply_to_id")
+                    if isinstance(msg.get("reply_to_id"), int)
+                    else (
+                        msg.get("reply_to_message_id")
+                        if isinstance(msg.get("reply_to_message_id"), int)
+                        else None
+                    )
+                )
+            )
+            fwd_from = msg.get("forwarded_from_id") if isinstance(msg.get("forwarded_from_id"), int) else None
 
             try:
                 saved, is_dup = db.save_conv_message(
-                    conv_id, uid, client_msg_id, text, kind=kind, reply_to_id=reply_to
+                    conv_id,
+                    uid,
+                    client_msg_id,
+                    text,
+                    kind=kind,
+                    reply_to_id=reply_to,
+                    forwarded_from_id=fwd_from,
                 )
             except ValueError as exc:
                 self._send_safe(client, {"type": "error", "text": str(exc)})
@@ -1744,43 +1889,85 @@ class ChatHub:
 
         if is_dup:
             tick = db.get_message_tick_status(int(saved["id"]), uid, member_ids, allow_read_ticks=sender_rr)
-            self._send_safe(
-                client,
-                {
-                    "type": "msg_ack",
-                    "client_msg_id": client_msg_id,
-                    "id": int(saved["id"]),
-                    "ts": int(saved["ts"]),
-                    "status": tick,
-                },
-            )
+            v1_ack, v2_ack = self._ack_pair(client_msg_id, saved, tick)
+            self._send_safe(client, v2_ack if client.protocol == "v2" else v1_ack)
             return
 
         payload = self._format_msg_new(saved)
+        v2_payload = self._as_v2_msg_new(payload)
         conv_row = db._run_query("SELECT type FROM conversations WHERE id = ?", (conv_id,), fetch="one")
         conv_type = conv_row["type"] if conv_row else "group"
         for m_uid in member_ids:
             if m_uid != uid and conv_type == "dm" and db.is_blocked(m_uid, uid):
                 # Silently do not deliver DM to blocker (sender only ever sees single tick)
                 continue
-            out_p = payload
+            out_v1 = payload
+            out_v2 = v2_payload
             if m_uid != uid and db.is_blocked(m_uid, uid):
-                out_p = {**payload, "blocked_sender": True}
-            delivered = self.send_to_user(m_uid, out_p)
+                out_v1 = {**payload, "blocked_sender": True}
+                out_v2 = {**v2_payload, "blocked_sender": True}
+            delivered = self.send_to_user_protocol(m_uid, out_v1, out_v2)
             if m_uid != uid and delivered:
                 db.mark_message_delivered(int(saved["id"]), m_uid)
 
         tick = db.get_message_tick_status(int(saved["id"]), uid, member_ids, allow_read_ticks=sender_rr)
-        self.send_to_user(
-            uid,
-            {
-                "type": "msg_ack",
-                "client_msg_id": client_msg_id,
-                "id": int(saved["id"]),
-                "ts": int(saved["ts"]),
-                "status": tick,
-            },
-        )
+        v1_ack, v2_ack = self._ack_pair(client_msg_id, saved, tick)
+        self.send_to_user_protocol(uid, v1_ack, v2_ack)
+
+    def _handle_message_delivered(self, client: Client, msg: dict[str, Any]) -> None:
+        """Record client-acknowledged message delivery and notify online senders."""
+        if client.user_id is None:
+            return
+        uid = client.user_id
+        conv_id = msg.get("conversation_id")
+        if not isinstance(conv_id, int) or not db.is_conversation_member(conv_id, uid):
+            return
+        raw_ids = msg.get("message_ids")
+        if isinstance(raw_ids, list) and raw_ids:
+            mids = [int(x) for x in raw_ids if isinstance(x, int)]
+        elif isinstance(msg.get("message_id"), int):
+            mids = [int(msg["message_id"])]
+        elif isinstance(msg.get("id"), int):
+            mids = [int(msg["id"])]
+        else:
+            return
+        if not mids:
+            return
+        member_ids = db.get_conversation_member_ids(conv_id)
+        by_sender: dict[int, list[int]] = {}
+        for mid in mids:
+            row = db.get_message_by_id(mid)
+            if row is None or int(row["conversation_id"]) != conv_id or int(row["sender_id"]) == uid:
+                continue
+            if row.get("deleted_at") is not None:
+                continue
+            if db.mark_message_delivered(mid, uid):
+                by_sender.setdefault(int(row["sender_id"]), []).append(mid)
+        for sid, smids in by_sender.items():
+            ready_ids = [
+                mid
+                for mid in smids
+                if db.get_message_tick_status(mid, sid, member_ids, allow_read_ticks=False) in {"delivered", "read"}
+            ]
+            if ready_ids:
+                self.send_to_user_protocol(
+                    sid,
+                    {
+                        "type": "receipt",
+                        "conversation_id": conv_id,
+                        "message_ids": ready_ids,
+                        "status": "delivered",
+                        "user_id": uid,
+                    },
+                    {
+                        "type": "message:delivered",
+                        "conversation_id": conv_id,
+                        "message_ids": ready_ids,
+                        "message_id": ready_ids[-1],
+                        "status": "delivered",
+                        "user_id": uid,
+                    },
+                )
 
     def _handle_receipt(self, client: Client, msg: dict[str, Any]) -> None:
         """Handle read receipt from a client."""
@@ -1789,10 +1976,14 @@ class ChatHub:
         conv_id = msg.get("conversation_id")
         if not isinstance(conv_id, int) or not db.is_conversation_member(conv_id, client.user_id):
             return
-        if msg.get("status") != "read":
+        if msg.get("type") != "message:read" and msg.get("status") != "read":
             return
         mids = msg.get("message_ids")
         up_to = msg.get("up_to_id")
+        if up_to is None:
+            up_to = msg.get("last_read_message_id")
+        if up_to is None:
+            up_to = msg.get("message_id")
         if isinstance(mids, list) and mids:
             max_id = max(int(x) for x in mids if isinstance(x, int))
         elif isinstance(up_to, int):
@@ -1809,28 +2000,40 @@ class ChatHub:
         conv_id = msg.get("conversation_id")
         if not isinstance(conv_id, int) or not db.is_conversation_member(conv_id, client.user_id):
             return
+        mtype = msg.get("type")
+        is_on = True if mtype == "typing:start" else (False if mtype == "typing:stop" else bool(msg.get("on", True)))
         now = time.monotonic()
         key = (client.user_id, conv_id)
         with self._lock:
             last = self._typing_last.get(key, 0.0)
-            if now - last < 2.0 and msg.get("on", True):
+            if now - last < 2.0 and is_on:
                 return
             self._typing_last[key] = now
-        ev = {
+        u_row = db.get_user_by_id(client.user_id)
+        disp = (u_row.get("display_name") if u_row else None) or client.nickname
+        v1_ev = {
             "type": "typing",
             "conversation_id": conv_id,
             "user_id": client.user_id,
-            "on": bool(msg.get("on", True)),
+            "display_name": disp,
+            "on": is_on,
+        }
+        v2_ev = {
+            "type": "typing:start" if is_on else "typing:stop",
+            "conversation_id": conv_id,
+            "user_id": client.user_id,
+            "display_name": disp,
+            "on": is_on,
         }
         for m_uid in db.get_conversation_member_ids(conv_id):
             if m_uid != client.user_id and not db._is_blocked_between(client.user_id, m_uid):
-                self.send_to_user(m_uid, ev)
+                self.send_to_user_protocol(m_uid, v1_ev, v2_ev)
 
     def _handle_msg_edit(self, client: Client, msg: dict[str, Any]) -> None:
         """Edit an existing text message within edit_window_minutes."""
         if client.user_id is None:
             return
-        msg_id = msg.get("id")
+        msg_id = msg.get("id") if isinstance(msg.get("id"), int) else msg.get("message_id")
         if not isinstance(msg_id, int):
             self._send_safe(client, {"type": "error", "text": "Invalid message id."})
             return
@@ -1870,7 +2073,7 @@ class ChatHub:
             except ValueError as exc:
                 self._send_safe(client, {"type": "error", "text": str(exc)})
                 return
-            ev = {
+            v1_ev = {
                 "type": "msg_edited",
                 "id": res["id"],
                 "conversation_id": res["conversation_id"],
@@ -1879,11 +2082,18 @@ class ChatHub:
                 "text": None,
                 "edited_at": res["edited_at"],
             }
+            v2_ev = {
+                **v1_ev,
+                "type": "message:edited",
+                "message_id": res["id"],
+                "content": None,
+            }
             for m_uid in db.get_conversation_member_ids(res["conversation_id"]):
-                self.send_to_user(m_uid, ev)
+                self.send_to_user_protocol(m_uid, v1_ev, v2_ev)
             return
 
-        text = str(msg.get("text") or "").strip()
+        raw_txt = msg.get("text") if msg.get("text") is not None else msg.get("content", "")
+        text = str(raw_txt or "").strip()
         if not text:
             self._send_safe(client, {"type": "error", "text": "Edited message cannot be empty."})
             return
@@ -1929,22 +2139,29 @@ class ChatHub:
             self._send_safe(client, {"type": "error", "text": str(exc)})
             return
 
-        ev = {
+        v1_ev = {
             "type": "msg_edited",
             "id": res["id"],
             "conversation_id": res["conversation_id"],
             "text": res["text"],
             "edited_at": res["edited_at"],
         }
+        v2_ev = {
+            **v1_ev,
+            "type": "message:edited",
+            "message_id": res["id"],
+            "content": res["text"],
+        }
         for m_uid in db.get_conversation_member_ids(res["conversation_id"]):
-            self.send_to_user(m_uid, ev)
+            self.send_to_user_protocol(m_uid, v1_ev, v2_ev)
 
     def _handle_msg_delete(self, client: Client, msg: dict[str, Any]) -> None:
         """Delete a message for self ('me') or for everyone ('all')."""
         if client.user_id is None:
             return
-        msg_id = msg.get("id")
-        scope = str(msg.get("scope") or "me")
+        msg_id = msg.get("id") if isinstance(msg.get("id"), int) else msg.get("message_id")
+        default_scope = "all" if msg.get("type") == "message:unsend" else "me"
+        scope = str(msg.get("scope") or default_scope)
         if not isinstance(msg_id, int) or scope not in {"me", "all"}:
             self._send_safe(client, {"type": "error", "text": "Invalid delete request."})
             return
@@ -1955,9 +2172,10 @@ class ChatHub:
             except ValueError as exc:
                 self._send_safe(client, {"type": "error", "text": str(exc)})
                 return
-            self.send_to_user(
+            self.send_to_user_protocol(
                 client.user_id,
                 {"type": "msg_deleted", "id": msg_id, "conversation_id": conv_id, "scope": "me"},
+                {"type": "message:deleted", "id": msg_id, "message_id": msg_id, "conversation_id": conv_id, "scope": "me"},
             )
             return
 
@@ -1983,15 +2201,25 @@ class ChatHub:
                 detail=f"conv:{conv_id}",
                 ip=client.addr,
             )
-        ev = {"type": "msg_deleted", "id": msg_id, "conversation_id": conv_id, "scope": "all"}
+        del_ts = int(time.time())
+        v1_ev = {"type": "msg_deleted", "id": msg_id, "conversation_id": conv_id, "scope": "all"}
+        v2_ev = {
+            "type": "message:unsent",
+            "id": msg_id,
+            "message_id": msg_id,
+            "conversation_id": conv_id,
+            "scope": "all",
+            "deleted_for_all_at": del_ts,
+            "deleted_by": client.nickname,
+        }
         for m_uid in db.get_conversation_member_ids(conv_id):
-            self.send_to_user(m_uid, ev)
+            self.send_to_user_protocol(m_uid, v1_ev, v2_ev)
 
     def _handle_msg_react(self, client: Client, msg: dict[str, Any]) -> None:
         """Toggle or replace a reaction emoji on a message."""
         if client.user_id is None:
             return
-        msg_id = msg.get("id")
+        msg_id = msg.get("id") if isinstance(msg.get("id"), int) else msg.get("message_id")
         emoji = str(msg.get("emoji") or "")
         if not isinstance(msg_id, int):
             self._send_safe(client, {"type": "error", "text": "Invalid message id."})
@@ -2003,17 +2231,40 @@ class ChatHub:
             return
 
         for m_uid in db.get_conversation_member_ids(conv_id):
-            mine = db.get_message_reactions(msg_id, viewer_id=m_uid)["mine"]
-            self.send_to_user(
-                m_uid,
-                {
-                    "type": "reaction_update",
-                    "id": msg_id,
-                    "conversation_id": conv_id,
-                    "counts": counts,
-                    "mine": mine,
-                },
-            )
+            rdata = db.get_message_reactions(msg_id, viewer_id=m_uid)
+            v1_ev = {
+                "type": "reaction_update",
+                "id": msg_id,
+                "conversation_id": conv_id,
+                "counts": counts,
+                "mine": rdata["mine"],
+                "details": rdata["details"],
+            }
+            v2_ev = {
+                **v1_ev,
+                "type": "reaction:update",
+                "message_id": msg_id,
+            }
+            self.send_to_user_protocol(m_uid, v1_ev, v2_ev)
+
+    def _handle_message_pin(self, client: Client, msg: dict[str, Any]) -> None:
+        """Pin or unpin a message in a conversation and broadcast."""
+        if client.user_id is None:
+            return
+        conv_id = msg.get("conversation_id")
+        msg_id = msg.get("message_id") if isinstance(msg.get("message_id"), int) else msg.get("id")
+        pinned = bool(msg.get("pinned", True))
+        if not isinstance(conv_id, int) or not isinstance(msg_id, int):
+            self._send_safe(client, {"type": "error", "text": "Invalid conversation_id or message_id."})
+            return
+        try:
+            res = db.pin_conv_message(conv_id, msg_id, client.user_id, pinned=pinned)
+        except ValueError as exc:
+            self._send_safe(client, {"type": "error", "text": str(exc)})
+            return
+        ev = {"type": "message:pinned", **res}
+        for m_uid in db.get_conversation_member_ids(conv_id):
+            self.send_to_user_protocol(m_uid, ev, ev)
 
     def disconnect_all(self, reason: str = "Disconnected by admin") -> int:
         """Disconnect every currently connected chat client."""

@@ -628,6 +628,11 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
     _migrate_col("messages", "e2ee", "INTEGER NOT NULL DEFAULT 0")
     _migrate_col("messages", "envelope", "TEXT")
     _migrate_col("messages", "key_id", "TEXT")
+    _migrate_col("messages", "forwarded_from_id", int_type)
+    _migrate_col("messages", "pinned_at", int_type)
+    _migrate_col("messages", "pinned_by", int_type)
+    _migrate_col("messages", "deleted_for_all_at", int_type)
+    _migrate_col("user_settings", "show_active", "INTEGER NOT NULL DEFAULT 1")
     _migrate_col("reports", "is_e2ee", "INTEGER NOT NULL DEFAULT 0")
     _migrate_col("reports", "evidence", "TEXT")
 
@@ -640,6 +645,7 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
             exec_fn("ALTER TABLE messages ALTER COLUMN text DROP NOT NULL")
 
     exec_fn("CREATE INDEX IF NOT EXISTS idx_messages_conv_id ON messages (conversation_id, id)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_messages_pinned ON messages (conversation_id, pinned_at)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_user_keys_uid ON user_keys (user_id, revoked_at)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_files_conv ON files (conversation_id, created_at DESC)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_files_msg ON files (message_id)")
@@ -2169,12 +2175,14 @@ def get_user_settings(user_id: int) -> dict[str, Any]:
             "read_receipts": True,
             "discoverable": True,
             "who_can_message": "everyone",
+            "show_active": True,
         }
     return {
         "last_seen_visibility": row["last_seen_visibility"],
         "read_receipts": bool(row["read_receipts"]),
         "discoverable": bool(row["discoverable"]),
         "who_can_message": row["who_can_message"],
+        "show_active": bool(row.get("show_active", 1)),
     }
 
 
@@ -2189,18 +2197,21 @@ def update_user_settings(user_id: int, updates: dict[str, Any]) -> dict[str, Any
         raise ValueError("Invalid who_can_message")
     rr = 1 if bool(updates.get("read_receipts", cur["read_receipts"])) else 0
     disc = 1 if bool(updates.get("discoverable", cur["discoverable"])) else 0
+    sa_raw = updates.get("show_active", cur["show_active"])
+    sa = 1 if bool(sa_raw) else 0
 
     _run_query(
         """
-        INSERT INTO user_settings (user_id, last_seen_visibility, read_receipts, discoverable, who_can_message)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO user_settings (user_id, last_seen_visibility, read_receipts, discoverable, who_can_message, show_active)
+        VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(user_id) DO UPDATE SET
             last_seen_visibility = EXCLUDED.last_seen_visibility,
             read_receipts = EXCLUDED.read_receipts,
             discoverable = EXCLUDED.discoverable,
-            who_can_message = EXCLUDED.who_can_message
+            who_can_message = EXCLUDED.who_can_message,
+            show_active = EXCLUDED.show_active
         """,
-        (user_id, lsv, rr, disc, wcm),
+        (user_id, lsv, rr, disc, wcm, sa),
     )
     return get_user_settings(user_id)
 
@@ -2519,6 +2530,7 @@ def save_conv_message(
     e2ee: bool = False,
     envelope: dict[str, Any] | None = None,
     key_id: str | None = None,
+    forwarded_from_id: int | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Save message idempotently by (sender_id, client_msg_id). Returns (msg_dict, is_duplicate)."""
     existing = _run_query(
@@ -2554,9 +2566,9 @@ def save_conv_message(
             """
             INSERT INTO messages (
                 conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts,
-                attachment_json, e2ee, envelope, key_id
+                attachment_json, e2ee, envelope, key_id, forwarded_from_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
             """,
             (
                 conversation_id,
@@ -2570,6 +2582,7 @@ def save_conv_message(
                 e2ee_flag,
                 env_json,
                 key_id,
+                forwarded_from_id,
             ),
             fetch="one",
         )
@@ -2580,9 +2593,9 @@ def save_conv_message(
                 """
                 INSERT INTO messages (
                     conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts,
-                    attachment_json, e2ee, envelope, key_id
+                    attachment_json, e2ee, envelope, key_id, forwarded_from_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     conversation_id,
@@ -2596,6 +2609,7 @@ def save_conv_message(
                     e2ee_flag,
                     env_json,
                     key_id,
+                    forwarded_from_id,
                 ),
                 fetch="lastrowid",
             )
@@ -2727,16 +2741,16 @@ def get_undelivered_messages_for_user(user_id: int, batch_size: int = 200) -> li
 
 
 def can_see_presence(viewer_id: int, target_id: int) -> bool:
-    """Mutual privacy check: if viewer hides last seen, viewer cannot see target's either."""
+    """Mutual privacy check: if either side disables show_active/last_seen, hide exact active state."""
     if viewer_id == target_id:
         return True
     if _is_blocked_between(viewer_id, target_id):
         return False
     v_set = get_user_settings(viewer_id)
-    if v_set["last_seen_visibility"] == "nobody":
+    if not v_set.get("show_active", True) or v_set["last_seen_visibility"] == "nobody":
         return False
     t_set = get_user_settings(target_id)
-    if t_set["last_seen_visibility"] == "nobody":
+    if not t_set.get("show_active", True) or t_set["last_seen_visibility"] == "nobody":
         return False
     if t_set["last_seen_visibility"] == "contacts" and not _is_in_contacts(target_id, viewer_id):
         return False
@@ -2758,21 +2772,14 @@ def get_shared_conversation_user_ids(user_id: int) -> list[int]:
     return [int(r["user_id"]) for r in rows]
 
 
-def list_user_conversations(user_id: int, online_user_ids: set[int] | None = None) -> list[dict[str, Any]]:
-    """List conversations for user_id ordered pinned first then last_message_id desc."""
+def _hydrate_conversation_rows(
+    user_id: int,
+    rows: list[dict[str, Any]],
+    online_user_ids: set[int] | None = None,
+) -> list[dict[str, Any]]:
     online_set = online_user_ids or set()
-    rows = _run_query(
-        """
-        SELECT c.*, cm.role AS my_role, cm.last_read_message_id, cm.muted_until, cm.pinned, cm.archived
-        FROM conversations c
-        JOIN conversation_members cm ON cm.conversation_id = c.id
-        WHERE cm.user_id = ?
-        ORDER BY cm.pinned DESC, COALESCE(c.last_message_id, 0) DESC, c.id DESC
-        """,
-        (user_id,),
-        fetch="all",
-    )
     my_settings = get_user_settings(user_id)
+    nick_map = get_contact_nickname_map(user_id)
     out = []
     for r in rows:
         cid = int(r["id"])
@@ -2813,9 +2820,11 @@ def list_user_conversations(user_id: int, online_user_ids: set[int] | None = Non
                 "id": int(lm["id"]),
                 "sender_id": int(lm["sender_id"]),
                 "sender_username": lm["sender_username"] or "system",
+                "sender_display_name": lm["sender_display_name"] or lm["sender_username"] or "system",
                 "text": preview_text,
                 "kind": lm["kind"],
                 "e2ee": is_e2ee_msg,
+                "deleted": lm["deleted_at"] is not None,
                 "envelope": None if lm["deleted_at"] is not None else _parse_attachment(lm.get("envelope")),
                 "attachment": att,
                 "ts": int(lm["ts"]),
@@ -2825,14 +2834,15 @@ def list_user_conversations(user_id: int, online_user_ids: set[int] | None = Non
         unread_row = _run_query(
             """
             SELECT COUNT(*) AS cnt
-            FROM messages
-            WHERE conversation_id = ? AND id > ? AND sender_id != ? AND deleted_at IS NULL
+            FROM messages m
+            LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+            WHERE m.conversation_id = ? AND m.id > ? AND m.sender_id != ? AND m.deleted_at IS NULL
+                  AND mh.message_id IS NULL
             """,
-            (cid, int(r["last_read_message_id"] or 0), user_id),
+            (user_id, cid, int(r["last_read_message_id"] or 0), user_id),
             fetch="one",
         )
         other_user = None
-        nick_map = get_contact_nickname_map(user_id)
         if last_msg is not None:
             sid = last_msg["sender_id"]
             last_msg["sender_display_label"] = (
@@ -2860,6 +2870,36 @@ def list_user_conversations(user_id: int, online_user_ids: set[int] | None = Non
                         "is_blocked_by_me": is_blocked(user_id, ou["id"]),
                     }
 
+        member_reads: list[dict[str, Any]] = []
+        if my_settings.get("read_receipts", True):
+            mr_rows = _run_query(
+                """
+                SELECT cm.user_id, cm.last_read_message_id, u.username, u.display_name,
+                       u.avatar_color, u.avatar_data
+                FROM conversation_members cm
+                JOIN users u ON u.id = cm.user_id
+                WHERE cm.conversation_id = ? AND cm.user_id != ? AND cm.last_read_message_id > 0
+                """,
+                (cid, user_id),
+                fetch="all",
+            )
+            for mr in mr_rows:
+                muid = int(mr["user_id"])
+                if _is_blocked_between(user_id, muid):
+                    continue
+                if not get_user_settings(muid).get("read_receipts", True):
+                    continue
+                member_reads.append(
+                    {
+                        "user_id": muid,
+                        "last_read_message_id": int(mr["last_read_message_id"]),
+                        "username": mr["username"],
+                        "display_name": nick_map.get(muid) or mr["display_name"] or mr["username"],
+                        "avatar_color": int(mr["avatar_color"] or 0),
+                        "avatar_data": mr["avatar_data"],
+                    }
+                )
+
         dm_e2ee = False
         if r["type"] == "dm" and other_user is not None:
             dm_e2ee = bool(get_active_user_key(user_id) and get_active_user_key(other_user["id"]))
@@ -2886,9 +2926,76 @@ def list_user_conversations(user_id: int, online_user_ids: set[int] | None = Non
                 "admins_edit_only": bool(r.get("admins_edit_only", 1)),
                 "theme_id": str(r.get("theme_id") or "default_blue"),
                 "quick_emoji": str(r.get("quick_emoji") or "👍"),
+                "member_reads": member_reads,
+                "pinned_messages": get_pinned_messages(cid, user_id),
             }
         )
     return out
+
+
+def list_user_conversations(user_id: int, online_user_ids: set[int] | None = None) -> list[dict[str, Any]]:
+    """List conversations for user_id ordered pinned first then last_message_id desc."""
+    rows = _run_query(
+        """
+        SELECT c.*, cm.role AS my_role, cm.last_read_message_id, cm.muted_until, cm.pinned, cm.archived
+        FROM conversations c
+        JOIN conversation_members cm ON cm.conversation_id = c.id
+        WHERE cm.user_id = ?
+        ORDER BY cm.pinned DESC, COALESCE(c.last_message_id, 0) DESC, c.id DESC
+        """,
+        (user_id,),
+        fetch="all",
+    )
+    return _hydrate_conversation_rows(user_id, rows, online_user_ids=online_user_ids)
+
+
+def list_user_conversations_paged(
+    user_id: int,
+    online_user_ids: set[int] | None = None,
+    cursor: str | None = None,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Keyset cursor-paginated conversations list returning {items, next_cursor}."""
+    limit = max(1, min(100, int(limit)))
+    params: list[Any] = [user_id]
+    cursor_sql = ""
+    if cursor:
+        parts = str(cursor).split(":")
+        if len(parts) != 3:
+            raise ValueError("Invalid conversation cursor")
+        try:
+            c_pinned, c_lm, c_id = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError as exc:
+            raise ValueError("Invalid conversation cursor") from exc
+        cursor_sql = """
+            AND (
+                cm.pinned < ?
+                OR (cm.pinned = ? AND COALESCE(c.last_message_id, 0) < ?)
+                OR (cm.pinned = ? AND COALESCE(c.last_message_id, 0) = ? AND c.id < ?)
+            )
+        """
+        params.extend([c_pinned, c_pinned, c_lm, c_pinned, c_lm, c_id])
+    params.append(limit + 1)
+    rows = _run_query(
+        f"""
+        SELECT c.*, cm.role AS my_role, cm.last_read_message_id, cm.muted_until, cm.pinned, cm.archived
+        FROM conversations c
+        JOIN conversation_members cm ON cm.conversation_id = c.id
+        WHERE cm.user_id = ? {cursor_sql}
+        ORDER BY cm.pinned DESC, COALESCE(c.last_message_id, 0) DESC, c.id DESC
+        LIMIT ?
+        """,
+        tuple(params),
+        fetch="all",
+    )
+    has_more = len(rows) > limit
+    page_rows = rows[:limit]
+    items = _hydrate_conversation_rows(user_id, page_rows, online_user_ids=online_user_ids)
+    next_cursor = None
+    if has_more and page_rows:
+        last_r = page_rows[-1]
+        next_cursor = f"{int(bool(last_r['pinned']))}:{int(last_r.get('last_message_id') or 0)}:{int(last_r['id'])}"
+    return {"items": items, "next_cursor": next_cursor}
 
 
 def get_conversation_messages(
@@ -2950,13 +3057,21 @@ def get_conversation_messages(
                 "envelope": None if (is_del or not is_e2ee_row) else _parse_attachment(r.get("envelope")),
                 "key_id": r.get("key_id"),
                 "text": "This message was deleted" if is_del else (None if is_e2ee_row else (r["text"] or "")),
+                "content": "This message was deleted" if is_del else (None if is_e2ee_row else (r["text"] or "")),
                 "attachment": None if is_del else _parse_attachment(r.get("attachment_json")),
                 "deleted": is_del,
+                "deleted_for_all_at": r.get("deleted_for_all_at") or r.get("deleted_at"),
+                "deleted_by": r.get("deleted_by"),
+                "forwarded": bool(r.get("forwarded_from_id")),
+                "forwarded_from_id": r.get("forwarded_from_id"),
+                "pinned_at": r.get("pinned_at"),
+                "pinned_by": r.get("pinned_by"),
                 "blocked_sender": sid in blocked_ids,
                 "reply_to_id": r["reply_to_id"],
                 "reply_preview": get_reply_preview(r["reply_to_id"], conversation_id) if r["reply_to_id"] else None,
                 "reactions": get_message_reactions(mid, viewer_id=user_id),
                 "ts": int(r["ts"]),
+                "created_at": int(r["ts"]),
                 "edited_at": r["edited_at"],
                 "tick": tick,
             }
@@ -3288,7 +3403,14 @@ def resolve_invite_code(code: str, viewer_id: int) -> dict[str, Any] | None:
 
 # --- Phase 14C: Edit, Delete, Reply, Reactions & Message Info ---
 
-ALLOWED_REACTION_EMOJIS = ("👍", "❤️", "😂", "😮", "😢", "🙏")
+ALLOWED_REACTION_EMOJIS = ("❤️", "😆", "😮", "😢", "😠", "👍", "😂", "🙏")
+
+
+def _validate_reaction_emoji(emoji: str) -> str:
+    clean = "".join(ch for ch in str(emoji or "") if ord(ch) >= 32 and ord(ch) != 127).strip()
+    if not clean or len(clean) > 16 or any(ch.isspace() or ch in "<>&\"'/\\" or (ch.isascii() and ch.isalpha()) for ch in clean):
+        raise ValueError("Unsupported reaction emoji.")
+    return clean
 
 
 def get_message_by_id(message_id: int) -> dict[str, Any] | None:
@@ -3411,8 +3533,13 @@ def delete_message_for_everyone(
             raise ValueError("Delete for everyone time limit has expired.")
     now = int(time.time())
     _run_query(
-        "UPDATE messages SET deleted_at = ?, deleted_by = ? WHERE id = ?",
-        (now, actor_username, message_id),
+        """
+        UPDATE messages
+        SET deleted_at = ?, deleted_for_all_at = ?, deleted_by = ?,
+            text = NULL, envelope = NULL, attachment_json = NULL
+        WHERE id = ?
+        """,
+        (now, now, actor_username, message_id),
     )
     # Mark any linked attachment file deleted and unlink from uploads/
     linked_files = _run_query(
@@ -3502,26 +3629,46 @@ def get_conversation_media(
 
 
 def get_message_reactions(message_id: int, viewer_id: int | None = None) -> dict[str, Any]:
-    """Return {counts: {emoji: count}, mine: emoji|None} for message_id."""
+    """Return {counts: {emoji: count}, mine: emoji|None, details: [...]} for message_id."""
     rows = _run_query(
-        "SELECT user_id, emoji FROM reactions WHERE message_id = ?",
+        """
+        SELECT r.user_id, r.emoji, r.created_at, u.username, u.display_name,
+               u.avatar_color, u.avatar_data
+        FROM reactions r
+        LEFT JOIN users u ON u.id = r.user_id
+        WHERE r.message_id = ?
+        ORDER BY r.created_at ASC
+        """,
         (message_id,),
         fetch="all",
     )
     counts: dict[str, int] = {}
     mine: str | None = None
+    details: list[dict[str, Any]] = []
     for r in rows:
         em = r["emoji"]
         counts[em] = counts.get(em, 0) + 1
-        if viewer_id is not None and int(r["user_id"]) == viewer_id:
+        uid = int(r["user_id"])
+        if viewer_id is not None and uid == viewer_id:
             mine = em
-    return {"counts": counts, "mine": mine}
+        uname = r.get("username") or "user"
+        details.append(
+            {
+                "emoji": em,
+                "user_id": uid,
+                "username": uname,
+                "display_name": r.get("display_name") or uname,
+                "avatar_color": int(r.get("avatar_color") or 0),
+                "avatar_data": r.get("avatar_data"),
+                "created_at": int(r["created_at"]),
+            }
+        )
+    return {"counts": counts, "mine": mine, "details": details}
 
 
 def toggle_message_reaction(message_id: int, user_id: int, emoji: str) -> tuple[int, dict[str, int]]:
     """Toggle or replace a reaction emoji on message_id. Returns (conversation_id, counts)."""
-    if emoji not in ALLOWED_REACTION_EMOJIS:
-        raise ValueError("Unsupported reaction emoji.")
+    clean_emoji = _validate_reaction_emoji(emoji)
     row = get_message_by_id(message_id)
     if row is None or not is_conversation_member(int(row["conversation_id"]), user_id):
         raise ValueError("Message not found.")
@@ -3532,7 +3679,7 @@ def toggle_message_reaction(message_id: int, user_id: int, emoji: str) -> tuple[
         (message_id, user_id),
         fetch="one",
     )
-    if existing is not None and existing["emoji"] == emoji:
+    if existing is not None and existing["emoji"] == clean_emoji:
         _run_query(
             "DELETE FROM reactions WHERE message_id = ? AND user_id = ?",
             (message_id, user_id),
@@ -3546,10 +3693,166 @@ def toggle_message_reaction(message_id: int, user_id: int, emoji: str) -> tuple[
                 emoji = EXCLUDED.emoji,
                 created_at = EXCLUDED.created_at
             """,
-            (message_id, user_id, emoji, int(time.time())),
+            (message_id, user_id, clean_emoji, int(time.time())),
         )
     info = get_message_reactions(message_id)
     return int(row["conversation_id"]), info["counts"]
+
+
+def get_pinned_messages(conversation_id: int, user_id: int) -> list[dict[str, Any]]:
+    """Return pinned non-deleted, non-hidden messages for conversation_id (newest pinned first)."""
+    rows = _run_query(
+        """
+        SELECT m.id, m.conversation_id, m.sender_id, m.kind, m.text, m.e2ee, m.ts,
+               m.pinned_at, m.pinned_by, m.attachment_json,
+               u.username AS sender_username, u.display_name AS sender_display_name
+        FROM messages m
+        LEFT JOIN users u ON u.id = m.sender_id
+        LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+        WHERE m.conversation_id = ? AND m.pinned_at IS NOT NULL AND m.deleted_at IS NULL
+              AND mh.message_id IS NULL
+        ORDER BY m.pinned_at DESC, m.id DESC
+        """,
+        (user_id, conversation_id),
+        fetch="all",
+    )
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        is_e2ee = bool(r.get("e2ee"))
+        att = _parse_attachment(r.get("attachment_json"))
+        preview = "🔒 Encrypted message" if is_e2ee else (r["text"] or "")
+        if not preview and r["kind"] == "file" and att:
+            preview = f"📎 {att.get('name') or att.get('kind') or 'Attachment'}"
+        out.append(
+            {
+                "id": int(r["id"]),
+                "conversation_id": int(r["conversation_id"]),
+                "sender_id": int(r["sender_id"]),
+                "sender_username": r["sender_username"] or "system",
+                "sender_display_name": r["sender_display_name"] or r["sender_username"] or "system",
+                "kind": r["kind"],
+                "e2ee": is_e2ee,
+                "text": preview[:140],
+                "ts": int(r["ts"]),
+                "pinned_at": int(r["pinned_at"]),
+                "pinned_by": int(r["pinned_by"]) if r.get("pinned_by") is not None else None,
+            }
+        )
+    return out
+
+
+def pin_conv_message(conversation_id: int, message_id: int, user_id: int, pinned: bool = True) -> dict[str, Any]:
+    """Pin or unpin a message inside a conversation."""
+    if not is_conversation_member(conversation_id, user_id):
+        raise ValueError("Conversation not found.")
+    row = get_message_by_id(message_id)
+    if row is None or int(row["conversation_id"]) != conversation_id:
+        raise ValueError("Message not found.")
+    if row["deleted_at"] is not None and pinned:
+        raise ValueError("Cannot pin a deleted message.")
+    now = int(time.time()) if pinned else None
+    p_by = user_id if pinned else None
+    _run_query(
+        "UPDATE messages SET pinned_at = ?, pinned_by = ? WHERE id = ?",
+        (now, p_by, message_id),
+    )
+    pinned_list = get_pinned_messages(conversation_id, user_id)
+    target_item = next((p for p in pinned_list if p["id"] == message_id), None)
+    return {
+        "conversation_id": conversation_id,
+        "message_id": message_id,
+        "pinned": bool(pinned),
+        "pinned_at": now,
+        "pinned_by": p_by,
+        "pinned_message": target_item,
+        "pinned_messages": pinned_list,
+    }
+
+
+def forward_conv_message(
+    source_msg_id: int,
+    target_conv_ids: list[int],
+    sender_id: int,
+    client_msg_ids: dict[int, str] | None = None,
+    envelopes: dict[int, dict[str, Any]] | None = None,
+    plaintext: str | None = None,
+) -> list[dict[str, Any]]:
+    """Forward a readable message to one or more conversations the user belongs to."""
+    src = get_message_by_id(source_msg_id)
+    if src is None or not is_conversation_member(int(src["conversation_id"]), sender_id):
+        raise ValueError("Source message not found.")
+    hidden = _run_query(
+        "SELECT 1 FROM message_hidden WHERE user_id = ? AND message_id = ?",
+        (sender_id, source_msg_id),
+        fetch="one",
+    )
+    if hidden is not None or src.get("deleted_at") is not None:
+        raise ValueError("Cannot forward an unavailable or deleted message.")
+
+    clean_targets = []
+    seen_targets: set[int] = set()
+    for cid in target_conv_ids:
+        icid = int(cid)
+        if icid not in seen_targets:
+            seen_targets.add(icid)
+            clean_targets.append(icid)
+    if not clean_targets:
+        raise ValueError("Select at least one destination conversation.")
+
+    src_e2ee = bool(src.get("e2ee"))
+    src_att = _parse_attachment(src.get("attachment_json"))
+    src_text = (plaintext if (src_e2ee and plaintext is not None) else (src.get("text") or ""))
+    src_kind = src.get("kind") or "text"
+    settings = get_runtime_settings()
+    user_row = get_user_by_id(sender_id)
+    is_admin = bool(user_row and user_row.get("role") in {"admin", "moderator"})
+    if not src_e2ee and not is_admin and not src_text and src_att is None:
+        raise ValueError("Empty message cannot be forwarded.")
+
+    forwarded_rows: list[dict[str, Any]] = []
+    for t_cid in clean_targets:
+        conv_info = get_conversation_for_user(t_cid, sender_id)
+        if conv_info is None:
+            raise ValueError(f"Conversation {t_cid} not found.")
+        if conv_info["type"] == "group":
+            if conv_info.get("announce_only") and conv_info.get("my_role") != "admin" and not is_admin:
+                raise ValueError(f"Only group admins can send messages in '{conv_info.get('name', 'group')}'.")
+            rmeta = get_room_meta(conv_info.get("name", ""))
+            if rmeta and rmeta["read_only"] and not is_admin:
+                raise ValueError(f"Group '{conv_info.get('name', 'group')}' is read-only.")
+
+        cmid = (client_msg_ids or {}).get(t_cid) or f"fwd-{sender_id}-{t_cid}-{source_msg_id}-{int(time.time() * 1000)}"
+        env_for_target = (envelopes or {}).get(t_cid)
+        if env_for_target is not None:
+            saved, _ = save_conv_message(
+                t_cid,
+                sender_id,
+                str(cmid),
+                None,
+                kind="text",
+                e2ee=True,
+                envelope=env_for_target,
+                key_id=str(env_for_target.get("sender_key_id") or ""),
+                forwarded_from_id=source_msg_id,
+            )
+        else:
+            if src_e2ee and plaintext is None:
+                raise ValueError("Encrypted DM messages require client-encrypted payload or plaintext for group target.")
+            if conv_info["type"] == "dm" and settings.get("require_e2ee_for_dm", True):
+                mids = get_conversation_member_ids(t_cid)
+                if len(mids) == 2 and all(get_active_user_key(m) is not None for m in mids):
+                    raise ValueError("End-to-end encryption envelope required for encrypted DM target.")
+            saved, _ = save_conv_message(
+                t_cid,
+                sender_id,
+                str(cmid),
+                src_text,
+                kind=src_kind,
+                attachment=src_att,
+                forwarded_from_id=source_msg_id,
+            )
+        forwarded_rows.append(saved)
+    return forwarded_rows
 
 
 def get_message_delivery_info(message_id: int, requester_id: int) -> dict[str, Any] | None:

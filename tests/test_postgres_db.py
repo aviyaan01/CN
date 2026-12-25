@@ -116,6 +116,11 @@ def test_init_db_postgres_uses_single_connection_and_skips_redundant_alters(monk
                     ("messages", "e2ee"),
                     ("messages", "envelope"),
                     ("messages", "key_id"),
+                    ("messages", "forwarded_from_id"),
+                    ("messages", "pinned_at"),
+                    ("messages", "pinned_by"),
+                    ("messages", "deleted_for_all_at"),
+                    ("user_settings", "show_active"),
                     ("reports", "is_e2ee"),
                     ("reports", "evidence"),
                 ]

@@ -1,5 +1,6 @@
 import { createAttachmentsController, crc32Bytes } from "/static/js/attachments.js";
 import { createE2eeController } from "/static/js/e2ee.js";
+import { localdb } from "/static/js/localdb.js";
 import { apiUrl, initTheme, toast, toggleTheme, wsUrl } from "/static/js/ui.js";
 
 const SESSION_KEY = "netchat_user_token";
@@ -23,6 +24,12 @@ const AVATAR_GRADIENTS = [
   "linear-gradient(135deg,#64748b,#334155)",
 ];
 const EMOJIS = ["😊", "👋", "👍", "❤️", "😂", "🎉", "🔥", "🙏", "😢", "😮", "✅", "🚀"];
+const FULL_REACTION_EMOJIS = [
+  "❤️", "😆", "😮", "😢", "😠", "👍", "😂",
+  "🙏", "🔥", "🎉", "🥳", "😍", "🤩", "😭",
+  "🤯", "💯", "👏", "🙌", "🫶", "💔", "👀",
+  "💀", "✨", "🚀", "✅", "❌", "🤔", "😴",
+];
 const CHAT_THEMES = [
   { id: "default_blue", label: "Classic", swatch: "#0084FF" },
   { id: "messenger_gradient", label: "Messenger", swatch: "linear-gradient(135deg, #0099FF, #A033FF)" },
@@ -41,19 +48,42 @@ let infoDrawerOpen = false;
 
 // Conversations & messages state
 let conversations = []; // ordered list from server
+let conversationsNextCursor = null;
+let conversationsLoadingMore = false;
 let convMessages = new Map(); // convId -> array of msgs (oldest -> newest)
 let convHasMore = new Map(); // convId -> bool
 let loadingOlder = false;
 let activeConvId = null;
 let outbox = new Map(); // client_msg_id -> msg obj
-let typingState = new Map(); // convId -> timer
+let typingState = new Map(); // convId -> Map<userId, { name, timer }>
 let lastTypingSentAt = 0;
+let typingStopTimer = null;
+let onlineListenerAttached = false;
+let pinnedCycleIdx = 0;
 let ctxTargetConv = null;
 let replyToMsg = null;
 let editingMsg = null;
 let msgMenuTarget = null;
 let deleteTargetMsg = null;
-const ALLOWED_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+let forwardTargetMsg = null;
+let reactPopoverTargetMsg = null;
+const ALLOWED_REACTIONS = ["❤️", "😆", "😮", "😢", "😠", "👍"];
+
+function uuidv4() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
 let usernameAvailable = false;
 let displayEditedManually = false;
@@ -189,25 +219,41 @@ function makeTickSvg(status, onRetry = null) {
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("fill", "none");
   svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "2.2");
+  svg.setAttribute("stroke-width", "2.1");
   svg.setAttribute("class", `tick-svg ${status === "read" ? "tick-read" : ""}`);
 
-  if (status === "pending") {
+  if (status === "pending" || status === "sending") {
+    svg.setAttribute("title", "Sending");
     const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-    c.setAttribute("cx", "12"); c.setAttribute("cy", "12"); c.setAttribute("r", "9");
-    const p = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
-    p.setAttribute("points", "12 7 12 12 15 14");
-    svg.append(c, p);
+    c.setAttribute("cx", "12");
+    c.setAttribute("cy", "12");
+    c.setAttribute("r", "9");
+    c.setAttribute("stroke-dasharray", "3 2.5");
+    svg.appendChild(c);
   } else if (status === "sent") {
+    svg.setAttribute("title", "Sent");
+    const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    c.setAttribute("cx", "12");
+    c.setAttribute("cy", "12");
+    c.setAttribute("r", "9");
     const p = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
-    p.setAttribute("points", "20 6 9 17 4 12");
-    svg.appendChild(p);
+    p.setAttribute("points", "8.5 12.5 11 15 15.5 9.5");
+    svg.append(c, p);
   } else {
-    const p1 = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
-    p1.setAttribute("points", "18 6 7 17 2 12");
-    const p2 = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
-    p2.setAttribute("points", "22 10 13 19 11 17");
-    svg.append(p1, p2);
+    svg.setAttribute("title", status === "read" ? "Seen" : "Delivered");
+    const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    c.setAttribute("cx", "12");
+    c.setAttribute("cy", "12");
+    c.setAttribute("r", "10");
+    c.setAttribute("fill", "currentColor");
+    c.setAttribute("stroke", "none");
+    const p = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+    p.setAttribute("points", "8 12.5 10.8 15.2 16 9.5");
+    p.setAttribute("stroke", "#0084FF");
+    p.setAttribute("stroke-width", "2.3");
+    p.setAttribute("stroke-linecap", "round");
+    p.setAttribute("stroke-linejoin", "round");
+    svg.append(c, p);
   }
   return svg;
 }
@@ -430,17 +476,43 @@ function showDetailPane(mode) {
 
 async function refreshConversations() {
   try {
-    const resp = await apiFetch("/api/conversations");
+    const resp = await apiFetch("/v1/conversations?limit=30");
     if (!resp.ok) return;
-    conversations = await resp.json();
+    const data = await resp.json();
+    conversations = Array.isArray(data) ? data : (data.items || []);
+    conversationsNextCursor = Array.isArray(data) ? null : (data.next_cursor || null);
+    if (currentUser) localdb.saveConversations(currentUser.id, conversations);
     renderStoriesNotesTray();
     renderChatList();
     if (activeRail === "calls") renderCallsView();
     else if (activeRail === "people") renderPeopleView();
     else if (activeRail === "stories") renderStoriesView();
     updateTabUnreadTitle();
-    if (activeConvId !== null) updateConvHeader();
+    if (activeConvId !== null) {
+      updateConvHeader();
+      renderPinnedBar();
+    }
   } catch {}
+}
+
+async function loadMoreConversations() {
+  if (!conversationsNextCursor || conversationsLoadingMore) return;
+  conversationsLoadingMore = true;
+  try {
+    const resp = await apiFetch(`/v1/conversations?cursor=${encodeURIComponent(conversationsNextCursor)}&limit=30`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const more = data.items || [];
+    conversationsNextCursor = data.next_cursor || null;
+    const seen = new Set(conversations.map((c) => c.id));
+    for (const c of more) {
+      if (!seen.has(c.id)) conversations.push(c);
+    }
+    if (currentUser) localdb.saveConversations(currentUser.id, conversations);
+    renderChatList();
+  } catch {} finally {
+    conversationsLoadingMore = false;
+  }
 }
 
 function renderStoriesNotesTray() {
@@ -618,6 +690,15 @@ function renderChatList() {
       container.appendChild(rHdr);
     }
     for (const c of recent) container.appendChild(buildConversationRow(c));
+  }
+
+  if (conversationsNextCursor) {
+    const moreBtn = document.createElement("button");
+    moreBtn.type = "button";
+    moreBtn.className = "btn btn-ghost chat-load-more-btn";
+    moreBtn.textContent = conversationsLoadingMore ? "Loading..." : "Load more chats";
+    moreBtn.onclick = () => loadMoreConversations();
+    container.appendChild(moreBtn);
   }
 }
 
@@ -838,6 +919,96 @@ function openChatContextMenu(x, y, conv) {
   menu.hidden = false;
 }
 
+function setPeerTyping(convId, userId, displayName, isOn) {
+  let map = typingState.get(convId);
+  if (!map) {
+    map = new Map();
+    typingState.set(convId, map);
+  }
+  const existing = map.get(userId);
+  if (existing && existing.timer) clearTimeout(existing.timer);
+  if (!isOn) {
+    map.delete(userId);
+    if (map.size === 0) typingState.delete(convId);
+  } else {
+    const timer = setTimeout(() => {
+      const m = typingState.get(convId);
+      if (m) {
+        m.delete(userId);
+        if (m.size === 0) typingState.delete(convId);
+      }
+      if (activeConvId === convId) {
+        updateConvHeader();
+        renderTypingIndicator(convId);
+      }
+    }, 4000);
+    map.set(userId, { name: displayName || "Someone", timer });
+  }
+  if (activeConvId === convId) {
+    updateConvHeader();
+    renderTypingIndicator(convId);
+  }
+}
+
+function getTypingText(convId) {
+  const map = typingState.get(convId);
+  if (!map || map.size === 0) return "";
+  const names = Array.from(map.values()).map((v) => v.name);
+  if (names.length === 1) return `${names[0]} is typing...`;
+  return `${names[0]} & ${names.length - 1} other${names.length > 2 ? "s" : ""} typing...`;
+}
+
+function renderTypingIndicator(convId) {
+  const wrap = document.getElementById("conv-typing-indicator");
+  const lbl = document.getElementById("conv-typing-label");
+  if (!wrap || !lbl) return;
+  const txt = getTypingText(convId);
+  if (!txt || activeConvId !== convId) {
+    wrap.hidden = true;
+    return;
+  }
+  lbl.textContent = txt;
+  wrap.hidden = false;
+}
+
+function emitTypingStop() {
+  if (typingStopTimer) {
+    clearTimeout(typingStopTimer);
+    typingStopTimer = null;
+  }
+  if (activeConvId !== null && ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "typing:stop", conversation_id: activeConvId }));
+  }
+}
+
+function renderPinnedBar() {
+  const bar = document.getElementById("conv-pinned-bar");
+  const snipEl = document.getElementById("conv-pinned-snippet");
+  const lblEl = document.getElementById("conv-pinned-label");
+  const nextBtn = document.getElementById("conv-pinned-next");
+  if (!bar || !snipEl || !lblEl) return;
+  const c = conversations.find((x) => x.id === activeConvId);
+  const pins = (c && Array.isArray(c.pinned_messages)) ? c.pinned_messages : [];
+  if (!pins.length) {
+    bar.hidden = true;
+    return;
+  }
+  pinnedCycleIdx = pinnedCycleIdx % pins.length;
+  const p = pins[pinnedCycleIdx];
+  lblEl.textContent = pins.length > 1 ? `Pinned message (${pinnedCycleIdx + 1}/${pins.length})` : "Pinned message";
+  let snip = p.text || "";
+  if (p.e2ee && activeConvId !== null) {
+    const localMatch = (convMessages.get(activeConvId) || []).find((m) => Number(m.id) === Number(p.id));
+    if (localMatch && localMatch.text && !localMatch._decryptFailed) snip = localMatch.text;
+  }
+  snipEl.textContent = `${p.sender_display_name || p.sender_username}: ${snip}`;
+  if (nextBtn) {
+    nextBtn.hidden = pins.length <= 1;
+    nextBtn.textContent = `${pinnedCycleIdx + 1}/${pins.length}`;
+  }
+  bar.hidden = false;
+}
+
 function updateConvHeader() {
   const c = conversations.find((x) => x.id === activeConvId);
   if (!c) return;
@@ -857,8 +1028,9 @@ function updateConvHeader() {
   }
 
   const sub = document.getElementById("conv-subtitle");
-  if (typingState.has(c.id)) {
-    sub.textContent = "typing...";
+  const typingTxt = getTypingText(c.id);
+  if (typingTxt) {
+    sub.textContent = typingTxt;
   } else if (c.type === "dm" && c.other_user) {
     sub.textContent = c.other_user.online ? "Active now" : fmtLastSeen(c.other_user.last_seen_at);
   } else {
@@ -942,6 +1114,25 @@ function renderMessages(convId, preserveScroll = false) {
   const lastReadId = conv ? Number(conv.last_read_message_id || 0) : 0;
   let shownUnreadDivider = false;
   let lastDay = "";
+
+  const seenByMsgId = new Map();
+  if (conv && Array.isArray(conv.member_reads)) {
+    for (const mr of conv.member_reads) {
+      const rid = Number(mr.last_read_message_id || 0);
+      if (!rid) continue;
+      let targetMid = null;
+      for (let i = list.length - 1; i >= 0; i--) {
+        if (list[i].id && Number(list[i].id) <= rid && !list[i].deleted) {
+          targetMid = Number(list[i].id);
+          break;
+        }
+      }
+      if (targetMid) {
+        if (!seenByMsgId.has(targetMid)) seenByMsgId.set(targetMid, []);
+        seenByMsgId.get(targetMid).push(mr);
+      }
+    }
+  }
 
   if (conv && conv.type === "dm" && conv.e2ee) {
     const eb = document.createElement("div");
@@ -1042,11 +1233,40 @@ function renderMessages(convId, preserveScroll = false) {
 
     if (m.deleted) {
       const body = document.createElement("div");
-      body.className = "msg-deleted-text";
-      body.textContent = "🚫 This message was deleted";
+      body.className = "msg-unsent-pill";
+      const whoUnsent = (own ? "You" : (m.sender_display_label || m.sender_display_name || m.sender_username || "Someone"));
+      body.textContent = `${whoUnsent} unsent a message`;
       row.appendChild(body);
     } else {
       if (m.id) {
+        // Hover/focus quick reaction bar
+        const hBar = document.createElement("div");
+        hBar.className = "msg-hover-bar";
+        for (const em of ALLOWED_REACTIONS) {
+          const rb = document.createElement("button");
+          rb.type = "button";
+          rb.className = "msg-hover-react-btn";
+          rb.textContent = em;
+          rb.setAttribute("aria-label", `React ${em}`);
+          rb.onclick = (e) => {
+            e.stopPropagation();
+            toggleReactionOnMessage(m, em);
+          };
+          hBar.appendChild(rb);
+        }
+        const plusR = document.createElement("button");
+        plusR.type = "button";
+        plusR.className = "msg-hover-react-btn";
+        plusR.textContent = "+";
+        plusR.setAttribute("aria-label", "More reactions");
+        plusR.onclick = (e) => {
+          e.stopPropagation();
+          const rect = plusR.getBoundingClientRect();
+          openReactEmojiPopover(rect.left, rect.bottom + 6, m);
+        };
+        hBar.appendChild(plusR);
+        row.appendChild(hBar);
+
         const chev = document.createElement("button");
         chev.type = "button";
         chev.className = "msg-chevron";
@@ -1059,9 +1279,16 @@ function renderMessages(convId, preserveScroll = false) {
         };
         row.appendChild(chev);
 
+        // Double-click / double-tap quick heart reaction
+        row.addEventListener("dblclick", (e) => {
+          if (e.target.closest("button, a")) return;
+          toggleReactionOnMessage(m, "❤️");
+        });
+
         // Long-press & swipe-right-to-reply on touch
         let lpTimer = null;
         let touchX0 = 0;
+        let lastTapAt = 0;
         row.addEventListener("touchstart", (e) => {
           touchX0 = e.touches[0].clientX;
           lpTimer = setTimeout(() => {
@@ -1074,8 +1301,25 @@ function renderMessages(convId, preserveScroll = false) {
         row.addEventListener("touchend", (e) => {
           clearTimeout(lpTimer);
           const dx = e.changedTouches[0].clientX - touchX0;
-          if (dx > 60) setReplyTarget(m);
+          if (dx > 60) {
+            setReplyTarget(m);
+            return;
+          }
+          const nowTap = Date.now();
+          if (Math.abs(dx) < 10 && nowTap - lastTapAt < 280) {
+            toggleReactionOnMessage(m, "❤️");
+            lastTapAt = 0;
+          } else {
+            lastTapAt = nowTap;
+          }
         }, { passive: true });
+      }
+
+      if (m.forwarded) {
+        const fwdTag = document.createElement("div");
+        fwdTag.className = "msg-forwarded-tag";
+        fwdTag.textContent = "↪ Forwarded";
+        row.appendChild(fwdTag);
       }
 
       if (m.reply_preview) {
@@ -1112,7 +1356,8 @@ function renderMessages(convId, preserveScroll = false) {
     foot.className = "bubble-footer";
     if (m.edited_at && !m.deleted) {
       const ed = document.createElement("span");
-      ed.textContent = "edited";
+      ed.textContent = "Edited";
+      ed.title = `Edited ${new Date(m.edited_at * 1000).toLocaleString()}`;
       foot.appendChild(ed);
     }
     const tSpan = document.createElement("span");
@@ -1121,8 +1366,9 @@ function renderMessages(convId, preserveScroll = false) {
       minute: "2-digit",
     });
     foot.appendChild(tSpan);
-    if (own && !m.deleted) {
-      const st = m.tick || "pending";
+    const seenReaders = m.id ? (seenByMsgId.get(Number(m.id)) || []) : [];
+    if (own && !m.deleted && seenReaders.length === 0) {
+      const st = m.tick || "sending";
       foot.appendChild(
         makeTickSvg(st, st === "failed" ? () => sendOptimisticMessage(convId, m.text, m.client_msg_id) : null)
       );
@@ -1137,23 +1383,36 @@ function renderMessages(convId, preserveScroll = false) {
         pill.type = "button";
         pill.className = `reaction-pill ${m.reactions.mine === emoji ? "mine" : ""}`;
         pill.textContent = `${emoji} ${cnt}`;
-        pill.onclick = () => {
-          if (ws && ws.readyState === WebSocket.OPEN && m.id) {
-            ws.send(JSON.stringify({ type: "msg_react", id: m.id, emoji }));
-          }
+        pill.title = "View reactions";
+        pill.onclick = (e) => {
+          e.stopPropagation();
+          openReactionDetailsModal(m, emoji);
         };
         rRow.appendChild(pill);
       }
       row.appendChild(rRow);
     }
     stackCol.appendChild(row);
+    if (seenReaders.length > 0) {
+      const sRow = document.createElement("div");
+      sRow.className = "msg-seen-row";
+      for (const sr of seenReaders) {
+        const av = document.createElement("span");
+        av.className = "msg-seen-avatar";
+        av.title = `Seen by ${sr.display_name || sr.username}`;
+        applyAvatarEl(av, sr);
+        sRow.appendChild(av);
+      }
+      stackCol.appendChild(sRow);
+    }
     stackRow.appendChild(stackCol);
     box.appendChild(stackRow);
   }
 
+  renderTypingIndicator(convId);
   if (preserveScroll) {
     box.scrollTop = box.scrollHeight - prevHeight + prevTop;
-  } else if (nearBottom || list.length <= 50) {
+  } else if (nearBottom || list.length <= 40) {
     box.scrollTop = box.scrollHeight;
   }
 }
@@ -1412,13 +1671,15 @@ function renderInfoDrawer() {
 }
 
 async function openConversation(convId) {
-  // Save previous draft
+  // Save previous draft and stop typing in previous conversation
   const input = document.getElementById("conv-input");
-  if (activeConvId !== null) {
+  if (activeConvId !== null && activeConvId !== convId) {
+    emitTypingStop();
     try { localStorage.setItem(DRAFT_PREFIX + activeConvId, input.value); } catch {}
   }
 
   activeConvId = convId;
+  pinnedCycleIdx = 0;
   try {
     input.value = localStorage.getItem(DRAFT_PREFIX + convId) || "";
     autoResizeTextarea(input);
@@ -1430,22 +1691,30 @@ async function openConversation(convId) {
   }
   showDetailPane("conv");
   updateConvHeader();
+  renderPinnedBar();
+  renderTypingIndicator(convId);
   if (infoDrawerOpen) renderInfoDrawer();
   renderChatList();
 
   const box = document.getElementById("conv-messages");
   if (!convMessages.has(convId)) {
-    box.replaceChildren();
-    for (let i = 0; i < 3; i++) {
-      const sk = document.createElement("div");
-      sk.className = "skeleton";
-      sk.style.cssText = `width:${45 + i * 12}%;height:34px;margin-bottom:8px;`;
-      box.appendChild(sk);
+    const cached = currentUser ? await localdb.getMessages(currentUser.id, convId, 40) : [];
+    if (cached.length > 0) {
+      convMessages.set(convId, cached);
+      renderMessages(convId);
+    } else {
+      box.replaceChildren();
+      for (let i = 0; i < 3; i++) {
+        const sk = document.createElement("div");
+        sk.className = "skeleton";
+        sk.style.cssText = `width:${45 + i * 12}%;height:34px;margin-bottom:8px;`;
+        box.appendChild(sk);
+      }
     }
-    const resp = await apiFetch(`/api/conversations/${convId}/messages?limit=50`);
+    const resp = await apiFetch(`/v1/conversations/${convId}/messages?limit=40`);
     if (resp.ok) {
       const rows = await resp.json(); // newest first
-      convHasMore.set(convId, rows.length === 50);
+      convHasMore.set(convId, rows.length === 40);
       const ordered = rows.reverse();
       const conv = conversations.find((x) => x.id === convId);
       const peerId = conv && conv.type === "dm" && conv.other_user ? conv.other_user.id : null;
@@ -1453,13 +1722,24 @@ async function openConversation(convId) {
       for (const r of ordered) {
         decrypted.push(r.e2ee && peerId && e2ee ? await e2ee.decryptDmMessage(convId, peerId, r) : r);
       }
+      const pendingLocal = (convMessages.get(convId) || []).filter(
+        (m) => m.id === null && m.client_msg_id && outbox.has(m.client_msg_id)
+      );
+      const seenCmids = new Set(decrypted.map((m) => m.client_msg_id).filter(Boolean));
+      for (const pm of pendingLocal) {
+        if (!seenCmids.has(pm.client_msg_id)) decrypted.push(pm);
+      }
       convMessages.set(convId, decrypted);
+      if (currentUser) localdb.putMessages(currentUser.id, convId, ordered);
     }
   }
   renderMessages(convId);
 
   const msgs = convMessages.get(convId) || [];
-  const lastId = msgs.length ? msgs[msgs.length - 1].id : 0;
+  let lastId = 0;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i].id) { lastId = Number(msgs[i].id); break; }
+  }
   if (lastId > 0) {
     markConversationRead(convId, lastId);
   }
@@ -1469,15 +1749,27 @@ async function openConversation(convId) {
 async function loadOlderMessages(convId) {
   if (loadingOlder || !convHasMore.get(convId)) return;
   const list = convMessages.get(convId) || [];
-  if (!list.length) return;
+  const oldestServer = list.find((m) => m.id !== null && m.id !== undefined);
+  if (!oldestServer) return;
   loadingOlder = true;
   try {
-    const resp = await apiFetch(`/api/conversations/${convId}/messages?before_id=${list[0].id}&limit=50`);
+    const resp = await apiFetch(`/v1/conversations/${convId}/messages?before_id=${oldestServer.id}&limit=40`);
     if (resp.ok) {
       const older = await resp.json();
-      convHasMore.set(convId, older.length === 50);
+      convHasMore.set(convId, older.length === 40);
       if (older.length > 0) {
-        convMessages.set(convId, [...older.reverse(), ...list]);
+        const ordered = older.reverse();
+        const conv = conversations.find((x) => x.id === convId);
+        const peerId = conv && conv.type === "dm" && conv.other_user ? conv.other_user.id : null;
+        const decrypted = [];
+        for (const r of ordered) {
+          decrypted.push(r.e2ee && peerId && e2ee ? await e2ee.decryptDmMessage(convId, peerId, r) : r);
+        }
+        const cur = convMessages.get(convId) || [];
+        const existingIds = new Set(cur.map((m) => m.id).filter(Boolean));
+        const uniqueOlder = decrypted.filter((m) => !existingIds.has(m.id));
+        convMessages.set(convId, [...uniqueOlder, ...cur]);
+        if (currentUser) localdb.putMessages(currentUser.id, convId, ordered);
         if (activeConvId === convId) renderMessages(convId, true);
       }
     }
@@ -1495,11 +1787,216 @@ async function markConversationRead(convId, upToId) {
     updateTabUnreadTitle();
   }
   try {
-    await apiFetch(`/api/conversations/${convId}/read`, {
+    await apiFetch(`/v1/conversations/${convId}/read`, {
       method: "POST",
-      body: JSON.stringify({ up_to_id: upToId }),
+      body: JSON.stringify({ last_read_message_id: upToId }),
     });
   } catch {}
+}
+
+async function toggleReactionOnMessage(msg, emoji) {
+  if (!msg || !msg.id) return;
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "reaction:toggle", message_id: msg.id, emoji }));
+    return;
+  }
+  try {
+    const r = await apiFetch(`/v1/messages/${msg.id}/reactions`, {
+      method: "POST",
+      body: JSON.stringify({ emoji }),
+    });
+    if (r.ok) {
+      msg.reactions = await r.json();
+      if (activeConvId === msg.conversation_id) renderMessages(msg.conversation_id);
+    }
+  } catch {}
+}
+
+function openReactEmojiPopover(x, y, msg) {
+  const pop = document.getElementById("react-emoji-popover");
+  if (!pop) return;
+  reactPopoverTargetMsg = msg;
+  pop.replaceChildren();
+  for (const em of FULL_REACTION_EMOJIS) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "emoji-btn";
+    b.textContent = em;
+    b.onclick = () => {
+      pop.hidden = true;
+      if (reactPopoverTargetMsg) toggleReactionOnMessage(reactPopoverTargetMsg, em);
+    };
+    pop.appendChild(b);
+  }
+  pop.style.left = `${Math.max(8, Math.min(x - 100, window.innerWidth - 290))}px`;
+  pop.style.top = `${Math.max(8, Math.min(y, window.innerHeight - 220))}px`;
+  pop.hidden = false;
+}
+
+function openReactionDetailsModal(msg, focusEmoji = null) {
+  const modal = document.getElementById("reaction-details-modal");
+  const body = document.getElementById("rdet-body");
+  if (!modal || !body) return;
+  body.replaceChildren();
+  const details = (msg.reactions && Array.isArray(msg.reactions.details)) ? msg.reactions.details : [];
+  if (details.length === 0) {
+    const p = document.createElement("div");
+    p.className = "muted";
+    p.textContent = focusEmoji
+      ? `Tap ${focusEmoji} below to toggle your reaction.`
+      : "No reaction details available.";
+    body.appendChild(p);
+  } else {
+    for (const d of details) {
+      const row = document.createElement("div");
+      row.className = "session-row";
+      const left = document.createElement("div");
+      left.style.cssText = "display:flex;align-items:center;gap:8px;";
+      const av = document.createElement("span");
+      av.className = "avatar-circle sm";
+      applyAvatarEl(av, d);
+      const nm = document.createElement("strong");
+      nm.textContent = d.display_name || d.username || "User";
+      if (currentUser && Number(d.user_id) === Number(currentUser.id)) {
+        nm.textContent += " (Tap to remove)";
+      }
+      left.append(av, nm);
+      const em = document.createElement("span");
+      em.style.fontSize = "18px";
+      em.textContent = d.emoji;
+      row.append(left, em);
+      if (currentUser && Number(d.user_id) === Number(currentUser.id)) {
+        row.style.cursor = "pointer";
+        row.onclick = () => {
+          modal.hidden = true;
+          toggleReactionOnMessage(msg, d.emoji);
+        };
+      }
+      body.appendChild(row);
+    }
+  }
+  if (focusEmoji) {
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "btn btn-ghost";
+    toggleBtn.textContent = msg.reactions?.mine === focusEmoji ? `Remove ${focusEmoji}` : `React with ${focusEmoji}`;
+    toggleBtn.onclick = () => {
+      modal.hidden = true;
+      toggleReactionOnMessage(msg, focusEmoji);
+    };
+    body.appendChild(toggleBtn);
+  }
+  modal.hidden = false;
+}
+
+async function togglePinOnMessage(msg) {
+  if (!msg || !msg.id) return;
+  const cid = msg.conversation_id;
+  const conv = conversations.find((c) => c.id === cid);
+  const pins = (conv && Array.isArray(conv.pinned_messages)) ? conv.pinned_messages : [];
+  const currentlyPinned = pins.some((p) => Number(p.id) === Number(msg.id)) || Boolean(msg.pinned_at);
+  const method = currentlyPinned ? "DELETE" : "POST";
+  const r = await apiFetch(`/v1/conversations/${cid}/pins/${msg.id}`, { method });
+  if (r.ok) {
+    const res = await r.json();
+    if (conv) conv.pinned_messages = res.pinned_messages || [];
+    msg.pinned_at = res.pinned ? res.pinned_at : null;
+    if (activeConvId === cid) renderPinnedBar();
+    toast(res.pinned ? "Message pinned" : "Message unpinned", "info");
+  } else {
+    const err = await r.json().catch(() => ({}));
+    toast(err.detail || "Could not update pin", "error");
+  }
+}
+
+function openForwardModal(msg) {
+  const modal = document.getElementById("forward-modal");
+  const searchEl = document.getElementById("forward-search");
+  const listEl = document.getElementById("forward-targets");
+  const submitBtn = document.getElementById("forward-submit");
+  if (!modal || !searchEl || !listEl || !submitBtn) return;
+  forwardTargetMsg = msg;
+  const selectedIds = new Set();
+  searchEl.value = "";
+
+  const syncBtn = () => {
+    submitBtn.disabled = selectedIds.size === 0;
+    submitBtn.textContent = selectedIds.size > 0 ? `Forward (${selectedIds.size})` : "Forward";
+  };
+
+  const renderTargets = () => {
+    listEl.replaceChildren();
+    const q = searchEl.value.trim().toLowerCase();
+    for (const c of conversations) {
+      const name = convDisplayName(c);
+      if (q && !name.toLowerCase().includes(q)) continue;
+      const lbl = document.createElement("label");
+      lbl.className = "fwd-target-row";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = selectedIds.has(c.id);
+      cb.onchange = () => {
+        if (cb.checked) selectedIds.add(c.id);
+        else selectedIds.delete(c.id);
+        syncBtn();
+      };
+      const av = document.createElement("span");
+      av.className = "avatar-circle sm";
+      applyAvatarEl(av, c.type === "dm" && c.other_user ? c.other_user : c);
+      const info = document.createElement("span");
+      info.style.cssText = "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+      info.textContent = name;
+      lbl.append(cb, av, info);
+      listEl.appendChild(lbl);
+    }
+  };
+
+  searchEl.oninput = renderTargets;
+  submitBtn.onclick = async () => {
+    if (!forwardTargetMsg || selectedIds.size === 0) return;
+    submitBtn.disabled = true;
+    const targets = Array.from(selectedIds);
+    const clientMsgIds = {};
+    const envelopes = {};
+    const plainText = forwardTargetMsg.e2ee && !forwardTargetMsg._decryptFailed ? forwardTargetMsg.text : null;
+
+    for (const tCid of targets) {
+      const cmid = uuidv4();
+      clientMsgIds[tCid] = cmid;
+      const targetConv = conversations.find((x) => x.id === tCid);
+      const peerId = targetConv && targetConv.type === "dm" && targetConv.other_user ? targetConv.other_user.id : null;
+      if (targetConv && targetConv.type === "dm" && peerId && e2ee && e2ee.getIdentity() && forwardTargetMsg.kind !== "file") {
+        try {
+          const env = await e2ee.encryptDmMessage(tCid, peerId, cmid, forwardTargetMsg.text || "", null);
+          if (env) envelopes[tCid] = env;
+        } catch {}
+      }
+    }
+
+    const r = await apiFetch(`/v1/messages/${forwardTargetMsg.id}/forward`, {
+      method: "POST",
+      body: JSON.stringify({
+        target_conversation_ids: targets,
+        client_msg_ids: clientMsgIds,
+        envelopes,
+        plaintext: plainText,
+      }),
+    });
+    submitBtn.disabled = false;
+    if (r.ok) {
+      modal.hidden = true;
+      toast(`Forwarded to ${targets.length} chat${targets.length > 1 ? "s" : ""}`, "success");
+      refreshConversations();
+    } else {
+      const err = await r.json().catch(() => ({}));
+      toast(err.detail || "Forward failed", "error");
+    }
+  };
+
+  renderTargets();
+  syncBtn();
+  modal.hidden = false;
+  searchEl.focus();
 }
 
 function setReplyTarget(msg) {
@@ -1550,23 +2047,39 @@ function openMsgActionMenu(x, y, msg) {
     b.textContent = em;
     b.onclick = () => {
       menu.hidden = true;
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "msg_react", id: msg.id, emoji: em }));
-      }
+      toggleReactionOnMessage(msg, em);
     };
     reactBar.appendChild(b);
   }
+  const moreBtn = document.createElement("button");
+  moreBtn.type = "button";
+  moreBtn.className = "emoji-btn";
+  moreBtn.textContent = "+";
+  moreBtn.title = "More emojis";
+  moreBtn.onclick = (e) => {
+    e.stopPropagation();
+    const rect = menu.getBoundingClientRect();
+    menu.hidden = true;
+    openReactEmojiPopover(rect.left, rect.top, msg);
+  };
+  reactBar.appendChild(moreBtn);
 
   const own = currentUser && msg.sender_id === currentUser.id;
   const infoBtn = menu.querySelector('[data-mact="info"]');
   const editBtn = menu.querySelector('[data-mact="edit"]');
   const reportBtn = menu.querySelector('[data-mact="report"]');
+  const pinBtn = menu.querySelector('[data-mact="pin"]');
+  const conv = conversations.find((c) => c.id === msg.conversation_id);
+  const isPinned = Boolean(
+    msg.pinned_at || (conv && Array.isArray(conv.pinned_messages) && conv.pinned_messages.some((p) => Number(p.id) === Number(msg.id)))
+  );
+  if (pinBtn) pinBtn.textContent = isPinned ? "Unpin" : "Pin";
   infoBtn.hidden = !own;
   reportBtn.hidden = own;
   editBtn.hidden = !own || msg.kind !== "text";
   const expired = (Date.now() / 1000 - msg.ts) > 15 * 60;
   editBtn.disabled = expired;
-  editBtn.title = expired ? "Edit time is over" : "";
+  editBtn.title = expired ? "Edit time is over (15 min limit)" : "";
 
   menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - 210))}px`;
   menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - 280))}px`;
@@ -1624,12 +2137,13 @@ async function openMessageInfo(msg) {
   }
 }
 
-async function sendOptimisticMessage(convId, text, existingCmid = null) {
-  const cmid = existingCmid || `w-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const replyId = replyToMsg ? replyToMsg.id : null;
-  const replyPrev = replyToMsg
+async function sendOptimisticMessage(convId, text, existingCmid = null, extraOpts = {}) {
+  const cmid = existingCmid || uuidv4();
+  const replyId = extraOpts.replyToId ?? (replyToMsg ? replyToMsg.id : null);
+  const replyPrev = extraOpts.replyPreview ?? (replyToMsg
     ? { id: replyToMsg.id, sender: replyToMsg.sender_display_name || replyToMsg.sender_username, text: (replyToMsg.text || "").slice(0, 100), deleted: false }
-    : null;
+    : null);
+  const fwdFromId = extraOpts.forwardedFromId || null;
   clearReplyTarget();
 
   const conv = conversations.find((x) => x.id === convId);
@@ -1649,6 +2163,7 @@ async function sendOptimisticMessage(convId, text, existingCmid = null) {
     }
   }
 
+  const nowTs = Math.floor(Date.now() / 1000);
   const msgObj = {
     id: null,
     conversation_id: convId,
@@ -1660,33 +2175,67 @@ async function sendOptimisticMessage(convId, text, existingCmid = null) {
     e2ee: Boolean(envelope),
     envelope,
     text,
+    content: text,
     reply_to_id: replyId,
     reply_preview: replyPrev,
-    ts: Math.floor(Date.now() / 1000),
-    tick: "pending",
+    forwarded: Boolean(fwdFromId),
+    forwarded_from_id: fwdFromId,
+    ts: nowTs,
+    tick: "sending",
   };
   const list = convMessages.get(convId) || [];
-  if (!existingCmid) {
+  const existingItem = list.find((m) => m.client_msg_id === cmid);
+  if (!existingItem) {
     list.push(msgObj);
     convMessages.set(convId, list);
   } else {
-    const found = list.find((m) => m.client_msg_id === cmid);
-    if (found) found.tick = "pending";
+    existingItem.tick = "sending";
   }
-  outbox.set(cmid, { convId, text, envelope, reply_to: replyId });
+
+  const outboxEntry = {
+    client_msg_id: cmid,
+    convId,
+    text,
+    envelope,
+    reply_to: replyId,
+    forwarded_from_id: fwdFromId,
+    created_at: Date.now(),
+  };
+  outbox.set(cmid, outboxEntry);
+  if (currentUser) {
+    localdb.putMessage(currentUser.id, existingItem || msgObj);
+    localdb.putOutbox(currentUser.id, outboxEntry);
+  }
   if (activeConvId === convId) renderMessages(convId);
 
   if (ws && ws.readyState === WebSocket.OPEN) {
     if (envelope) {
       const crc = crc32Bytes(new TextEncoder().encode(envelope.ct));
-      ws.send(JSON.stringify({ type: "msg_send", conversation_id: convId, client_msg_id: cmid, envelope, crc, reply_to: replyId }));
+      ws.send(JSON.stringify({
+        type: "message:send",
+        conversation_id: convId,
+        client_msg_id: cmid,
+        content: null,
+        envelope,
+        crc,
+        attachments: [],
+        reply_to_id: replyId,
+        forwarded_from_id: fwdFromId,
+      }));
     } else {
-      ws.send(JSON.stringify({ type: "msg_send", conversation_id: convId, client_msg_id: cmid, text, reply_to: replyId }));
+      ws.send(JSON.stringify({
+        type: "message:send",
+        conversation_id: convId,
+        client_msg_id: cmid,
+        type_kind: "text",
+        content: text,
+        attachments: [],
+        reply_to_id: replyId,
+        forwarded_from_id: fwdFromId,
+      }));
     }
   } else {
-    const item = list.find((m) => m.client_msg_id === cmid);
-    if (item) item.tick = "failed";
-    if (activeConvId === convId) renderMessages(convId);
+    toast("Offline — message queued and will send when connected.", "info");
   }
 }
 
@@ -1696,20 +2245,25 @@ function flushOutbox() {
     if (entry.envelope) {
       const crc = crc32Bytes(new TextEncoder().encode(entry.envelope.ct));
       ws.send(JSON.stringify({
-        type: "msg_send",
+        type: "message:send",
         conversation_id: entry.convId,
         client_msg_id: cmid,
         envelope: entry.envelope,
         crc,
-        reply_to: entry.reply_to || null,
+        attachments: [],
+        reply_to_id: entry.reply_to || null,
+        forwarded_from_id: entry.forwarded_from_id || null,
       }));
     } else {
       ws.send(JSON.stringify({
-        type: "msg_send",
+        type: "message:send",
         conversation_id: entry.convId,
         client_msg_id: cmid,
-        text: entry.text,
-        reply_to: entry.reply_to || null,
+        type_kind: "text",
+        content: entry.text,
+        attachments: [],
+        reply_to_id: entry.reply_to || null,
+        forwarded_from_id: entry.forwarded_from_id || null,
       }));
     }
   }
@@ -1724,7 +2278,7 @@ function connectChatWs() {
 
   ws = new WebSocket(wsUrl("/ws"));
   ws.onopen = () => {
-    ws.send(JSON.stringify({ type: "auth", token: sessionToken }));
+    ws.send(JSON.stringify({ type: "auth", token: sessionToken, protocol: "v2" }));
   };
   ws.onclose = () => {
     dot.classList.remove("online");
@@ -1756,18 +2310,22 @@ function connectChatWs() {
       refreshConversations();
       return;
     }
-    if (msg.type === "msg_ack") {
+    if (msg.type === "msg_ack" || msg.type === "message:ack") {
+      const ackId = msg.server_msg_id ?? msg.id;
+      const ackTs = msg.created_at ?? msg.ts;
       outbox.delete(msg.client_msg_id);
+      if (currentUser) localdb.deleteOutbox(currentUser.id, msg.client_msg_id);
       for (const [cid, list] of convMessages.entries()) {
         const target = list.find((m) => m.client_msg_id === msg.client_msg_id);
         if (target) {
-          target.id = msg.id;
-          target.ts = msg.ts;
-          target.tick = msg.status;
+          target.id = ackId;
+          target.ts = ackTs;
+          target.tick = msg.status || "sent";
           if (msg.attachment) target.attachment = msg.attachment;
           if (target._upload) delete target._upload;
+          if (currentUser) localdb.putMessage(currentUser.id, target);
           if (target.e2ee && e2ee) {
-            e2ee.cacheOwnMessageId(msg.client_msg_id, msg.id, cid, target.text, target.reply_preview);
+            e2ee.cacheOwnMessageId(msg.client_msg_id, ackId, cid, target.text, target.reply_preview);
           }
           if (activeConvId === cid) renderMessages(cid);
           break;
@@ -1776,13 +2334,13 @@ function connectChatWs() {
       refreshConversations();
       return;
     }
-    if (msg.type === "msg_new") {
+    if (msg.type === "msg_new" || msg.type === "message:new") {
       const cid = msg.conversation_id;
       const conv = conversations.find((x) => x.id === cid);
       const peerId = conv && conv.type === "dm" && conv.other_user ? conv.other_user.id : null;
       const finalMsg = msg.e2ee && peerId && e2ee ? await e2ee.decryptDmMessage(cid, peerId, msg) : msg;
       const list = convMessages.get(cid) || [];
-      const existing = list.find((m) => m.id === finalMsg.id || (finalMsg.client_msg_id && m.client_msg_id === finalMsg.client_msg_id));
+      const existing = list.find((m) => (finalMsg.id && m.id === finalMsg.id) || (finalMsg.client_msg_id && m.client_msg_id === finalMsg.client_msg_id));
       if (existing) {
         Object.assign(existing, finalMsg);
         delete existing._upload;
@@ -1790,9 +2348,17 @@ function connectChatWs() {
         list.push(finalMsg);
         convMessages.set(cid, list);
       }
+      if (currentUser) localdb.putMessage(currentUser.id, finalMsg);
+      if (finalMsg.sender_id) setPeerTyping(cid, finalMsg.sender_id, finalMsg.sender_display_name, false);
+
+      if (currentUser && finalMsg.sender_id !== currentUser.id && finalMsg.id) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "message:delivered", conversation_id: cid, message_id: finalMsg.id }));
+        }
+      }
       if (activeConvId === cid) {
         renderMessages(cid);
-        if (currentUser && finalMsg.sender_id !== currentUser.id) {
+        if (currentUser && finalMsg.sender_id !== currentUser.id && finalMsg.id) {
           markConversationRead(cid, finalMsg.id);
         }
       } else if (currentUser && finalMsg.sender_id !== currentUser.id) {
@@ -1805,51 +2371,68 @@ function connectChatWs() {
       refreshConversations();
       return;
     }
-    if (msg.type === "receipt") {
+    if (msg.type === "receipt" || msg.type === "message:delivered" || msg.type === "message:read") {
+      const status = msg.type === "message:delivered" ? "delivered" : (msg.type === "message:read" ? "read" : msg.status);
       const list = convMessages.get(msg.conversation_id) || [];
-      const idSet = new Set(msg.message_ids || []);
+      const idSet = new Set(msg.message_ids || (msg.message_id ? [msg.message_id] : []));
       let changed = false;
       for (const m of list) {
         if (idSet.has(m.id)) {
-          if (msg.status === "read" || m.tick !== "read") {
-            m.tick = msg.status;
+          if (status === "read" || m.tick !== "read") {
+            m.tick = status;
             changed = true;
           }
+        }
+      }
+      if (status === "read" && msg.user_id) {
+        const c = conversations.find((x) => x.id === msg.conversation_id);
+        const lastReadMid = Number(msg.last_read_message_id || (msg.message_ids && Math.max(...msg.message_ids)) || 0);
+        if (c && lastReadMid > 0) {
+          c.member_reads = c.member_reads || [];
+          const mr = c.member_reads.find((x) => Number(x.user_id) === Number(msg.user_id));
+          if (mr) {
+            mr.last_read_message_id = Math.max(mr.last_read_message_id, lastReadMid);
+          } else {
+            const ou = c.other_user && Number(c.other_user.id) === Number(msg.user_id) ? c.other_user : null;
+            c.member_reads.push({
+              user_id: msg.user_id,
+              last_read_message_id: lastReadMid,
+              username: ou?.username || "user",
+              display_name: ou?.display_name || "User",
+              avatar_color: ou?.avatar_color || 0,
+              avatar_data: ou?.avatar_data || null,
+            });
+          }
+          changed = true;
         }
       }
       if (changed && activeConvId === msg.conversation_id) renderMessages(msg.conversation_id);
       refreshConversations();
       return;
     }
-    if (msg.type === "presence") {
+    if (msg.type === "presence" || msg.type === "presence:update") {
+      const isOnline = msg.is_online !== undefined ? Boolean(msg.is_online) : Boolean(msg.online);
+      const lastSeen = msg.last_seen_at !== undefined ? msg.last_seen_at : msg.last_seen;
       for (const c of conversations) {
         if (c.type === "dm" && c.other_user && c.other_user.id === msg.user_id) {
-          c.other_user.online = Boolean(msg.online);
-          c.other_user.last_seen_at = msg.last_seen;
+          c.other_user.online = isOnline;
+          c.other_user.last_seen_at = lastSeen;
         }
       }
+      renderStoriesNotesTray();
       renderChatList();
       if (activeConvId !== null) updateConvHeader();
       return;
     }
-    if (msg.type === "typing") {
-      if (msg.on) {
-        clearTimeout(typingState.get(msg.conversation_id));
-        const t = setTimeout(() => {
-          typingState.delete(msg.conversation_id);
-          if (activeConvId === msg.conversation_id) updateConvHeader();
-        }, 3000);
-        typingState.set(msg.conversation_id, t);
-      } else {
-        clearTimeout(typingState.get(msg.conversation_id));
-        typingState.delete(msg.conversation_id);
-      }
-      if (activeConvId === msg.conversation_id) updateConvHeader();
+    if (msg.type === "typing" || msg.type === "typing:start" || msg.type === "typing:stop") {
+      const isOn = msg.type === "typing:start" ? true : (msg.type === "typing:stop" ? false : Boolean(msg.on));
+      setPeerTyping(msg.conversation_id, msg.user_id || 0, msg.display_name || "Someone", isOn);
       return;
     }
-    if (msg.type === "msg_edited") {
+    if (msg.type === "msg_edited" || msg.type === "message:edited") {
+      const mid = msg.message_id ?? msg.id;
       const list = convMessages.get(msg.conversation_id) || [];
-      const target = list.find((m) => m.id === msg.id);
+      const target = list.find((m) => m.id === mid);
       if (target) {
         if (msg.e2ee && msg.envelope && e2ee) {
           const conv = conversations.find((x) => x.id === msg.conversation_id);
@@ -1864,37 +2447,63 @@ function connectChatWs() {
           }
           target.envelope = msg.envelope;
         } else {
-          target.text = msg.text;
+          target.text = msg.content ?? msg.text;
         }
         target.edited_at = msg.edited_at;
+        if (currentUser) localdb.putMessage(currentUser.id, target);
         if (activeConvId === msg.conversation_id) renderMessages(msg.conversation_id);
       }
       refreshConversations();
       return;
     }
-    if (msg.type === "msg_deleted") {
+    if (msg.type === "msg_deleted" || msg.type === "message:deleted" || msg.type === "message:unsent") {
+      const mid = msg.message_id ?? msg.id;
       const list = convMessages.get(msg.conversation_id) || [];
-      if (msg.scope === "me") {
-        convMessages.set(msg.conversation_id, list.filter((m) => m.id !== msg.id));
+      const scope = msg.type === "message:unsent" ? "all" : (msg.scope || "me");
+      if (scope === "me") {
+        const removed = list.find((m) => m.id === mid);
+        convMessages.set(msg.conversation_id, list.filter((m) => m.id !== mid));
+        if (currentUser && removed) localdb.deleteMessage(currentUser.id, removed);
       } else {
-        const target = list.find((m) => m.id === msg.id);
+        const target = list.find((m) => m.id === mid);
         if (target) {
           target.deleted = true;
           target.text = "This message was deleted";
-          target.reactions = { counts: {}, mine: null };
+          target.envelope = null;
+          target.attachment = null;
+          target.deleted_for_all_at = msg.deleted_for_all_at || Math.floor(Date.now() / 1000);
+          target.reactions = { counts: {}, mine: null, details: [] };
+          if (currentUser) localdb.putMessage(currentUser.id, target);
         }
       }
-      if (activeConvId === msg.conversation_id) renderMessages(msg.conversation_id);
+      if (activeConvId === msg.conversation_id) {
+        renderMessages(msg.conversation_id);
+        renderPinnedBar();
+      }
       refreshConversations();
       return;
     }
-    if (msg.type === "reaction_update") {
+    if (msg.type === "reaction_update" || msg.type === "reaction:update") {
+      const mid = msg.message_id ?? msg.id;
       const list = convMessages.get(msg.conversation_id) || [];
-      const target = list.find((m) => m.id === msg.id);
+      const target = list.find((m) => m.id === mid);
       if (target) {
-        target.reactions = { counts: msg.counts || {}, mine: msg.mine || null };
+        target.reactions = { counts: msg.counts || {}, mine: msg.mine || null, details: msg.details || [] };
+        if (currentUser) localdb.putMessage(currentUser.id, target);
         if (activeConvId === msg.conversation_id) renderMessages(msg.conversation_id);
       }
+      return;
+    }
+    if (msg.type === "message:pinned") {
+      const conv = conversations.find((x) => x.id === msg.conversation_id);
+      if (conv && Array.isArray(msg.pinned_messages)) {
+        conv.pinned_messages = msg.pinned_messages;
+        if (currentUser) localdb.saveConversations(currentUser.id, conversations);
+      }
+      const list = convMessages.get(msg.conversation_id) || [];
+      const target = list.find((m) => m.id === msg.message_id);
+      if (target) target.pinned_at = msg.pinned ? (msg.pinned_at || Math.floor(Date.now() / 1000)) : null;
+      if (activeConvId === msg.conversation_id) renderPinnedBar();
       return;
     }
     if (msg.type === "contact_updated" || msg.type === "block_updated") {
@@ -1973,6 +2582,8 @@ async function openSettingsView(focusTab = "settings") {
       const p = await privResp.json();
       document.getElementById("priv-last-seen").value = p.last_seen_visibility;
       document.getElementById("priv-who-msg").value = p.who_can_message;
+      const showActiveEl = document.getElementById("priv-show-active");
+      if (showActiveEl) showActiveEl.checked = p.show_active !== false;
       document.getElementById("priv-read-receipts").checked = Boolean(p.read_receipts);
       document.getElementById("priv-discoverable").checked = Boolean(p.discoverable);
     }
@@ -2081,6 +2692,16 @@ function doLogout(msg = "") {
   storeToken("", true);
   currentUser = null;
   activeConvId = null;
+  conversations = [];
+  conversationsNextCursor = null;
+  convMessages.clear();
+  convHasMore.clear();
+  outbox.clear();
+  for (const m of typingState.values()) {
+    for (const v of m.values()) clearTimeout(v.timer);
+  }
+  typingState.clear();
+  clearTimeout(typingStopTimer);
   if (reconnectTimer) clearTimeout(reconnectTimer);
   if (ws) { try { ws.close(); } catch {} ws = null; }
   document.getElementById("app-shell").hidden = true;
@@ -2089,7 +2710,7 @@ function doLogout(msg = "") {
   if (msg) toast(msg, "info");
 }
 
-function enterAppShell(loginPassword = null) {
+async function enterAppShell(loginPassword = null) {
   document.getElementById("auth-view").hidden = true;
   document.getElementById("app-shell").hidden = false;
   applyAvatarEl(document.getElementById("rail-avatar"), currentUser);
@@ -2103,6 +2724,29 @@ function enterAppShell(loginPassword = null) {
   if (newMenuAdmin) newMenuAdmin.hidden = !isAdminOrMod;
   showDetailPane("empty");
   syncComposerActionButtons();
+
+  await localdb.init();
+  if (currentUser) {
+    try {
+      const [cachedConvs, cachedOutbox] = await Promise.all([
+        localdb.getConversations(currentUser.id),
+        localdb.getOutbox(currentUser.id),
+      ]);
+      if (cachedConvs.length > 0 && conversations.length === 0) {
+        conversations = cachedConvs;
+        renderStoriesNotesTray();
+        renderChatList();
+      }
+      for (const ob of cachedOutbox) {
+        outbox.set(ob.client_msg_id, ob);
+      }
+    } catch {}
+  }
+  if (!onlineListenerAttached) {
+    onlineListenerAttached = true;
+    window.addEventListener("online", () => flushOutbox());
+  }
+
   e2ee?.initForUser(currentUser, loginPassword).then(() => {
     refreshConversations();
     if (activeConvId !== null) updateConvHeader();
@@ -2939,9 +3583,15 @@ function initShellHandlers() {
     if (activeConvId !== null) {
       try { localStorage.setItem(DRAFT_PREFIX + activeConvId, convInput.value); } catch {}
       const now = Date.now();
-      if (ws && ws.readyState === WebSocket.OPEN && now - lastTypingSentAt > 2000) {
-        lastTypingSentAt = now;
-        ws.send(JSON.stringify({ type: "typing", conversation_id: activeConvId, on: true }));
+      if (convInput.value.trim().length > 0) {
+        if (ws && ws.readyState === WebSocket.OPEN && now - lastTypingSentAt > 2000) {
+          lastTypingSentAt = now;
+          ws.send(JSON.stringify({ type: "typing:start", conversation_id: activeConvId }));
+        }
+        clearTimeout(typingStopTimer);
+        typingStopTimer = setTimeout(() => emitTypingStop(), 3500);
+      } else {
+        emitTypingStop();
       }
     }
   };
@@ -2961,6 +3611,7 @@ function initShellHandlers() {
     if (activeConvId === null) return;
     const txt = convInput.value.trim();
     if (!txt) return;
+    emitTypingStop();
     if (editingMsg) {
       const targetMsg = editingMsg;
       const eid = targetMsg.id;
@@ -2975,13 +3626,22 @@ function initShellHandlers() {
               targetMsg.text = txt;
               targetMsg.envelope = newEnv;
               await e2ee.cacheOwnMessageId(targetMsg.client_msg_id, eid, activeConvId, txt, targetMsg.reply_preview, Math.floor(Date.now() / 1000));
-              ws.send(JSON.stringify({ type: "msg_edit", id: eid, envelope: newEnv }));
+              ws.send(JSON.stringify({ type: "message:edit", message_id: eid, envelope: newEnv }));
               renderMessages(activeConvId);
               return;
             }
           }
         }
-        ws.send(JSON.stringify({ type: "msg_edit", id: eid, text: txt }));
+        ws.send(JSON.stringify({ type: "message:edit", message_id: eid, content: txt }));
+      } else {
+        const res = await apiFetch(`/v1/messages/${eid}`, {
+          method: "PATCH",
+          body: JSON.stringify({ content: txt }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          toast(err.detail || "Could not edit message", "error");
+        }
       }
       return;
     }
@@ -2995,9 +3655,61 @@ function initShellHandlers() {
   document.getElementById("reply-bar-close").onclick = clearReplyTarget;
   document.getElementById("edit-bar-close").onclick = cancelEditMode;
 
+  const pinnedJump = document.getElementById("conv-pinned-jump");
+  if (pinnedJump) {
+    pinnedJump.onclick = () => {
+      const c = conversations.find((x) => x.id === activeConvId);
+      const pins = (c && c.pinned_messages) || [];
+      const p = pins[pinnedCycleIdx % Math.max(1, pins.length)];
+      if (!p) return;
+      const el = document.querySelector(`#conv-messages [data-msg-id="${p.id}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        el.classList.add("msg-highlight");
+        setTimeout(() => el.classList.remove("msg-highlight"), 1500);
+      } else {
+        toast("Scroll up to load that pinned message.", "info");
+      }
+    };
+  }
+  const pinnedNext = document.getElementById("conv-pinned-next");
+  if (pinnedNext) {
+    pinnedNext.onclick = () => {
+      pinnedCycleIdx += 1;
+      renderPinnedBar();
+    };
+  }
+  const pinnedUnpin = document.getElementById("conv-pinned-unpin");
+  if (pinnedUnpin) {
+    pinnedUnpin.onclick = async () => {
+      const c = conversations.find((x) => x.id === activeConvId);
+      const pins = (c && c.pinned_messages) || [];
+      const p = pins[pinnedCycleIdx % Math.max(1, pins.length)];
+      if (!p || !c) return;
+      const r = await apiFetch(`/v1/conversations/${c.id}/pins/${p.id}`, { method: "DELETE" });
+      if (r.ok) {
+        const res = await r.json();
+        c.pinned_messages = res.pinned_messages || [];
+        pinnedCycleIdx = 0;
+        renderPinnedBar();
+        toast("Message unpinned", "info");
+      }
+    };
+  }
+  const fwdClose = document.getElementById("forward-close");
+  if (fwdClose) fwdClose.onclick = () => { document.getElementById("forward-modal").hidden = true; };
+  const rdetClose = document.getElementById("rdet-close");
+  if (rdetClose) rdetClose.onclick = () => { document.getElementById("reaction-details-modal").hidden = true; };
+
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       document.getElementById("msg-ctx-menu").hidden = true;
+      const rpop = document.getElementById("react-emoji-popover");
+      if (rpop) rpop.hidden = true;
+      const fwdModal = document.getElementById("forward-modal");
+      if (fwdModal) fwdModal.hidden = true;
+      const rdetModal = document.getElementById("reaction-details-modal");
+      if (rdetModal) rdetModal.hidden = true;
       document.getElementById("delete-msg-modal").hidden = true;
       document.getElementById("msg-info-modal").hidden = true;
     }
@@ -3005,6 +3717,10 @@ function initShellHandlers() {
   document.addEventListener("click", (e) => {
     if (!e.target.closest("#msg-ctx-menu") && !e.target.closest(".msg-chevron")) {
       document.getElementById("msg-ctx-menu").hidden = true;
+    }
+    const rpop = document.getElementById("react-emoji-popover");
+    if (rpop && !e.target.closest("#react-emoji-popover") && !e.target.closest(".msg-hover-react-btn")) {
+      rpop.hidden = true;
     }
   });
 
@@ -3015,6 +3731,8 @@ function initShellHandlers() {
     document.getElementById("msg-ctx-menu").hidden = true;
     const act = btn.dataset.mact;
     if (act === "reply") setReplyTarget(msg);
+    else if (act === "forward") openForwardModal(msg);
+    else if (act === "pin") togglePinOnMessage(msg);
     else if (act === "copy") {
       navigator.clipboard?.writeText(msg.text || "");
       toast("Message copied", "info");
@@ -3038,17 +3756,24 @@ function initShellHandlers() {
   document.getElementById("del-cancel-btn").onclick = () => {
     document.getElementById("delete-msg-modal").hidden = true;
   };
-  document.getElementById("del-for-me-btn").onclick = () => {
+  document.getElementById("del-for-me-btn").onclick = async () => {
     document.getElementById("delete-msg-modal").hidden = true;
-    if (deleteTargetMsg && ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: "msg_delete", id: deleteTargetMsg.id, scope: "me" }));
+    if (!deleteTargetMsg) return;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "message:delete", message_id: deleteTargetMsg.id, scope: "me" }));
+    } else {
+      await apiFetch(`/v1/messages/${deleteTargetMsg.id}?scope=me`, { method: "DELETE" });
     }
   };
-  document.getElementById("del-for-all-btn").onclick = () => {
+  document.getElementById("del-for-all-btn").onclick = async () => {
     document.getElementById("delete-msg-modal").hidden = true;
-    if (deleteTargetMsg && ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: "msg_delete", id: deleteTargetMsg.id, scope: "all" }));
-      toast("Message deleted for everyone", "info");
+    if (!deleteTargetMsg) return;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "message:unsend", message_id: deleteTargetMsg.id, scope: "all" }));
+      toast("Message unsent for everyone", "info");
+    } else {
+      const r = await apiFetch(`/v1/messages/${deleteTargetMsg.id}?scope=all`, { method: "DELETE" });
+      if (r.ok) toast("Message unsent for everyone", "info");
     }
   };
   document.getElementById("msg-info-close").onclick = () => {
@@ -3195,16 +3920,21 @@ function initShellHandlers() {
 
   document.getElementById("privacy-form").onsubmit = async (e) => {
     e.preventDefault();
+    const showActiveEl = document.getElementById("priv-show-active");
     const r = await apiFetch("/api/me/settings", {
       method: "PUT",
       body: JSON.stringify({
         last_seen_visibility: document.getElementById("priv-last-seen").value,
         who_can_message: document.getElementById("priv-who-msg").value,
+        show_active: showActiveEl ? showActiveEl.checked : true,
         read_receipts: document.getElementById("priv-read-receipts").checked,
         discoverable: document.getElementById("priv-discoverable").checked,
       }),
     });
-    if (r.ok) toast("Privacy settings saved", "success");
+    if (r.ok) {
+      toast("Privacy settings saved", "success");
+      refreshConversations();
+    }
   };
 
   document.getElementById("password-form").onsubmit = async (e) => {

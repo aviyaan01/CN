@@ -212,6 +212,23 @@ class ConversationThemeRequest(BaseModel):
     quick_emoji: str | None = None
 
 
+class MessageEditRequest(BaseModel):
+    content: str | None = None
+    text: str | None = None
+    envelope: dict[str, Any] | None = None
+
+
+class MessageReactRequest(BaseModel):
+    emoji: str
+
+
+class MessageForwardRequest(BaseModel):
+    target_conversation_ids: list[int]
+    client_msg_ids: dict[int, str] | None = None
+    envelopes: dict[int, dict[str, Any]] | None = None
+    plaintext: str | None = None
+
+
 _user_auth_lock = threading.Lock()
 _user_avail_hits: dict[str, list[float]] = {}
 _register_hits: dict[str, list[float]] = {}
@@ -630,10 +647,14 @@ def me_get_settings(ctx: dict[str, Any] = Depends(require_user)) -> dict[str, An
 @app.put("/api/me/settings")
 def me_put_settings(body: dict[str, Any], ctx: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     """Update current user's privacy settings."""
+    uid = ctx["user"]["id"]
     try:
-        return db.update_user_settings(ctx["user"]["id"], body)
+        res = db.update_user_settings(uid, body)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if "show_active" in body or "last_seen_visibility" in body:
+        hub.refresh_presence_for_user(uid)
+    return res
 
 
 @app.post("/api/me/invite/regenerate")
@@ -923,6 +944,304 @@ def message_delivery_info(
     if info is None:
         raise HTTPException(status_code=404, detail="Message not found")
     return info
+
+
+@app.get("/v1/conversations")
+def v1_conversations_list(
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Cursor-paginated conversations list for Messenger sync."""
+    try:
+        return db.list_user_conversations_paged(
+            ctx["user"]["id"],
+            online_user_ids=hub.online_user_ids(),
+            cursor=cursor,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/v1/conversations/{conv_id}/messages")
+def v1_conversations_messages(
+    conv_id: int,
+    before_id: int | None = Query(default=None),
+    limit: int = Query(default=40, ge=1, le=100),
+    ctx: dict[str, Any] = Depends(require_user),
+) -> list[dict[str, Any]]:
+    """Cursor-paged messages (newest first) for a conversation."""
+    if not db.is_conversation_member(conv_id, ctx["user"]["id"]):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return db.get_conversation_messages(conv_id, ctx["user"]["id"], before_id=before_id, limit=limit)
+
+
+@app.post("/v1/conversations/{conv_id}/read")
+def v1_conversations_mark_read(
+    conv_id: int,
+    body: dict[str, Any],
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Mark messages up to last_read_message_id / up_to_id as read."""
+    uid = ctx["user"]["id"]
+    if not db.is_conversation_member(conv_id, uid):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    up_to = body.get("up_to_id", body.get("last_read_message_id"))
+    if not isinstance(up_to, int) or up_to < 1:
+        raise HTTPException(status_code=400, detail="Valid last_read_message_id or up_to_id required")
+    newly = db.mark_messages_read(conv_id, uid, up_to)
+    hub.notify_read_receipts(conv_id, uid, newly)
+    return {"ok": True, "read_count": len(newly), "last_read_message_id": up_to}
+
+
+@app.patch("/v1/messages/{msg_id}")
+def v1_message_edit(
+    msg_id: int,
+    body: MessageEditRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Edit a text or E2EE message within edit_window_minutes (15m default) and broadcast."""
+    uid = ctx["user"]["id"]
+    orig = db.get_message_by_id(msg_id)
+    if orig is None or not db.is_conversation_member(int(orig["conversation_id"]), uid):
+        raise HTTPException(status_code=404, detail="Message not found")
+    if int(orig["sender_id"]) != uid:
+        raise HTTPException(status_code=403, detail="You can only edit your own messages.")
+
+    settings = db.get_runtime_settings()
+    if body.envelope is not None:
+        env = hub._validate_e2ee_envelope(body.envelope)
+        if env is None:
+            raise HTTPException(status_code=400, detail="Invalid E2EE envelope.")
+        try:
+            res = db.edit_conv_message(
+                msg_id,
+                uid,
+                None,
+                int(settings["edit_window_minutes"]),
+                new_envelope=env,
+                new_key_id=env["sender_key_id"],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        v1_ev = {
+            "type": "msg_edited",
+            "id": res["id"],
+            "conversation_id": res["conversation_id"],
+            "e2ee": True,
+            "envelope": res["envelope"],
+            "text": None,
+            "edited_at": res["edited_at"],
+        }
+        v2_ev = {**v1_ev, "type": "message:edited", "message_id": res["id"], "content": None}
+        hub.broadcast_to_conv(res["conversation_id"], v1_ev, v2_ev)
+        return {**res, "content": None}
+
+    raw_txt = body.content if body.content is not None else body.text
+    text = str(raw_txt or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Edited message cannot be empty.")
+    max_len = int(settings["max_message_length"])
+    if len(text) > max_len:
+        raise HTTPException(status_code=400, detail=f"Message too long (max {max_len} chars).")
+
+    try:
+        res = db.edit_conv_message(msg_id, uid, text, int(settings["edit_window_minutes"]))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    v1_ev = {
+        "type": "msg_edited",
+        "id": res["id"],
+        "conversation_id": res["conversation_id"],
+        "text": res["text"],
+        "edited_at": res["edited_at"],
+    }
+    v2_ev = {**v1_ev, "type": "message:edited", "message_id": res["id"], "content": res["text"]}
+    hub.broadcast_to_conv(res["conversation_id"], v1_ev, v2_ev)
+    return {**res, "content": res["text"]}
+
+
+@app.delete("/v1/messages/{msg_id}")
+def v1_message_delete(
+    msg_id: int,
+    scope: str = Query(default="me"),
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Unsend for everyone (scope='all') or remove for self (scope='me')."""
+    if scope not in {"me", "all"}:
+        raise HTTPException(status_code=400, detail="scope must be 'me' or 'all'")
+    user = ctx["user"]
+    uid = int(user["id"])
+    orig = db.get_message_by_id(msg_id)
+    if orig is None or not db.is_conversation_member(int(orig["conversation_id"]), uid):
+        raise HTTPException(status_code=404, detail="Message not found")
+
+    if scope == "me":
+        conv_id = db.hide_message_for_user(msg_id, uid)
+        hub.send_to_user_protocol(
+            uid,
+            {"type": "msg_deleted", "id": msg_id, "conversation_id": conv_id, "scope": "me"},
+            {"type": "message:deleted", "id": msg_id, "message_id": msg_id, "conversation_id": conv_id, "scope": "me"},
+        )
+        return {"ok": True, "id": msg_id, "conversation_id": conv_id, "scope": "me"}
+
+    is_admin_or_mod = user.get("role") in {"admin", "moderator"}
+    if not is_admin_or_mod and int(orig["sender_id"]) != uid:
+        raise HTTPException(status_code=403, detail="You can only unsend your own messages for everyone.")
+
+    settings = db.get_runtime_settings()
+    try:
+        conv_id = db.delete_message_for_everyone(
+            msg_id,
+            uid,
+            user["username"],
+            is_admin_or_mod,
+            int(settings["delete_for_everyone_window_minutes"]),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    del_ts = int(time.time())
+    v1_ev = {"type": "msg_deleted", "id": msg_id, "conversation_id": conv_id, "scope": "all"}
+    v2_ev = {
+        "type": "message:unsent",
+        "id": msg_id,
+        "message_id": msg_id,
+        "conversation_id": conv_id,
+        "scope": "all",
+        "deleted_for_all_at": del_ts,
+        "deleted_by": user["username"],
+    }
+    hub.broadcast_to_conv(conv_id, v1_ev, v2_ev)
+    return {"ok": True, "id": msg_id, "conversation_id": conv_id, "scope": "all", "deleted_for_all_at": del_ts}
+
+
+@app.post("/v1/messages/{msg_id}/reactions")
+def v1_message_react(
+    msg_id: int,
+    body: MessageReactRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Toggle/replace reaction emoji on a message and broadcast updates."""
+    uid = ctx["user"]["id"]
+    try:
+        conv_id, counts = db.toggle_message_reaction(msg_id, uid, body.emoji)
+    except ValueError as exc:
+        msg = str(exc)
+        status = 404 if "not found" in msg.lower() else 400
+        raise HTTPException(status_code=status, detail=msg) from exc
+
+    for m_uid in db.get_conversation_member_ids(conv_id):
+        rdata = db.get_message_reactions(msg_id, viewer_id=m_uid)
+        v1_ev = {
+            "type": "reaction_update",
+            "id": msg_id,
+            "conversation_id": conv_id,
+            "counts": counts,
+            "mine": rdata["mine"],
+            "details": rdata["details"],
+        }
+        v2_ev = {**v1_ev, "type": "reaction:update", "message_id": msg_id}
+        hub.send_to_user_protocol(m_uid, v1_ev, v2_ev)
+
+    return db.get_message_reactions(msg_id, viewer_id=uid)
+
+
+@app.get("/v1/conversations/{conv_id}/pins")
+def v1_conversations_pins(
+    conv_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> list[dict[str, Any]]:
+    """List pinned messages in a conversation."""
+    uid = ctx["user"]["id"]
+    if not db.is_conversation_member(conv_id, uid):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return db.get_pinned_messages(conv_id, uid)
+
+
+@app.post("/v1/conversations/{conv_id}/pins/{msg_id}")
+def v1_conversations_pin_message(
+    conv_id: int,
+    msg_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Pin a message in a conversation and broadcast."""
+    uid = ctx["user"]["id"]
+    try:
+        res = db.pin_conv_message(conv_id, msg_id, uid, pinned=True)
+    except ValueError as exc:
+        msg = str(exc)
+        status = 404 if "not found" in msg.lower() else 400
+        raise HTTPException(status_code=status, detail=msg) from exc
+    ev = {"type": "message:pinned", **res}
+    hub.broadcast_to_conv(conv_id, ev, ev)
+    return res
+
+
+@app.delete("/v1/conversations/{conv_id}/pins/{msg_id}")
+def v1_conversations_unpin_message(
+    conv_id: int,
+    msg_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Unpin a message in a conversation and broadcast."""
+    uid = ctx["user"]["id"]
+    try:
+        res = db.pin_conv_message(conv_id, msg_id, uid, pinned=False)
+    except ValueError as exc:
+        msg = str(exc)
+        status = 404 if "not found" in msg.lower() else 400
+        raise HTTPException(status_code=status, detail=msg) from exc
+    ev = {"type": "message:pinned", **res}
+    hub.broadcast_to_conv(conv_id, ev, ev)
+    return res
+
+
+@app.post("/v1/messages/{msg_id}/forward")
+def v1_message_forward(
+    msg_id: int,
+    body: MessageForwardRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Forward a readable message to one or more target conversations and deliver over WS."""
+    uid = ctx["user"]["id"]
+    try:
+        saved_rows = db.forward_conv_message(
+            msg_id,
+            body.target_conversation_ids,
+            uid,
+            client_msg_ids=body.client_msg_ids,
+            envelopes=body.envelopes,
+            plaintext=body.plaintext,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        status = 404 if "not found" in msg.lower() else 400
+        raise HTTPException(status_code=status, detail=msg) from exc
+
+    delivered_items: list[dict[str, Any]] = []
+    for saved in saved_rows:
+        t_cid = int(saved["conversation_id"])
+        member_ids = db.get_conversation_member_ids(t_cid)
+        v1_p = hub._format_msg_new(saved)
+        v2_p = hub._as_v2_msg_new(v1_p)
+        conv_row = db._run_query("SELECT type FROM conversations WHERE id = ?", (t_cid,), fetch="one")
+        conv_type = conv_row["type"] if conv_row else "group"
+        for m_uid in member_ids:
+            if m_uid != uid and conv_type == "dm" and db.is_blocked(m_uid, uid):
+                continue
+            out_v1 = v1_p
+            out_v2 = v2_p
+            if m_uid != uid and db.is_blocked(m_uid, uid):
+                out_v1 = {**v1_p, "blocked_sender": True}
+                out_v2 = {**v2_p, "blocked_sender": True}
+            delivered = hub.send_to_user_protocol(m_uid, out_v1, out_v2)
+            if m_uid != uid and delivered:
+                db.mark_message_delivered(int(saved["id"]), m_uid)
+        delivered_items.append(v1_p)
+    return {"ok": True, "items": delivered_items}
 
 
 class KeyUploadRequest(BaseModel):
@@ -2603,6 +2922,7 @@ async def ws_chat(websocket: WebSocket) -> None:
                 candidate.session_id = sess["id"]
                 candidate.is_admin = role in {"admin", "moderator"}
                 candidate.admin_role = role if role in {"admin", "moderator"} else None
+                candidate.protocol = "v2" if msg.get("protocol") == "v2" else "v1"
                 try:
                     hub.add_client(candidate)
                 except ValueError as exc:
@@ -2614,7 +2934,7 @@ async def ws_chat(websocket: WebSocket) -> None:
                 client = candidate
                 client_ref[0] = candidate
                 netstats.add_in(client, raw_bytes)
-                candidate.send({"type": "ready", "user": user})
+                candidate.send({"type": "ready", "user": user, "protocol": candidate.protocol})
                 continue
 
             netstats.add_in(client, raw_bytes)

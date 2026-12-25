@@ -1196,3 +1196,181 @@
     font-size: 16px;
   }
 }
+
+/* Step 3: Pinned Banner, Typing Indicator, Hover Reactions, Seen Avatars & Forwarding */
+.pinned-bar[hidden],
+.typing-indicator-wrap[hidden],
+.react-emoji-popover[hidden],
+.msg-hover-bar[hidden] {
+  display: none;
+}
+
+.pinned-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.pinned-jump-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: none;
+  border: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  padding: 2px 0;
+}
+.pinned-text-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.pinned-snippet {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.msg-forwarded-tag {
+  font-size: 11px;
+  opacity: 0.78;
+  margin-bottom: 3px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.msg-unsent-pill {
+  font-style: italic;
+  font-size: 13px;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid var(--border);
+  padding: 6px 12px;
+  border-radius: 18px;
+}
+.msg-bubble-row.own .msg-unsent-pill {
+  color: rgba(255, 255, 255, 0.85);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.msg-hover-bar {
+  position: absolute;
+  top: -32px;
+  left: 0;
+  display: none;
+  align-items: center;
+  gap: 2px;
+  background: var(--surface-1);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 2px 6px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
+  z-index: 15;
+}
+.msg-bubble-row.own .msg-hover-bar {
+  left: auto;
+  right: 0;
+}
+.msg-bubble-row:hover .msg-hover-bar,
+.msg-bubble-row:focus-within .msg-hover-bar {
+  display: inline-flex;
+}
+.msg-hover-react-btn {
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-size: 15px;
+  padding: 2px 4px;
+  border-radius: 50%;
+  transition: transform 0.1s ease;
+}
+.msg-hover-react-btn:hover { transform: scale(1.25); }
+
+.react-emoji-popover {
+  position: fixed;
+  z-index: 140;
+  max-width: 280px;
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 4px;
+  padding: 8px;
+}
+
+.msg-seen-row {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 4px;
+  margin: 2px 4px 4px;
+  align-self: flex-end;
+}
+.msg-seen-avatar {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  font-size: 8px;
+  font-weight: 700;
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background-size: cover;
+  background-position: center;
+  box-shadow: 0 0 0 1.5px var(--bg);
+}
+
+.typing-indicator-wrap {
+  padding: 4px 16px 8px;
+  display: flex;
+  align-items: center;
+}
+.typing-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 18px;
+  background: var(--msg-in-bg);
+}
+.typing-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.typing-dots span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+  animation: typingBounce 1.15s infinite ease-in-out;
+}
+.typing-dots span:nth-child(2) { animation-delay: 0.18s; }
+.typing-dots span:nth-child(3) { animation-delay: 0.36s; }
+@keyframes typingBounce {
+  0%, 80%, 100% { transform: translateY(0); opacity: 0.45; }
+  40% { transform: translateY(-4px); opacity: 1; }
+}
+
+.chat-load-more-btn {
+  margin: 8px auto 12px;
+  display: block;
+}
+.fwd-target-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  cursor: pointer;
+}
+.fwd-target-row input { width: 16px; height: 16px; }

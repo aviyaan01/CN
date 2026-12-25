@@ -264,7 +264,24 @@
             <button id="conv-search-next" type="button" class="btn">Next</button>
             <button id="conv-search-close" type="button" class="btn btn-ghost">✕</button>
           </div>
+          <div id="conv-pinned-bar" class="pinned-bar" hidden>
+            <button id="conv-pinned-jump" type="button" class="pinned-jump-btn">
+              <span class="pinned-icon">📌</span>
+              <span class="pinned-text-wrap">
+                <strong id="conv-pinned-label" style="font-size:11px;color:var(--chat-accent,#0084FF);">Pinned message</strong>
+                <span id="conv-pinned-snippet" class="pinned-snippet"></span>
+              </span>
+            </button>
+            <button id="conv-pinned-next" type="button" class="btn btn-ghost" style="font-size:11px;padding:4px 8px;" hidden>1/1</button>
+            <button id="conv-pinned-unpin" type="button" class="btn btn-ghost" aria-label="Unpin message" title="Unpin">✕</button>
+          </div>
           <div id="conv-messages" class="conv-messages" aria-live="polite"></div>
+          <div id="conv-typing-indicator" class="typing-indicator-wrap" hidden>
+            <div class="typing-pill">
+              <div class="typing-dots"><span></span><span></span><span></span></div>
+              <span id="conv-typing-label" class="muted" style="font-size:12px;">typing</span>
+            </div>
+          </div>
           <button id="scroll-latest-btn" type="button" class="btn btn-primary scroll-latest-btn" hidden>Latest</button>
           <div id="conv-blocked-banner" class="composer-banner" hidden>
             <span class="muted">You blocked this user. Unblock to send messages.</span>
@@ -408,6 +425,7 @@
                   <option value="contacts">Contacts</option>
                 </select>
               </div>
+              <label class="checkbox-row"><input id="priv-show-active" type="checkbox" checked /><span>Show when I'm active</span></label>
               <label class="checkbox-row"><input id="priv-read-receipts" type="checkbox" /><span>Read receipts</span></label>
               <label class="checkbox-row"><input id="priv-discoverable" type="checkbox" /><span>Discoverable by username</span></label>
               <label class="checkbox-row"><input id="set-sound-toggle" type="checkbox" /><span>Message notification sound</span></label>
@@ -493,23 +511,54 @@
   <div id="msg-ctx-menu" class="pop-menu ctx-menu" hidden>
     <div id="msg-react-bar" class="reaction-picker-row"></div>
     <button type="button" class="pop-menu-item" data-mact="reply">Reply</button>
+    <button type="button" class="pop-menu-item" data-mact="forward">Forward</button>
+    <button type="button" class="pop-menu-item" data-mact="pin">Pin / Unpin</button>
     <button type="button" class="pop-menu-item" data-mact="copy">Copy</button>
     <button type="button" class="pop-menu-item" data-mact="journey">Packet journey</button>
     <button type="button" class="pop-menu-item" data-mact="info">Message info</button>
     <button type="button" class="pop-menu-item" data-mact="edit">Edit</button>
-    <button type="button" class="pop-menu-item danger" data-mact="delete">Delete</button>
+    <button type="button" class="pop-menu-item danger" data-mact="delete">Remove / Unsend</button>
     <button type="button" class="pop-menu-item danger" data-mact="report">Report</button>
   </div>
+
+  <!-- Full Reaction Emoji Popover -->
+  <div id="react-emoji-popover" class="emoji-popup react-emoji-popover" hidden></div>
 
   <!-- Delete Message Modal -->
   <div id="delete-msg-modal" class="modal-backdrop" hidden>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="del-msg-title">
-      <h2 id="del-msg-title" class="section-title">Delete message?</h2>
+      <h2 id="del-msg-title" class="section-title">Remove message?</h2>
       <div class="stack-sm" style="margin-top:12px;">
-        <button id="del-for-me-btn" type="button" class="btn">Delete for me</button>
-        <button id="del-for-all-btn" type="button" class="btn btn-danger">Delete for everyone</button>
+        <button id="del-for-me-btn" type="button" class="btn">Remove for you</button>
+        <button id="del-for-all-btn" type="button" class="btn btn-danger">Unsend for everyone</button>
         <button id="del-cancel-btn" type="button" class="btn btn-ghost">Cancel</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Forward Message Modal -->
+  <div id="forward-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="fwd-title" style="max-width:440px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 id="fwd-title" class="section-title" style="margin:0;">Forward message</h2>
+        <button id="forward-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <input id="forward-search" type="search" placeholder="Search chats or contacts..." />
+      <div id="forward-targets" class="stack-xs" style="margin-top:10px;max-height:260px;overflow-y:auto;"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
+        <button id="forward-submit" type="button" class="btn btn-primary" disabled>Forward</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Reaction Details Modal -->
+  <div id="reaction-details-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="rdet-title" style="max-width:380px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 id="rdet-title" class="section-title" style="margin:0;">Reactions</h2>
+        <button id="rdet-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <div id="rdet-body" class="stack-xs" style="max-height:260px;overflow-y:auto;"></div>
     </div>
   </div>
 
