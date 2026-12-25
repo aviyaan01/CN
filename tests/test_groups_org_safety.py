@@ -288,3 +288,72 @@ def test_message_requests_block_restrict_report_and_spam():
     adm = c.post("/api/admin/login", json={"password": config.ADMIN_PASSWORD}).json()["token"]
     adm_reps = c.get("/api/admin/user-reports", headers={"Authorization": f"Bearer {adm}"}).json()
     assert any(r["reason"] == "spam" and r["details"] == "Link flood" for r in adm_reps)
+
+
+def test_friend_request_lifecycle_search_and_batched_hydration():
+    c = TestClient(main_mod.app)
+    from app import db
+
+    t1, u1 = _reg(c, "fr_alice", "Alice One")
+    t2, u2 = _reg(c, "fr_noyon", "Shashwoto Das Noyon")
+    h1 = {"Authorization": f"Bearer {t1}"}
+    h2 = {"Authorization": f"Bearer {t2}"}
+
+    # 1. Search supports @handle prefix and display_name substring with relationship_status
+    s_at = c.get("/api/users/search", headers=h1, params={"q": "@fr_noyon"}).json()
+    assert any(x["id"] == u2["id"] and x["relationship_status"] == "none" for x in s_at)
+    s_sub = c.get("/api/users/search", headers=h1, params={"q": "Noyon"}).json()
+    assert any(x["id"] == u2["id"] and x["relationship_status"] == "none" for x in s_sub)
+
+    # Saving as contact does NOT count as already friends
+    assert c.post("/api/contacts", headers=h1, json={"user_id": u2["id"]}).status_code == 200
+    s_after_ct = c.get("/api/users/search", headers=h1, params={"q": "fr_noyon"}).json()
+    assert s_after_ct[0]["is_contact"] is True
+    assert s_after_ct[0]["relationship_status"] == "none"
+
+    # 2. Friend request appears on recipient's /v1/relationships immediately
+    r_req = c.post("/v1/relationships", headers=h1, json={"target_user_id": u2["id"], "action": "friend_request"})
+    assert r_req.status_code == 200 and r_req.json()["status"] == "pending_sent"
+    rel2 = c.get("/v1/relationships", headers=h2).json()
+    assert any(p["user_id"] == u1["id"] for p in rel2["pending_received"])
+    assert c.get("/api/users/search", headers=h1, params={"q": "fr_noyon"}).json()[0]["relationship_status"] == "pending_sent"
+
+    # 3. Accept -> friend, Remove -> none (DM stays intact)
+    dm = c.post("/v1/conversations", headers=h1, json={"type": "direct", "user_id": u2["id"]}).json()
+    assert c.post("/v1/relationships", headers=h2, json={"target_user_id": u1["id"], "action": "accept"}).json()["status"] == "friend"
+    convs1 = c.get("/v1/conversations", headers=h1).json()["items"]
+    assert any(cv["id"] == dm["id"] and cv["other_user"]["is_friend"] is True for cv in convs1)
+
+    assert c.delete(f"/v1/relationships/{u1['id']}?kind=friend", headers=h2).status_code == 200
+    assert c.get("/v1/relationships", headers=h1).json()["friends"] == []
+    convs1_after = c.get("/v1/conversations", headers=h1).json()["items"]
+    assert any(cv["id"] == dm["id"] and cv["other_user"]["is_friend"] is False for cv in convs1_after)
+
+    # 4. Batched hydration O(1) query budget regardless of N conversations / M messages
+    for idx in range(5):
+        g = c.post("/v1/conversations", headers=h1, json={"type": "group", "title": f"BatchGrp{idx}", "member_ids": [u2["id"]]}).json()["group"]
+        for j in range(3):
+            m = db.save_conv_message(g["id"], u1["id"], f"batch-{idx}-{j}", f"hello {idx}-{j}")[0]
+            if j == 1:
+                db.toggle_message_reaction(m["id"], u2["id"], "❤️")
+
+    orig_run = db._run_query
+    queries = []
+
+    def _counting_run_query(*args, **kwargs):
+        queries.append(args[0] if args else "")
+        return orig_run(*args, **kwargs)
+
+    db._run_query = _counting_run_query
+    try:
+        queries.clear()
+        listed = db.list_user_conversations(u1["id"])
+        assert len(listed) >= 6
+        assert len(queries) <= 16
+
+        queries.clear()
+        msgs = db.get_conversation_messages(dm["id"], u1["id"], limit=40)
+        assert isinstance(msgs, list)
+        assert len(queries) <= 10
+    finally:
+        db._run_query = orig_run

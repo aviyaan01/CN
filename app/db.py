@@ -2964,50 +2964,321 @@ def create_or_get_direct_conversation(user_id: int, target_user_id: int) -> dict
     return get_conversation_for_user(cid, user_id) or {"id": cid, "type": "dm", "dm_key": dm_key}
 
 
+def _sql_placeholders(count: int) -> str:
+    return ",".join("?" for _ in range(count))
+
+
+_DEFAULT_USER_SETTINGS: dict[str, Any] = {
+    "last_seen_visibility": "everyone",
+    "read_receipts": True,
+    "discoverable": True,
+    "who_can_message": "everyone",
+    "show_active": True,
+}
+
+
+def _row_to_user_settings(row: dict[str, Any] | None) -> dict[str, Any]:
+    if row is None:
+        return dict(_DEFAULT_USER_SETTINGS)
+    return {
+        "last_seen_visibility": row["last_seen_visibility"],
+        "read_receipts": bool(row["read_receipts"]),
+        "discoverable": bool(row["discoverable"]),
+        "who_can_message": row["who_can_message"],
+        "show_active": bool(row.get("show_active", 1)),
+    }
+
+
+def _batch_users_map(user_ids: list[int]) -> dict[int, dict[str, Any]]:
+    uids = sorted({int(uid) for uid in user_ids if uid is not None})
+    if not uids:
+        return {}
+    ph = _sql_placeholders(len(uids))
+    rows = _run_query(f"SELECT * FROM users WHERE id IN ({ph})", tuple(uids), fetch="all")
+    return {int(r["id"]): r for r in rows}
+
+
+def _batch_settings_map(user_ids: list[int]) -> dict[int, dict[str, Any]]:
+    uids = sorted({int(uid) for uid in user_ids if uid is not None})
+    if not uids:
+        return {}
+    ph = _sql_placeholders(len(uids))
+    rows = _run_query(f"SELECT * FROM user_settings WHERE user_id IN ({ph})", tuple(uids), fetch="all")
+    out = {uid: dict(_DEFAULT_USER_SETTINGS) for uid in uids}
+    for r in rows:
+        out[int(r["user_id"])] = _row_to_user_settings(r)
+    return out
+
+
+def _compute_tick_from_rec_map(
+    rec_map: dict[int, dict[str, Any]],
+    sender_id: int,
+    member_ids: list[int],
+    allow_read_ticks: bool = True,
+) -> str:
+    others = [uid for uid in member_ids if uid != sender_id]
+    if not others:
+        return "sent"
+    if not all(uid in rec_map and rec_map[uid]["delivered_at"] is not None for uid in others):
+        return "sent"
+    if allow_read_ticks and all(uid in rec_map and rec_map[uid]["read_at"] is not None for uid in others):
+        return "read"
+    return "delivered"
+
+
+def _can_see_presence_cached(
+    viewer_id: int,
+    target_id: int,
+    blocked_any: set[int],
+    restricted_by_target: set[int],
+    settings_map: dict[int, dict[str, Any]],
+    in_target_contacts: set[int],
+) -> bool:
+    if viewer_id == target_id:
+        return True
+    if target_id in blocked_any or target_id in restricted_by_target:
+        return False
+    v_set = settings_map.get(viewer_id, _DEFAULT_USER_SETTINGS)
+    if not v_set.get("show_active", True) or v_set["last_seen_visibility"] == "nobody":
+        return False
+    t_set = settings_map.get(target_id, _DEFAULT_USER_SETTINGS)
+    if not t_set.get("show_active", True) or t_set["last_seen_visibility"] == "nobody":
+        return False
+    if t_set["last_seen_visibility"] == "contacts" and target_id not in in_target_contacts:
+        return False
+    return True
+
+
 def _hydrate_conversation_rows(
     user_id: int,
     rows: list[dict[str, Any]],
     online_user_ids: set[int] | None = None,
 ) -> list[dict[str, Any]]:
+    if not rows:
+        return []
     online_set = online_user_ids or set()
-    my_settings = get_user_settings(user_id)
-    contact_nick_map = get_contact_nickname_map(user_id)
+    cids = [int(r["id"]) for r in rows]
+    cid_ph = _sql_placeholders(len(cids))
+
+    # 1. Batch conversation members + nicknames + read cursors
+    cm_rows = _run_query(
+        f"""
+        SELECT conversation_id, user_id, nickname, last_read_message_id, is_request
+        FROM conversation_members
+        WHERE conversation_id IN ({cid_ph})
+        ORDER BY joined_at ASC, user_id ASC
+        """,
+        tuple(cids),
+        fetch="all",
+    )
+    members_by_cid: dict[int, list[int]] = {cid: [] for cid in cids}
+    nicks_by_cid: dict[int, dict[int, str]] = {cid: {} for cid in cids}
+    member_reads_raw: dict[int, list[dict[str, Any]]] = {cid: [] for cid in cids}
+    all_member_uids: set[int] = {user_id}
+    for cm in cm_rows:
+        cid = int(cm["conversation_id"])
+        muid = int(cm["user_id"])
+        members_by_cid.setdefault(cid, []).append(muid)
+        all_member_uids.add(muid)
+        nick = (cm.get("nickname") or "").strip()
+        if nick:
+            nicks_by_cid.setdefault(cid, {})[muid] = nick
+        if muid != user_id and int(cm.get("last_read_message_id") or 0) > 0:
+            member_reads_raw.setdefault(cid, []).append(cm)
+
+    # 2. Batch user profiles & privacy settings
+    uid_list = sorted(all_member_uids)
+    users_map = _batch_users_map(uid_list)
+    settings_map = _batch_settings_map(uid_list)
+    my_settings = settings_map.get(user_id, _DEFAULT_USER_SETTINGS)
+
+    # 3. Batch blocks, restricts, contacts/nicknames, relationships, active E2EE keys
+    blk_rows = _run_query(
+        "SELECT blocker_id, blocked_id FROM blocks WHERE blocker_id = ? OR blocked_id = ?",
+        (user_id, user_id),
+        fetch="all",
+    )
+    blocked_by_me: set[int] = set()
+    blocked_any: set[int] = set()
+    for b in blk_rows:
+        b1, b2 = int(b["blocker_id"]), int(b["blocked_id"])
+        if b1 == user_id:
+            blocked_by_me.add(b2)
+            blocked_any.add(b2)
+        elif b2 == user_id:
+            blocked_any.add(b1)
+
+    res_rows = _run_query(
+        "SELECT owner_id, target_user_id FROM restricted_users WHERE owner_id = ? OR target_user_id = ?",
+        (user_id, user_id),
+        fetch="all",
+    )
+    restricted_by_me: set[int] = set()
+    restricted_by_other: set[int] = set()
+    for rr in res_rows:
+        o_id, t_id = int(rr["owner_id"]), int(rr["target_user_id"])
+        if o_id == user_id:
+            restricted_by_me.add(t_id)
+        if t_id == user_id:
+            restricted_by_other.add(o_id)
+
+    ct_rows = _run_query(
+        "SELECT owner_id, contact_user_id, nickname FROM contacts WHERE owner_id = ? OR contact_user_id = ?",
+        (user_id, user_id),
+        fetch="all",
+    )
+    contact_nick_map: dict[int, str] = {}
+    in_target_contacts: set[int] = set()
+    for ct in ct_rows:
+        o_id, c_id = int(ct["owner_id"]), int(ct["contact_user_id"])
+        if o_id == user_id and ct.get("nickname"):
+            contact_nick_map[c_id] = str(ct["nickname"])
+        if c_id == user_id:
+            in_target_contacts.add(o_id)
+
+    rel_rows = _run_query(
+        "SELECT target_user_id, status FROM relationships WHERE user_id = ? AND status = 'friend'",
+        (user_id,),
+        fetch="all",
+    )
+    friends_set = {int(rl["target_user_id"]) for rl in rel_rows}
+
+    key_uid_list = sorted(all_member_uids)
+    key_ph = _sql_placeholders(len(key_uid_list))
+    key_rows = _run_query(
+        f"SELECT DISTINCT user_id FROM user_keys WHERE revoked_at IS NULL AND user_id IN ({key_ph})",
+        tuple(key_uid_list),
+        fetch="all",
+    )
+    active_key_uids = {int(kr["user_id"]) for kr in key_rows}
+
+    # 4. Batch latest visible message per conversation
+    lm_rows = _run_query(
+        f"""
+        SELECT m.*, u.username AS sender_username, u.display_name AS sender_display_name
+        FROM messages m
+        JOIN (
+            SELECT m2.conversation_id, MAX(m2.id) AS max_id
+            FROM messages m2
+            JOIN conversation_members cm ON cm.conversation_id = m2.conversation_id AND cm.user_id = ?
+            LEFT JOIN message_hidden mh ON mh.message_id = m2.id AND mh.user_id = ?
+            WHERE m2.conversation_id IN ({cid_ph})
+              AND m2.id > COALESCE(cm.deleted_before_id, 0)
+              AND mh.message_id IS NULL
+            GROUP BY m2.conversation_id
+        ) latest ON latest.max_id = m.id
+        LEFT JOIN users u ON u.id = m.sender_id
+        """,
+        (user_id, user_id, *cids),
+        fetch="all",
+    )
+    lm_by_cid = {int(lr["conversation_id"]): lr for lr in lm_rows}
+
+    # 5. Batch message receipts for latest messages sent by user_id
+    lm_sent_ids = [int(lr["id"]) for lr in lm_rows if int(lr["sender_id"]) == user_id]
+    lm_rec_map: dict[int, dict[int, dict[str, Any]]] = {}
+    if lm_sent_ids:
+        rec_ph = _sql_placeholders(len(lm_sent_ids))
+        rec_rows = _run_query(
+            f"SELECT message_id, user_id, delivered_at, read_at FROM message_receipts WHERE message_id IN ({rec_ph})",
+            tuple(lm_sent_ids),
+            fetch="all",
+        )
+        for rr in rec_rows:
+            lm_rec_map.setdefault(int(rr["message_id"]), {})[int(rr["user_id"])] = rr
+
+    # 6. Batch unread counts per conversation
+    unread_rows = _run_query(
+        f"""
+        SELECT m.conversation_id, COUNT(*) AS cnt
+        FROM messages m
+        JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = ?
+        LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+        WHERE m.conversation_id IN ({cid_ph})
+          AND m.id > (CASE WHEN COALESCE(cm.last_read_message_id, 0) > COALESCE(cm.deleted_before_id, 0)
+                           THEN COALESCE(cm.last_read_message_id, 0)
+                           ELSE COALESCE(cm.deleted_before_id, 0) END)
+          AND m.sender_id != ?
+          AND m.deleted_at IS NULL
+          AND mh.message_id IS NULL
+        GROUP BY m.conversation_id
+        """,
+        (user_id, user_id, *cids, user_id),
+        fetch="all",
+    )
+    unread_by_cid = {int(ur["conversation_id"]): int(ur["cnt"]) for ur in unread_rows}
+
+    # 7. Batch pinned messages across all conversations
+    pin_rows = _run_query(
+        f"""
+        SELECT m.id, m.conversation_id, m.sender_id, m.kind, m.text, m.e2ee, m.ts,
+               m.pinned_at, m.pinned_by, m.attachment_json,
+               u.username AS sender_username, u.display_name AS sender_display_name
+        FROM messages m
+        JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = ?
+        LEFT JOIN users u ON u.id = m.sender_id
+        LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+        WHERE m.conversation_id IN ({cid_ph})
+          AND m.id > COALESCE(cm.deleted_before_id, 0)
+          AND m.pinned_at IS NOT NULL
+          AND m.deleted_at IS NULL
+          AND mh.message_id IS NULL
+        ORDER BY m.pinned_at DESC, m.id DESC
+        """,
+        (user_id, user_id, *cids),
+        fetch="all",
+    )
+    pins_by_cid: dict[int, list[dict[str, Any]]] = {cid: [] for cid in cids}
+    for pr in pin_rows:
+        pcid = int(pr["conversation_id"])
+        is_e2ee_pin = bool(pr.get("e2ee"))
+        att_pin = _parse_attachment(pr.get("attachment_json"))
+        preview_pin = "🔒 Encrypted message" if is_e2ee_pin else (pr["text"] or "")
+        if not preview_pin and pr["kind"] == "file" and att_pin:
+            preview_pin = f"📎 {att_pin.get('name') or att_pin.get('kind') or 'Attachment'}"
+        pins_by_cid.setdefault(pcid, []).append(
+            {
+                "id": int(pr["id"]),
+                "conversation_id": pcid,
+                "sender_id": int(pr["sender_id"]),
+                "sender_username": pr["sender_username"] or "system",
+                "sender_display_name": pr["sender_display_name"] or pr["sender_username"] or "system",
+                "kind": pr["kind"],
+                "e2ee": is_e2ee_pin,
+                "text": preview_pin[:140],
+                "ts": int(pr["ts"]),
+                "pinned_at": int(pr["pinned_at"]),
+                "pinned_by": int(pr["pinned_by"]) if pr.get("pinned_by") is not None else None,
+            }
+        )
+
     out = []
     for r in rows:
         cid = int(r["id"])
-        del_before = int(r.get("deleted_before_id") or 0)
         thread_deleted = r.get("thread_deleted_at") is not None
-        member_ids = get_conversation_member_ids(cid)
-        conv_nick_map = get_conversation_member_nicknames(cid)
-        nick_map = {**contact_nick_map, **conv_nick_map}
+        member_ids = members_by_cid.get(cid, [])
+        nick_map = {**contact_nick_map, **nicks_by_cid.get(cid, {})}
 
-        last_msg = None
-        lm = _run_query(
-            """
-            SELECT m.*, u.username AS sender_username, u.display_name AS sender_display_name
-            FROM messages m
-            LEFT JOIN users u ON u.id = m.sender_id
-            LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
-            WHERE m.conversation_id = ? AND m.id > ? AND mh.message_id IS NULL
-            ORDER BY m.id DESC
-            LIMIT 1
-            """,
-            (user_id, cid, del_before),
-            fetch="one",
-        )
+        lm = lm_by_cid.get(cid)
         if thread_deleted and lm is None:
             # User deleted this thread and no newer messages arrived since
             continue
 
+        last_msg = None
         if lm is not None:
             tick = None
             if int(lm["sender_id"]) == user_id:
                 allow_read = bool(my_settings["read_receipts"])
                 if r["type"] == "dm":
                     other_ids_chk = [uid for uid in member_ids if uid != user_id]
-                    if other_ids_chk and is_restricted(other_ids_chk[0], user_id):
+                    if other_ids_chk and other_ids_chk[0] in restricted_by_other:
                         allow_read = False
-                tick = get_message_tick_status(int(lm["id"]), user_id, member_ids, allow_read_ticks=allow_read)
+                tick = _compute_tick_from_rec_map(
+                    lm_rec_map.get(int(lm["id"]), {}),
+                    user_id,
+                    member_ids,
+                    allow_read_ticks=allow_read,
+                )
             att = _parse_attachment(lm.get("attachment_json")) if lm["deleted_at"] is None else None
             is_e2ee_msg = bool(lm.get("e2ee"))
             preview_text = "This message was deleted" if lm["deleted_at"] is not None else (
@@ -3037,19 +3308,7 @@ def _hydrate_conversation_rows(
                 "tick": tick,
             }
 
-        unread_after_id = max(int(r["last_read_message_id"] or 0), del_before)
-        unread_row = _run_query(
-            """
-            SELECT COUNT(*) AS cnt
-            FROM messages m
-            LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
-            WHERE m.conversation_id = ? AND m.id > ? AND m.sender_id != ? AND m.deleted_at IS NULL
-                  AND mh.message_id IS NULL
-            """,
-            (user_id, cid, unread_after_id, user_id),
-            fetch="one",
-        )
-        raw_unread = int(unread_row["cnt"]) if unread_row else 0
+        raw_unread = unread_by_cid.get(cid, 0)
         is_unread_marked = bool(r.get("is_unread_marked"))
         unread_count = max(raw_unread, 1) if is_unread_marked else raw_unread
 
@@ -3064,60 +3323,55 @@ def _hydrate_conversation_rows(
         if r["type"] == "dm":
             other_ids = [uid for uid in member_ids if uid != user_id]
             if other_ids:
-                ou = get_user_by_id(other_ids[0])
+                ou = users_map.get(other_ids[0])
                 if ou is not None:
-                    vis = can_see_presence(user_id, ou["id"])
+                    ou_id = int(ou["id"])
+                    vis = _can_see_presence_cached(
+                        user_id, ou_id, blocked_any, restricted_by_other, settings_map, in_target_contacts
+                    )
                     other_user = {
-                        "id": ou["id"],
+                        "id": ou_id,
                         "username": ou["username"],
                         "display_name": ou["display_name"],
-                        "display_label": nick_map.get(ou["id"]) or ou["display_name"] or f"@{ou['username']}",
-                        "nickname": nick_map.get(ou["id"]) or "",
+                        "display_label": nick_map.get(ou_id) or ou["display_name"] or f"@{ou['username']}",
+                        "nickname": nick_map.get(ou_id) or "",
                         "about": ou["about"],
                         "avatar_color": ou["avatar_color"],
                         "avatar_data": ou["avatar_data"],
-                        "online": (ou["id"] in online_set) if vis else False,
+                        "online": (ou_id in online_set) if vis else False,
                         "last_seen_at": ou["last_seen_at"] if vis else None,
-                        "is_blocked_by_me": is_blocked(user_id, ou["id"]),
-                        "is_restricted_by_me": is_restricted(user_id, ou["id"]),
-                        "is_friend": are_friends(user_id, ou["id"]),
+                        "is_blocked_by_me": ou_id in blocked_by_me,
+                        "is_restricted_by_me": ou_id in restricted_by_me,
+                        "is_friend": ou_id in friends_set,
                     }
 
         member_reads: list[dict[str, Any]] = []
         if my_settings.get("read_receipts", True) and not bool(r.get("is_request")):
-            mr_rows = _run_query(
-                """
-                SELECT cm.user_id, cm.last_read_message_id, cm.is_request AS m_req,
-                       u.username, u.display_name, u.avatar_color, u.avatar_data
-                FROM conversation_members cm
-                JOIN users u ON u.id = cm.user_id
-                WHERE cm.conversation_id = ? AND cm.user_id != ? AND cm.last_read_message_id > 0
-                """,
-                (cid, user_id),
-                fetch="all",
-            )
-            for mr in mr_rows:
+            for mr in member_reads_raw.get(cid, []):
                 muid = int(mr["user_id"])
-                if _is_blocked_between(user_id, muid):
+                if muid in blocked_any:
                     continue
-                if bool(mr.get("m_req")) or is_restricted(muid, user_id):
+                if bool(mr.get("m_req") if "m_req" in mr else mr.get("is_request")) or muid in restricted_by_other:
                     continue
-                if not get_user_settings(muid).get("read_receipts", True):
+                if not settings_map.get(muid, _DEFAULT_USER_SETTINGS).get("read_receipts", True):
+                    continue
+                mu = users_map.get(muid)
+                if mu is None:
                     continue
                 member_reads.append(
                     {
                         "user_id": muid,
                         "last_read_message_id": int(mr["last_read_message_id"]),
-                        "username": mr["username"],
-                        "display_name": nick_map.get(muid) or mr["display_name"] or mr["username"],
-                        "avatar_color": int(mr["avatar_color"] or 0),
-                        "avatar_data": mr["avatar_data"],
+                        "username": mu["username"],
+                        "display_name": nick_map.get(muid) or mu["display_name"] or mu["username"],
+                        "avatar_color": int(mu["avatar_color"] or 0),
+                        "avatar_data": mu["avatar_data"],
                     }
                 )
 
         dm_e2ee = False
         if r["type"] == "dm" and other_user is not None:
-            dm_e2ee = bool(get_active_user_key(user_id) and get_active_user_key(other_user["id"]))
+            dm_e2ee = bool(user_id in active_key_uids and other_user["id"] in active_key_uids)
 
         out.append(
             {
@@ -3149,7 +3403,7 @@ def _hydrate_conversation_rows(
                 "theme_id": str(r.get("theme_id") or "default_blue"),
                 "quick_emoji": str(r.get("quick_emoji") or "👍"),
                 "member_reads": member_reads,
-                "pinned_messages": get_pinned_messages(cid, user_id),
+                "pinned_messages": pins_by_cid.get(cid, []),
             }
         )
     return out
@@ -3269,26 +3523,115 @@ def get_conversation_messages(
         tuple(params),
         fetch="all",
     )
+    if not rows:
+        return []
     member_ids = get_conversation_member_ids(conversation_id)
     my_rr = get_user_settings(user_id)["read_receipts"]
     nick_map = {**get_contact_nickname_map(user_id), **get_conversation_member_nicknames(conversation_id)}
     blocked_ids = get_blocked_user_ids(user_id)
+
+    # Check restrict status once for DM peer instead of inside message loop
+    dm_peer_restricted = False
+    if len(member_ids) == 2:
+        other_id = next((m for m in member_ids if m != user_id), None)
+        if other_id and is_restricted(other_id, user_id):
+            dm_peer_restricted = True
+
+    msg_ids = [int(r["id"]) for r in rows]
+    msg_ph = _sql_placeholders(len(msg_ids))
+
+    # Batch receipts for my sent messages
+    sent_ids = [int(r["id"]) for r in rows if int(r["sender_id"]) == user_id]
+    receipts_by_msg: dict[int, dict[int, dict[str, Any]]] = {}
+    if sent_ids and len(member_ids) > 1:
+        s_ph = _sql_placeholders(len(sent_ids))
+        rec_rows = _run_query(
+            f"SELECT message_id, user_id, delivered_at, read_at FROM message_receipts WHERE message_id IN ({s_ph})",
+            tuple(sent_ids),
+            fetch="all",
+        )
+        for rr in rec_rows:
+            receipts_by_msg.setdefault(int(rr["message_id"]), {})[int(rr["user_id"])] = rr
+
+    # Batch reply previews
+    reply_ids = sorted({int(r["reply_to_id"]) for r in rows if r.get("reply_to_id")})
+    reply_map: dict[int, dict[str, Any]] = {}
+    if reply_ids:
+        rp_ph = _sql_placeholders(len(reply_ids))
+        rp_rows = _run_query(
+            f"""
+            SELECT m.id, m.text, m.deleted_at, COALESCE(u.display_name, u.username, 'system') AS sender
+            FROM messages m
+            LEFT JOIN users u ON u.id = m.sender_id
+            WHERE m.id IN ({rp_ph}) AND m.conversation_id = ?
+            """,
+            (*reply_ids, conversation_id),
+            fetch="all",
+        )
+        for rr in rp_rows:
+            is_rdel = rr["deleted_at"] is not None
+            reply_map[int(rr["id"])] = {
+                "id": int(rr["id"]),
+                "sender": rr["sender"],
+                "text": "This message was deleted" if is_rdel else str(rr["text"])[:100],
+                "deleted": is_rdel,
+            }
+
+    # Batch reactions for all messages in page
+    reactions_by_msg: dict[int, dict[str, Any]] = {
+        mid: {"counts": {}, "mine": None, "details": []} for mid in msg_ids
+    }
+    rx_rows = _run_query(
+        f"""
+        SELECT r.message_id, r.user_id, r.emoji, r.created_at, u.username, u.display_name,
+               u.avatar_color, u.avatar_data
+        FROM reactions r
+        LEFT JOIN users u ON u.id = r.user_id
+        WHERE r.message_id IN ({msg_ph})
+        ORDER BY r.created_at ASC
+        """,
+        tuple(msg_ids),
+        fetch="all",
+    )
+    for rx in rx_rows:
+        mid_k = int(rx["message_id"])
+        bucket = reactions_by_msg[mid_k]
+        em = rx["emoji"]
+        bucket["counts"][em] = bucket["counts"].get(em, 0) + 1
+        rx_uid = int(rx["user_id"])
+        if rx_uid == user_id:
+            bucket["mine"] = em
+        rx_uname = rx.get("username") or "user"
+        bucket["details"].append(
+            {
+                "emoji": em,
+                "user_id": rx_uid,
+                "username": rx_uname,
+                "display_name": rx.get("display_name") or rx_uname,
+                "avatar_color": int(rx.get("avatar_color") or 0),
+                "avatar_data": rx.get("avatar_data"),
+                "created_at": int(rx["created_at"]),
+            }
+        )
+
     out = []
     for r in rows:
         mid = int(r["id"])
         sid = int(r["sender_id"])
         tick = None
         if sid == user_id:
-            allow_read = bool(my_rr)
-            if len(member_ids) == 2:
-                other_id = next((m for m in member_ids if m != user_id), None)
-                if other_id and is_restricted(other_id, user_id):
-                    allow_read = False
-            tick = get_message_tick_status(mid, user_id, member_ids, allow_read_ticks=allow_read)
+            allow_read = bool(my_rr) and not dm_peer_restricted
+            tick = _compute_tick_from_rec_map(
+                receipts_by_msg.get(mid, {}),
+                user_id,
+                member_ids,
+                allow_read_ticks=allow_read,
+            )
         is_del = r["deleted_at"] is not None
         uname = r["sender_username"] or "system"
         dname = r["sender_display_name"] or uname
         is_e2ee_row = bool(r.get("e2ee"))
+        rid = int(r["reply_to_id"]) if r.get("reply_to_id") else None
         out.append(
             {
                 "id": mid,
@@ -3317,8 +3660,8 @@ def get_conversation_messages(
                 "pinned_by": r.get("pinned_by"),
                 "blocked_sender": sid in blocked_ids,
                 "reply_to_id": r["reply_to_id"],
-                "reply_preview": get_reply_preview(r["reply_to_id"], conversation_id) if r["reply_to_id"] else None,
-                "reactions": get_message_reactions(mid, viewer_id=user_id),
+                "reply_preview": reply_map.get(rid) if rid else None,
+                "reactions": reactions_by_msg[mid],
                 "ts": int(r["ts"]),
                 "created_at": int(r["ts"]),
                 "edited_at": r["edited_at"],
@@ -3407,28 +3750,31 @@ def update_conversation_theme(
 
 
 def search_discoverable_users(query: str, exclude_user_id: int, limit: int = 20) -> list[dict[str, Any]]:
-    """Search active, discoverable users (min 2 chars, prefix match, exact username first, excludes blockers)."""
-    q = query.strip()
+    """Search active, discoverable users (min 2 chars, substring + @handle support, exact/prefix first, excludes blockers)."""
+    q = query.strip().lstrip("@")
     if len(q) < 2:
         return []
     prefix = f"{q}%"
+    contains = f"%{q}%"
     exact = q.lower()
     rows = _run_query(
         """
         SELECT u.id, u.username, u.display_name, u.avatar_color, u.avatar_data,
-               (CASE WHEN ct.contact_user_id IS NOT NULL THEN 1 ELSE 0 END) AS is_contact
+               (CASE WHEN ct.contact_user_id IS NOT NULL THEN 1 ELSE 0 END) AS is_contact,
+               COALESCE(rel.status, 'none') AS relationship_status
         FROM users u
         LEFT JOIN user_settings s ON s.user_id = u.id
         LEFT JOIN contacts ct ON ct.owner_id = ? AND ct.contact_user_id = u.id
+        LEFT JOIN relationships rel ON rel.user_id = ? AND rel.target_user_id = u.id
         WHERE u.is_active = 1
               AND u.id != ?
               AND COALESCE(s.discoverable, 1) = 1
               AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.blocker_id = u.id AND b.blocked_id = ?)
               AND (LOWER(u.username) LIKE LOWER(?) OR LOWER(u.display_name) LIKE LOWER(?))
-        ORDER BY (CASE WHEN u.username_lower = ? THEN 0 ELSE 1 END), u.username_lower ASC
+        ORDER BY (CASE WHEN u.username_lower = ? THEN 0 WHEN LOWER(u.username) LIKE LOWER(?) THEN 1 ELSE 2 END), u.username_lower ASC
         LIMIT ?
         """,
-        (exclude_user_id, exclude_user_id, exclude_user_id, prefix, prefix, exact, limit),
+        (exclude_user_id, exclude_user_id, exclude_user_id, exclude_user_id, contains, contains, exact, prefix, limit),
         fetch="all",
     )
     for r in rows:
@@ -3605,6 +3951,11 @@ def _profile_card(row: dict[str, Any], viewer_id: int) -> dict[str, Any]:
     uid = int(row["id"])
     nick_map = get_contact_nickname_map(viewer_id)
     is_ct = _is_in_contacts(viewer_id, uid)
+    rel_row = _run_query(
+        "SELECT status FROM relationships WHERE user_id = ? AND target_user_id = ?",
+        (viewer_id, uid),
+        fetch="one",
+    )
     return {
         "id": uid,
         "username": row["username"],
@@ -3615,6 +3966,7 @@ def _profile_card(row: dict[str, Any], viewer_id: int) -> dict[str, Any]:
         "avatar_data": row["avatar_data"],
         "is_contact": is_ct,
         "is_blocked": is_blocked(viewer_id, uid),
+        "relationship_status": str(rel_row["status"]) if rel_row else "none",
     }
 
 
@@ -4747,13 +5099,71 @@ def get_relationships(user_id: int, online_user_ids: set[int] | None = None) -> 
         (user_id,),
         fetch="all",
     )
+    blocked = list_blocks(user_id)
+    res_rows = _run_query(
+        "SELECT target_user_id, created_at FROM restricted_users WHERE owner_id = ? ORDER BY created_at DESC",
+        (user_id,),
+        fetch="all",
+    )
+
+    rel_uids = {int(r["target_user_id"]) for r in rows}
+    res_uids = {int(r["target_user_id"]) for r in res_rows}
+    all_uids = sorted(rel_uids | res_uids | {user_id})
+
+    users_map = _batch_users_map(all_uids)
+    settings_map = _batch_settings_map(all_uids)
+    online_set = online_user_ids or set()
+
+    blk_rows = _run_query(
+        "SELECT blocker_id, blocked_id FROM blocks WHERE blocker_id = ? OR blocked_id = ?",
+        (user_id, user_id),
+        fetch="all",
+    )
+    blocked_any = {
+        int(b["blocked_id"]) if int(b["blocker_id"]) == user_id else int(b["blocker_id"])
+        for b in blk_rows
+    }
+    rest_rows = _run_query(
+        "SELECT owner_id FROM restricted_users WHERE target_user_id = ?",
+        (user_id,),
+        fetch="all",
+    )
+    restricted_by_target = {int(rr["owner_id"]) for rr in rest_rows}
+    ct_rows = _run_query(
+        "SELECT owner_id FROM contacts WHERE contact_user_id = ?",
+        (user_id,),
+        fetch="all",
+    )
+    in_target_contacts = {int(cr["owner_id"]) for cr in ct_rows}
+
+    def _build_card(tid: int, extra: dict[str, Any], check_online: bool) -> dict[str, Any] | None:
+        u = users_map.get(tid)
+        if u is None or not u["is_active"]:
+            return None
+        onl = False
+        if check_online and online_user_ids is not None:
+            if _can_see_presence_cached(
+                user_id, tid, blocked_any, restricted_by_target, settings_map, in_target_contacts
+            ):
+                onl = tid in online_set
+        card = {
+            "user_id": int(u["id"]),
+            "username": u["username"],
+            "display_name": u["display_name"],
+            "avatar_color": int(u["avatar_color"]),
+            "avatar_data": u["avatar_data"],
+            "online": onl,
+        }
+        card.update(extra)
+        return card
+
     friends: list[dict[str, Any]] = []
     pending_sent: list[dict[str, Any]] = []
     pending_received: list[dict[str, Any]] = []
     for r in rows:
         tid = int(r["target_user_id"])
         st = r["status"]
-        card = _user_rel_card(tid, {"status": st, "created_at": int(r["created_at"])}, online_user_ids, user_id)
+        card = _build_card(tid, {"status": st, "created_at": int(r["created_at"])}, True)
         if card is None:
             continue
         if st == "friend":
@@ -4763,15 +5173,9 @@ def get_relationships(user_id: int, online_user_ids: set[int] | None = None) -> 
         elif st == "pending_received":
             pending_received.append(card)
 
-    blocked = list_blocks(user_id)
-    res_rows = _run_query(
-        "SELECT target_user_id, created_at FROM restricted_users WHERE owner_id = ? ORDER BY created_at DESC",
-        (user_id,),
-        fetch="all",
-    )
     restricted = []
     for r in res_rows:
-        card = _user_rel_card(int(r["target_user_id"]), {"status": "restricted", "created_at": int(r["created_at"])})
+        card = _build_card(int(r["target_user_id"]), {"status": "restricted", "created_at": int(r["created_at"])}, False)
         if card is not None:
             restricted.append(card)
 
