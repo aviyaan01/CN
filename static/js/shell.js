@@ -1,5 +1,6 @@
 import { createAttachmentsController, crc32Bytes } from "/static/js/attachments.js";
 import { createE2eeController } from "/static/js/e2ee.js";
+import { createGroupsOrgController } from "/static/js/groups_org.js";
 import { localdb } from "/static/js/localdb.js";
 import { apiUrl, initTheme, toast, toggleTheme, wsUrl } from "/static/js/ui.js";
 
@@ -97,6 +98,7 @@ let scanStream = null;
 let scanRaf = null;
 let attachments = null;
 let e2ee = null;
+let groupsOrg = null;
 let pendingBackupUnlock = null;
 let verifyScanCallback = null;
 let pendingInviteCode = sessionStorage.getItem("netchat_pending_invite") || "";
@@ -624,10 +626,16 @@ function buildConversationRow(c) {
     mt.textContent = "🔇";
     botRow.appendChild(mt);
   }
-  if (c.unread_count > 0) {
+  if (c.unread_count > 0 || c.is_unread_marked) {
     const badge = document.createElement("span");
     badge.className = "badge badge-primary";
-    badge.textContent = String(c.unread_count);
+    const wasMentioned = Boolean(
+      currentUser &&
+      c.last_message &&
+      Array.isArray(c.last_message.mentions) &&
+      c.last_message.mentions.some((mm) => Number(mm.user_id) === Number(currentUser.id))
+    );
+    badge.textContent = c.unread_count > 0 ? (wasMentioned ? `@ ${c.unread_count}` : String(c.unread_count)) : "•";
     botRow.appendChild(badge);
   }
 
@@ -765,116 +773,10 @@ function renderCallsView() {
 function renderPeopleView() {
   const wrap = document.getElementById("people-sub-view");
   if (!wrap) return;
-  wrap.replaceChildren();
-  const q = listQuery.trim().toLowerCase();
-
-  // Friend & Message Requests placeholders
-  const reqCard = document.createElement("div");
-  reqCard.className = "sub-card";
-  const reqH = document.createElement("strong");
-  reqH.textContent = "Requests";
-  const frRow = document.createElement("div");
-  frRow.className = "session-row";
-  frRow.innerHTML = "";
-  const frLbl = document.createElement("span");
-  frLbl.textContent = "Friend requests";
-  const frBadge = document.createElement("span");
-  frBadge.className = "badge";
-  frBadge.textContent = "0";
-  frRow.append(frLbl, frBadge);
-  const mrRow = document.createElement("div");
-  mrRow.className = "session-row";
-  const mrLbl = document.createElement("span");
-  mrLbl.textContent = "Message Requests folder";
-  const mrBadge = document.createElement("span");
-  mrBadge.className = "badge";
-  mrBadge.textContent = "0";
-  mrRow.append(mrLbl, mrBadge);
-  reqCard.append(reqH, frRow, mrRow);
-  wrap.appendChild(reqCard);
-
-  // Communities & Channels / Groups container
-  const commCard = document.createElement("div");
-  commCard.className = "sub-card";
-  const commHead = document.createElement("div");
-  commHead.style.cssText = "display:flex;justify-content:space-between;align-items:center;";
-  const commTitle = document.createElement("strong");
-  commTitle.textContent = "Communities & Groups";
-  const newGrpBtn = document.createElement("button");
-  newGrpBtn.type = "button";
-  newGrpBtn.className = "btn-mini";
-  newGrpBtn.textContent = "+ Group";
-  newGrpBtn.onclick = () => openCreateGroupWizard();
-  commHead.append(commTitle, newGrpBtn);
-  commCard.appendChild(commHead);
-
-  const groups = conversations.filter((c) => c.type === "group" && (!q || convDisplayName(c).toLowerCase().includes(q)));
-  if (!groups.length) {
-    const ge = document.createElement("span");
-    ge.className = "muted";
-    ge.style.fontSize = "12px";
-    ge.textContent = "No groups or communities yet.";
-    commCard.appendChild(ge);
-  } else {
-    for (const g of groups) {
-      commCard.appendChild(buildConversationRow(g));
-    }
+  if (groupsOrg) {
+    groupsOrg.renderPeopleView(wrap, listQuery);
+    return;
   }
-  wrap.appendChild(commCard);
-
-  // Active Contacts
-  const ctCard = document.createElement("div");
-  ctCard.className = "sub-card";
-  const ctTitle = document.createElement("strong");
-  ctTitle.textContent = `Active Contacts (${contactsList.length})`;
-  ctCard.appendChild(ctTitle);
-  const filtered = contactsList.filter((ct) => !q || `${ct.display_label} ${ct.username}`.toLowerCase().includes(q));
-  if (!filtered.length) {
-    const ce = document.createElement("span");
-    ce.className = "muted";
-    ce.style.fontSize = "12px";
-    ce.textContent = q ? "No contacts match your search." : "No contacts yet. Use ✎ to add someone.";
-    ctCard.appendChild(ce);
-  } else {
-    for (const ct of filtered) {
-      const row = document.createElement("div");
-      row.className = "chat-list-row";
-      const av = document.createElement("span");
-      av.className = "avatar-circle";
-      applyAvatarEl(av, ct);
-      const info = document.createElement("div");
-      info.style.cssText = "flex:1;min-width:0;";
-      const nm = document.createElement("strong");
-      nm.textContent = ct.display_label;
-      const sub = document.createElement("div");
-      sub.className = "muted";
-      sub.style.fontSize = "12px";
-      sub.textContent = `@${ct.username}`;
-      info.append(nm, sub);
-      info.onclick = async () => {
-        const r = await apiFetch("/api/conversations/dm", { method: "POST", body: JSON.stringify({ user_id: ct.user_id }) });
-        if (r.ok) {
-          const dm = await r.json();
-          await refreshConversations();
-          openConversation(dm.id);
-        } else {
-          const err = await r.json().catch(() => ({}));
-          toast(err.detail || "Cannot start chat", "error");
-        }
-      };
-      const rmBtn = document.createElement("button");
-      rmBtn.type = "button"; rmBtn.className = "btn btn-ghost"; rmBtn.textContent = "Remove";
-      rmBtn.onclick = async (e) => {
-        e.stopPropagation();
-        await apiFetch(`/api/contacts/${ct.user_id}`, { method: "DELETE" });
-        toast("Contact removed", "info");
-        refreshContacts();
-      };
-      row.append(av, info, rmBtn);
-      ctCard.appendChild(row);
-    }
-  }
-  wrap.appendChild(ctCard);
 }
 
 function renderStoriesView() {
@@ -1072,8 +974,9 @@ function updateConvHeader() {
   const compWrap = document.getElementById("conv-composer-wrap");
   if (blkBanner && compWrap) {
     blkBanner.hidden = !blocked;
-    compWrap.hidden = blocked;
+    compWrap.hidden = blocked || Boolean(c.is_request);
   }
+  groupsOrg?.renderRequestBanner(c);
   const inp = document.getElementById("conv-input");
   const sbtn = document.getElementById("conv-send-btn");
   const qbtn = document.getElementById("conv-quick-emoji-btn");
@@ -1347,7 +1250,8 @@ function renderMessages(convId, preserveScroll = false) {
         attachments?.renderAttachmentBubble(row, m, convId);
       } else {
         const body = document.createElement("div");
-        body.textContent = m.text;
+        if (groupsOrg) groupsOrg.renderTextWithMentions(body, m.text, m.mentions, currentUser);
+        else body.textContent = m.text;
         row.appendChild(body);
       }
     }
@@ -1596,12 +1500,22 @@ function renderInfoDrawer() {
   nickBtn.type = "button";
   nickBtn.className = "btn btn-ghost";
   nickBtn.style.cssText = "justify-content:flex-start;padding:6px 8px;font-size:13px;";
-  nickBtn.textContent = c.type === "dm" ? "✏️ Edit nickname & contact info" : "✏️ Group members & settings";
+  nickBtn.textContent = "✏️ Edit nicknames";
   nickBtn.onclick = () => {
-    if (c.type === "dm") openContactInfoModal(c);
+    if (groupsOrg) groupsOrg.openNicknamesModal(c);
+    else if (c.type === "dm") openContactInfoModal(c);
     else openGroupInfoModal(c.id);
   };
   customSec.appendChild(nickBtn);
+  if (c.type === "group") {
+    const grpSettingsBtn = document.createElement("button");
+    grpSettingsBtn.type = "button";
+    grpSettingsBtn.className = "btn btn-ghost";
+    grpSettingsBtn.style.cssText = "justify-content:flex-start;padding:6px 8px;font-size:13px;";
+    grpSettingsBtn.textContent = "👥 Group members & settings";
+    grpSettingsBtn.onclick = () => openGroupInfoModal(c.id);
+    customSec.appendChild(grpSettingsBtn);
+  }
   body.appendChild(customSec);
 
   // 4. Media, Files & Links Gallery
@@ -1666,7 +1580,49 @@ function renderInfoDrawer() {
       renderInfoDrawer();
     };
     privSec.appendChild(blockBtn);
+
+    const restrictBtn = document.createElement("button");
+    restrictBtn.type = "button";
+    restrictBtn.className = "btn btn-ghost";
+    restrictBtn.style.cssText = "justify-content:flex-start;padding:6px 8px;font-size:13px;";
+    const restricted = Boolean(c.other_user.is_restricted_by_me);
+    restrictBtn.textContent = restricted ? "🟢 Unrestrict user" : "🔕 Restrict user";
+    restrictBtn.onclick = async () => {
+      if (groupsOrg) {
+        await groupsOrg.setRelationship(c.other_user.id, restricted ? "unrestrict" : "restrict");
+        toast(restricted ? "User unrestricted" : "User restricted", "info");
+        updateConvHeader();
+        renderInfoDrawer();
+      }
+    };
+    privSec.appendChild(restrictBtn);
   }
+
+  const reportBtn = document.createElement("button");
+  reportBtn.type = "button";
+  reportBtn.className = "btn btn-ghost";
+  reportBtn.style.cssText = "justify-content:flex-start;padding:6px 8px;font-size:13px;color:var(--danger);";
+  reportBtn.textContent = "🚩 Report";
+  reportBtn.onclick = () => {
+    groupsOrg?.openReportModal({
+      targetUserId: c.type === "dm" && c.other_user ? c.other_user.id : null,
+      conversationId: c.id,
+      label: convDisplayName(c),
+    });
+  };
+  privSec.appendChild(reportBtn);
+
+  const delThreadBtn = document.createElement("button");
+  delThreadBtn.type = "button";
+  delThreadBtn.className = "btn btn-ghost";
+  delThreadBtn.style.cssText = "justify-content:flex-start;padding:6px 8px;font-size:13px;color:var(--danger);";
+  delThreadBtn.textContent = "🗑️ Delete thread (for you)";
+  delThreadBtn.onclick = () => {
+    if (confirm("Delete this conversation history for yourself? Other participants will still keep it.")) {
+      groupsOrg?.deleteThreadForMe(c.id);
+    }
+  };
+  privSec.appendChild(delThreadBtn);
   body.appendChild(privSec);
 }
 
@@ -1735,12 +1691,16 @@ async function openConversation(convId) {
   }
   renderMessages(convId);
 
+  let convObj = conversations.find((x) => x.id === convId);
+  if (!convObj && groupsOrg) {
+    convObj = groupsOrg.getMessageRequests().find((x) => x.id === convId);
+  }
   const msgs = convMessages.get(convId) || [];
   let lastId = 0;
   for (let i = msgs.length - 1; i >= 0; i--) {
     if (msgs[i].id) { lastId = Number(msgs[i].id); break; }
   }
-  if (lastId > 0) {
+  if (lastId > 0 && !(convObj && convObj.is_request)) {
     markConversationRead(convId, lastId);
   }
   input.focus();
@@ -2164,6 +2124,7 @@ async function sendOptimisticMessage(convId, text, existingCmid = null, extraOpt
   }
 
   const nowTs = Math.floor(Date.now() / 1000);
+  const mentions = (!envelope && groupsOrg) ? groupsOrg.extractMentionsForSend(convId, text) : [];
   const msgObj = {
     id: null,
     conversation_id: convId,
@@ -2176,6 +2137,7 @@ async function sendOptimisticMessage(convId, text, existingCmid = null, extraOpt
     envelope,
     text,
     content: text,
+    mentions,
     reply_to_id: replyId,
     reply_preview: replyPrev,
     forwarded: Boolean(fwdFromId),
@@ -2197,6 +2159,7 @@ async function sendOptimisticMessage(convId, text, existingCmid = null, extraOpt
     convId,
     text,
     envelope,
+    mentions,
     reply_to: replyId,
     forwarded_from_id: fwdFromId,
     created_at: Date.now(),
@@ -2229,6 +2192,7 @@ async function sendOptimisticMessage(convId, text, existingCmid = null, extraOpt
         client_msg_id: cmid,
         type_kind: "text",
         content: text,
+        mentions,
         attachments: [],
         reply_to_id: replyId,
         forwarded_from_id: fwdFromId,
@@ -2261,6 +2225,7 @@ function flushOutbox() {
         client_msg_id: cmid,
         type_kind: "text",
         content: entry.text,
+        mentions: entry.mentions || [],
         attachments: [],
         reply_to_id: entry.reply_to || null,
         forwarded_from_id: entry.forwarded_from_id || null,
@@ -2358,17 +2323,25 @@ function connectChatWs() {
       }
       if (activeConvId === cid) {
         renderMessages(cid);
-        if (currentUser && finalMsg.sender_id !== currentUser.id && finalMsg.id) {
+        if (currentUser && finalMsg.sender_id !== currentUser.id && finalMsg.id && !(conv && conv.is_request)) {
           markConversationRead(cid, finalMsg.id);
         }
       } else if (currentUser && finalMsg.sender_id !== currentUser.id) {
-        playNotifySound();
-        maybeDesktopNotify(
-          finalMsg.e2ee ? "NetChat" : (finalMsg.sender_display_name || finalMsg.sender_username),
-          finalMsg.e2ee ? "New message" : finalMsg.text
+        const isMuted = Boolean(conv && conv.muted_until !== null && conv.muted_until !== undefined && (conv.muted_until === 0 || conv.muted_until > Date.now() / 1000));
+        const isMentioned = Boolean(
+          Array.isArray(finalMsg.mentions) &&
+          finalMsg.mentions.some((mm) => Number(mm.user_id) === Number(currentUser.id))
         );
+        if (!isMuted || isMentioned) {
+          playNotifySound();
+          maybeDesktopNotify(
+            finalMsg.e2ee ? "NetChat" : (finalMsg.sender_display_label || finalMsg.sender_display_name || finalMsg.sender_username),
+            isMentioned && !finalMsg.e2ee ? `Mentioned you: ${finalMsg.text}` : (finalMsg.e2ee ? "New message" : finalMsg.text)
+          );
+        }
       }
       refreshConversations();
+      groupsOrg?.refreshMessageRequests();
       return;
     }
     if (msg.type === "receipt" || msg.type === "message:delivered" || msg.type === "message:read") {
@@ -2506,14 +2479,24 @@ function connectChatWs() {
       if (activeConvId === msg.conversation_id) renderPinnedBar();
       return;
     }
-    if (msg.type === "contact_updated" || msg.type === "block_updated") {
+    if (msg.type === "contact_updated" || msg.type === "block_updated" || msg.type === "relationship:updated") {
       refreshContacts();
+      groupsOrg?.refreshRelationships().then(() => {
+        if (activeRail === "people") renderPeopleView();
+      });
+      groupsOrg?.refreshMessageRequests();
       refreshConversations();
       if (infoDrawerOpen) renderInfoDrawer();
       return;
     }
-    if (msg.type === "conversation_updated" || msg.type === "member_added") {
-      if (msg.type === "conversation_updated" && msg.conversation_id) {
+    if (
+      msg.type === "conversation_updated" ||
+      msg.type === "conversation:updated" ||
+      msg.type === "conversation:member_updated" ||
+      msg.type === "member_added"
+    ) {
+      groupsOrg?.invalidateMemberCache(msg.conversation_id || null);
+      if ((msg.type === "conversation_updated" || msg.type === "conversation:updated") && msg.conversation_id) {
         const target = conversations.find((x) => x.id === msg.conversation_id);
         if (target) {
           if (msg.theme_id) target.theme_id = msg.theme_id;
@@ -2525,6 +2508,7 @@ function connectChatWs() {
         }
       }
       refreshConversations();
+      groupsOrg?.refreshMessageRequests();
       return;
     }
     if (msg.type === "member_removed") {
@@ -2753,6 +2737,8 @@ async function enterAppShell(loginPassword = null) {
   });
   refreshConversations();
   refreshContacts();
+  groupsOrg?.refreshRelationships();
+  groupsOrg?.refreshMessageRequests();
   connectChatWs();
   if (pendingInviteCode) {
     const code = pendingInviteCode;
@@ -3312,7 +3298,7 @@ function initShellHandlers() {
     renderChatList();
   });
 
-  // Context menu actions
+  // Context menu actions (Step 4: pin, mute durations, archive, mark unread, delete thread)
   document.getElementById("chat-ctx-menu").addEventListener("click", async (e) => {
     const btn = e.target.closest("[data-ctx]");
     if (!btn || !ctxTargetConv) return;
@@ -3320,18 +3306,27 @@ function initShellHandlers() {
     document.getElementById("chat-ctx-menu").hidden = true;
     const act = btn.dataset.ctx;
     if (act === "pin") {
-      await apiFetch(`/api/conversations/${conv.id}/me`, { method: "PATCH", body: JSON.stringify({ pinned: !conv.pinned }) });
+      await groupsOrg.patchConvPreferences(conv.id, { is_pinned: !conv.pinned });
     } else if (act === "archive") {
-      await apiFetch(`/api/conversations/${conv.id}/me`, { method: "PATCH", body: JSON.stringify({ archived: !conv.archived }) });
+      await groupsOrg.patchConvPreferences(conv.id, { is_archived: !conv.archived });
+    } else if (act === "mute15m") {
+      await groupsOrg.patchConvPreferences(conv.id, { muted_until: "15m" });
+    } else if (act === "mute1h") {
+      await groupsOrg.patchConvPreferences(conv.id, { muted_until: "1h" });
     } else if (act === "mute8h") {
-      await apiFetch(`/api/conversations/${conv.id}/me`, { method: "PATCH", body: JSON.stringify({ muted_until: Math.floor(Date.now() / 1000) + 8 * 3600 }) });
-    } else if (act === "mute1w") {
-      await apiFetch(`/api/conversations/${conv.id}/me`, { method: "PATCH", body: JSON.stringify({ muted_until: Math.floor(Date.now() / 1000) + 7 * 86400 }) });
+      await groupsOrg.patchConvPreferences(conv.id, { muted_until: "8h" });
+    } else if (act === "mute24h") {
+      await groupsOrg.patchConvPreferences(conv.id, { muted_until: "24h" });
     } else if (act === "muteForever") {
-      const val = conv.muted_until === 0 ? null : 0;
-      await apiFetch(`/api/conversations/${conv.id}/me`, { method: "PATCH", body: JSON.stringify({ muted_until: val }) });
-    } else if (act === "read" && conv.last_message) {
-      await markConversationRead(conv.id, conv.last_message.id);
+      const val = conv.muted_until === 0 ? null : "always";
+      await groupsOrg.patchConvPreferences(conv.id, { muted_until: val });
+    } else if (act === "unread") {
+      await groupsOrg.patchConvPreferences(conv.id, { is_unread_marked: true });
+    } else if (act === "read") {
+      if (conv.last_message) await markConversationRead(conv.id, conv.last_message.id);
+      await groupsOrg.patchConvPreferences(conv.id, { is_unread_marked: false });
+    } else if (act === "deleteThread") {
+      await groupsOrg.deleteThreadForMe(conv.id);
     }
     refreshConversations();
   });
@@ -3383,11 +3378,12 @@ function initShellHandlers() {
       const addB = document.createElement("button");
       addB.type = "button";
       addB.className = "btn";
-      addB.textContent = u.is_contact ? "Added" : "Add";
+      addB.textContent = u.is_contact ? "Added" : "Add Friend";
       addB.disabled = Boolean(u.is_contact);
       addB.onclick = async () => {
-        const r = await apiFetch("/api/contacts", { method: "POST", body: JSON.stringify({ user_id: u.id }) });
-        if (r.ok) { addB.textContent = "Added"; addB.disabled = true; toast("Contact added", "success"); refreshContacts(); }
+        const res = await groupsOrg.setRelationship(u.id, "friend_request");
+        await apiFetch("/api/contacts", { method: "POST", body: JSON.stringify({ user_id: u.id }) });
+        if (res) { addB.textContent = res.status === "friend" ? "Friends" : "Sent"; addB.disabled = true; toast("Friend request sent", "success"); refreshContacts(); }
       };
 
       const msgB = document.createElement("button");
@@ -3395,9 +3391,9 @@ function initShellHandlers() {
       msgB.className = "btn btn-primary";
       msgB.textContent = "Message";
       msgB.onclick = async () => {
-        const r = await apiFetch("/api/conversations/dm", {
+        const r = await apiFetch("/v1/conversations", {
           method: "POST",
-          body: JSON.stringify({ user_id: u.id }),
+          body: JSON.stringify({ type: "direct", user_id: u.id }),
         });
         if (r.ok) {
           const dm = await r.json();
@@ -3575,12 +3571,13 @@ function initShellHandlers() {
     };
   }
 
-  // Composer: auto-grow, Enter to send, Shift+Enter newline, drafts, typing, emoji
+  // Composer: auto-grow, Enter to send, Shift+Enter newline, drafts, typing, emoji, @mentions
   const convInput = document.getElementById("conv-input");
   convInput.oninput = () => {
     autoResizeTextarea(convInput);
     syncComposerActionButtons();
     if (activeConvId !== null) {
+      groupsOrg?.handleMentionInput(convInput, activeConvId);
       try { localStorage.setItem(DRAFT_PREFIX + activeConvId, convInput.value); } catch {}
       const now = Date.now();
       if (convInput.value.trim().length > 0) {
@@ -3596,6 +3593,7 @@ function initShellHandlers() {
     }
   };
   convInput.onkeydown = (e) => {
+    if (groupsOrg?.handleMentionKeydown(e, convInput)) return;
     if (e.key === "Escape") {
       cancelEditMode();
       clearReplyTarget();
@@ -3700,6 +3698,29 @@ function initShellHandlers() {
   if (fwdClose) fwdClose.onclick = () => { document.getElementById("forward-modal").hidden = true; };
   const rdetClose = document.getElementById("rdet-close");
   if (rdetClose) rdetClose.onclick = () => { document.getElementById("reaction-details-modal").hidden = true; };
+  const nickClose = document.getElementById("nick-close");
+  if (nickClose) nickClose.onclick = () => { document.getElementById("nicknames-modal").hidden = true; };
+  const srepClose = document.getElementById("srep-close");
+  if (srepClose) srepClose.onclick = () => { document.getElementById("safety-report-modal").hidden = true; };
+
+  groupsOrg = createGroupsOrgController({
+    apiFetch,
+    toast,
+    applyAvatarEl,
+    convDisplayName,
+    getConversations: () => conversations,
+    getContacts: () => contactsList,
+    getCurrentUser: () => currentUser,
+    getActiveConvId: () => activeConvId,
+    refreshConversations,
+    refreshContacts,
+    openConversation,
+    showDetailPane,
+    renderChatList,
+    updateConvHeader,
+    resizeAvatarFile,
+    openCreateGroupWizard,
+  });
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
@@ -3742,7 +3763,14 @@ function initShellHandlers() {
     else if (act === "edit") startEditMode(msg);
     else if (act === "delete") openDeleteModal(msg);
     else if (act === "report") {
-      if (ws && ws.readyState === WebSocket.OPEN) {
+      if (groupsOrg) {
+        groupsOrg.openReportModal({
+          targetUserId: msg.sender_id,
+          conversationId: msg.conversation_id,
+          messageId: msg.id,
+          label: `message from ${msg.sender_display_label || msg.sender_display_name || msg.sender_username}`,
+        });
+      } else if (ws && ws.readyState === WebSocket.OPEN) {
         const payload = { type: "cmd", name: "report", target: String(msg.id), text: "reported" };
         if (msg.e2ee && msg.text && !msg._decryptFailed) {
           payload.evidence = String(msg.text).slice(0, 2000);
@@ -4149,7 +4177,7 @@ async function openGroupInfoModal(groupId) {
   body.replaceChildren();
   modal.hidden = false;
 
-  const r = await apiFetch(`/api/groups/${groupId}`);
+  const r = await apiFetch(`/v1/conversations/${groupId}`);
   if (!r.ok) { toast("Could not load group info", "error"); modal.hidden = true; return; }
   const g = await r.json();
   const isAdmin = g.my_role === "admin";
@@ -4162,22 +4190,61 @@ async function openGroupInfoModal(groupId) {
   body.appendChild(av);
 
   if (canEdit) {
+    let pendingGroupAvatarUrl = undefined;
+    const avRow = document.createElement("div");
+    avRow.style.cssText = "display:flex;gap:8px;justify-content:center;align-items:center;flex-wrap:wrap;";
+    const upLbl = document.createElement("label");
+    upLbl.className = "btn";
+    upLbl.style.cursor = "pointer";
+    upLbl.textContent = "Change Photo";
+    const upInp = document.createElement("input");
+    upInp.type = "file";
+    upInp.accept = "image/*";
+    upInp.hidden = true;
+    upInp.onchange = async (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (!f) return;
+      pendingGroupAvatarUrl = await resizeAvatarFile(f);
+      applyAvatarEl(av, { ...g, avatar_data: pendingGroupAvatarUrl });
+    };
+    upLbl.appendChild(upInp);
+    const clrAvBtn = document.createElement("button");
+    clrAvBtn.type = "button";
+    clrAvBtn.className = "btn btn-ghost";
+    clrAvBtn.textContent = "Remove Photo";
+    clrAvBtn.onclick = () => {
+      pendingGroupAvatarUrl = "";
+      applyAvatarEl(av, { ...g, avatar_data: null });
+    };
+    avRow.append(upLbl, clrAvBtn);
+    body.appendChild(avRow);
+
     const nameInp = document.createElement("input");
-    nameInp.type = "text"; nameInp.maxLength = 40; nameInp.value = g.name;
+    nameInp.type = "text"; nameInp.maxLength = 40; nameInp.value = g.title || g.name;
     const descInp = document.createElement("input");
     descInp.type = "text"; descInp.maxLength = 200; descInp.value = g.description || ""; descInp.placeholder = "Description";
     const saveBtn = document.createElement("button");
     saveBtn.type = "button"; saveBtn.className = "btn btn-primary"; saveBtn.textContent = "Save Info";
     saveBtn.onclick = async () => {
-      const pr = await apiFetch(`/api/groups/${groupId}`, {
+      const patchBody = { title: nameInp.value.trim(), description: descInp.value.trim() };
+      if (pendingGroupAvatarUrl !== undefined) patchBody.avatar_url = pendingGroupAvatarUrl;
+      const pr = await apiFetch(`/v1/conversations/${groupId}`, {
         method: "PATCH",
-        body: JSON.stringify({ name: nameInp.value.trim(), description: descInp.value.trim() }),
+        body: JSON.stringify(patchBody),
       });
-      if (pr.ok) { toast("Group updated", "success"); openGroupInfoModal(groupId); refreshConversations(); }
+      if (pr.ok) {
+        groupsOrg?.invalidateMemberCache(groupId);
+        toast("Group updated", "success");
+        openGroupInfoModal(groupId);
+        refreshConversations();
+      } else {
+        const err = await pr.json().catch(() => ({}));
+        toast(err.detail || "Could not update group", "error");
+      }
     };
     body.append(nameInp, descInp, saveBtn);
   } else {
-    const t = document.createElement("h3"); t.style.textAlign = "center"; t.textContent = g.name;
+    const t = document.createElement("h3"); t.style.textAlign = "center"; t.textContent = g.title || g.name;
     const d = document.createElement("p"); d.className = "muted"; d.style.textAlign = "center"; d.textContent = g.description || "";
     body.append(t, d);
   }
@@ -4186,7 +4253,7 @@ async function openGroupInfoModal(groupId) {
     const annLbl = document.createElement("label"); annLbl.className = "checkbox-row";
     const annChk = document.createElement("input"); annChk.type = "checkbox"; annChk.checked = Boolean(g.announce_only);
     annChk.onchange = async () => {
-      await apiFetch(`/api/groups/${groupId}`, { method: "PATCH", body: JSON.stringify({ announce_only: annChk.checked }) });
+      await apiFetch(`/v1/conversations/${groupId}`, { method: "PATCH", body: JSON.stringify({ announce_only: annChk.checked }) });
       refreshConversations();
     };
     annLbl.append(annChk, document.createTextNode("Only admins can send messages"));
@@ -4194,7 +4261,7 @@ async function openGroupInfoModal(groupId) {
     const edLbl = document.createElement("label"); edLbl.className = "checkbox-row";
     const edChk = document.createElement("input"); edChk.type = "checkbox"; edChk.checked = Boolean(g.admins_edit_only);
     edChk.onchange = async () => {
-      await apiFetch(`/api/groups/${groupId}`, { method: "PATCH", body: JSON.stringify({ admins_edit_only: edChk.checked }) });
+      await apiFetch(`/v1/conversations/${groupId}`, { method: "PATCH", body: JSON.stringify({ admins_edit_only: edChk.checked }) });
     };
     edLbl.append(edChk, document.createTextNode("Only admins can edit group info"));
     body.append(annLbl, edLbl);
@@ -4216,8 +4283,8 @@ async function openGroupInfoModal(groupId) {
   invRow.append(invInp, invCopy, invQr);
   body.appendChild(invRow);
 
-  // Add members (for admins)
-  if (isAdmin && contactsList.length > 0) {
+  // Add members (for admins or allowed members)
+  if (canEdit && contactsList.length > 0) {
     const existingIds = new Set(g.members.map((m) => m.user_id));
     const addable = contactsList.filter((ct) => !existingIds.has(ct.user_id));
     if (addable.length > 0) {
@@ -4231,20 +4298,26 @@ async function openGroupInfoModal(groupId) {
       }
       const addB = document.createElement("button"); addB.type = "button"; addB.className = "btn btn-primary"; addB.textContent = "Add";
       addB.onclick = async () => {
-        const ar = await apiFetch(`/api/groups/${groupId}/members`, {
+        const ar = await apiFetch(`/v1/conversations/${groupId}/members`, {
           method: "POST",
           body: JSON.stringify({ user_ids: [Number(sel.value)] }),
         });
-        if (ar.ok) { toast("Member added", "success"); openGroupInfoModal(groupId); }
+        if (ar.ok) { groupsOrg?.invalidateMemberCache(groupId); toast("Member added", "success"); openGroupInfoModal(groupId); }
       };
       addRow.append(sel, addB);
       body.appendChild(addRow);
     }
   }
 
-  // Member list
+  // Member list + Nicknames + Roles
+  const mhRow = document.createElement("div");
+  mhRow.style.cssText = "display:flex;justify-content:space-between;align-items:center;";
   const mh = document.createElement("strong"); mh.textContent = `Members (${g.members.length})`;
-  body.appendChild(mh);
+  const nickModalBtn = document.createElement("button");
+  nickModalBtn.type = "button"; nickModalBtn.className = "btn btn-ghost"; nickModalBtn.textContent = "Nicknames";
+  nickModalBtn.onclick = () => { modal.hidden = true; groupsOrg?.openNicknamesModal(g); };
+  mhRow.append(mh, nickModalBtn);
+  body.appendChild(mhRow);
   for (const m of g.members) {
     const mr = document.createElement("div"); mr.className = "session-row";
     const left = document.createElement("div");
@@ -4260,16 +4333,19 @@ async function openGroupInfoModal(groupId) {
       roleBtn.type = "button"; roleBtn.className = "btn";
       roleBtn.textContent = m.role === "admin" ? "Demote" : "Make admin";
       roleBtn.onclick = async () => {
-        const ep = m.role === "admin" ? "demote" : "promote";
-        const rr = await apiFetch(`/api/groups/${groupId}/${ep}`, { method: "POST", body: JSON.stringify({ user_id: m.user_id }) });
-        if (rr.ok) openGroupInfoModal(groupId);
+        const nextRole = m.role === "admin" ? "member" : "admin";
+        const rr = await apiFetch(`/v1/conversations/${groupId}/members/${m.user_id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ role: nextRole }),
+        });
+        if (rr.ok) { groupsOrg?.invalidateMemberCache(groupId); openGroupInfoModal(groupId); }
       };
       const rmBtn = document.createElement("button");
       rmBtn.type = "button"; rmBtn.className = "btn btn-danger"; rmBtn.textContent = "Remove";
       rmBtn.onclick = async () => {
         if (!confirm(`Remove ${m.display_label}?`)) return;
-        const dr = await apiFetch(`/api/groups/${groupId}/members/${m.user_id}`, { method: "DELETE" });
-        if (dr.ok) openGroupInfoModal(groupId);
+        const dr = await apiFetch(`/v1/conversations/${groupId}/members/${m.user_id}`, { method: "DELETE" });
+        if (dr.ok) { groupsOrg?.invalidateMemberCache(groupId); openGroupInfoModal(groupId); }
       };
       right.append(roleBtn, rmBtn);
     }
@@ -4280,8 +4356,8 @@ async function openGroupInfoModal(groupId) {
   const leaveBtn = document.createElement("button");
   leaveBtn.type = "button"; leaveBtn.className = "btn btn-danger"; leaveBtn.textContent = "Leave Group";
   leaveBtn.onclick = async () => {
-    if (!confirm(`Leave ${g.name}?`)) return;
-    const lr = await apiFetch(`/api/groups/${groupId}/members/${currentUser.id}`, { method: "DELETE" });
+    if (!confirm(`Leave ${g.title || g.name}?`)) return;
+    const lr = await apiFetch(`/v1/conversations/${groupId}/members/${currentUser.id}`, { method: "DELETE" });
     if (lr.ok) {
       modal.hidden = true;
       activeConvId = null;

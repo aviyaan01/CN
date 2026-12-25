@@ -1052,6 +1052,38 @@ async function loadReports() {
     }
     list.appendChild(card);
   }
+
+  // Read-only Safety & User Reports (/api/admin/user-reports)
+  try {
+    const uResp = await apiFetch(`/api/admin/user-reports${qs}`);
+    if (uResp.ok) {
+      const uRows = await uResp.json();
+      if (uRows.length > 0) {
+        empty.hidden = true;
+        const secTitle = el("h3", "section-title", "Safety & User Reports (Read-Only)");
+        secTitle.style.marginTop = "16px";
+        list.appendChild(secTitle);
+        for (const ur of uRows) {
+          const card = el("div", "card");
+          const hdr = el("div", "card-header-row");
+          hdr.append(
+            el("strong", "", `Safety #${ur.id} · ${ur.target_username ? "@" + ur.target_username : "conv:" + ur.conversation_id} (${ur.reason})`),
+            el("span", "badge badge-primary", String(ur.status || "open").toUpperCase())
+          );
+          card.appendChild(hdr);
+          if (ur.details) {
+            const det = el("p", "", ur.details);
+            det.style.cssText = "margin:6px 0;padding:8px;border-radius:8px;background:var(--surface-2);";
+            card.appendChild(det);
+          }
+          const meta = el("div", "muted", `By @${ur.reporter_username || ur.reporter_id} · ${fmtTime(ur.created_at)}`);
+          meta.style.fontSize = "var(--fs-xs)";
+          card.appendChild(meta);
+          list.appendChild(card);
+        }
+      }
+    }
+  } catch {}
 }
 
 // --- Announcements ---

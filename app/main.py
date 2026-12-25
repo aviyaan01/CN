@@ -229,6 +229,40 @@ class MessageForwardRequest(BaseModel):
     plaintext: str | None = None
 
 
+class GroupMembersRequest(BaseModel):
+    user_ids: list[int]
+
+
+class V1ConversationCreateRequest(BaseModel):
+    type: str = "direct"  # "direct" or "group"
+    user_id: int | None = None
+    title: str | None = None
+    name: str | None = None
+    avatar_url: str | None = None
+    description: str = ""
+    avatar_color: int = 0
+    member_ids: list[int] = []
+
+
+class MemberPatchRequest(BaseModel):
+    role: str | None = None
+    nickname: str | None = None
+
+
+class RelationshipRequest(BaseModel):
+    target_user_id: int
+    action: str | None = None
+    status: str | None = None
+
+
+class UserReportRequest(BaseModel):
+    target_user_id: int | None = None
+    conversation_id: int | None = None
+    message_id: int | None = None
+    reason: str = "other"
+    details: str = ""
+
+
 _user_auth_lock = threading.Lock()
 _user_avail_hits: dict[str, list[float]] = {}
 _register_hits: dict[str, list[float]] = {}
@@ -950,18 +984,343 @@ def message_delivery_info(
 def v1_conversations_list(
     cursor: str | None = Query(default=None),
     limit: int = Query(default=30, ge=1, le=100),
+    folder: str | None = Query(default=None),
     ctx: dict[str, Any] = Depends(require_user),
 ) -> dict[str, Any]:
-    """Cursor-paginated conversations list for Messenger sync."""
+    """Cursor-paginated conversations list for Messenger sync (folder: all/inbox/archived/requests)."""
     try:
         return db.list_user_conversations_paged(
             ctx["user"]["id"],
             online_user_ids=hub.online_user_ids(),
             cursor=cursor,
             limit=limit,
+            folder=folder,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/v1/conversations")
+def v1_conversations_create(
+    body: V1ConversationCreateRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Create/find a direct conversation (with Message Requests routing) or create a group."""
+    uid = ctx["user"]["id"]
+    ctype = (body.type or "direct").strip().lower()
+    if ctype in {"direct", "dm"}:
+        if body.user_id is None:
+            raise HTTPException(status_code=400, detail="user_id is required for direct conversations")
+        try:
+            return db.create_or_get_direct_conversation(uid, int(body.user_id))
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            status = 404 if "not found" in str(exc).lower() else 400
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+
+    if ctype == "group":
+        title = (body.title if body.title is not None else body.name) or ""
+        try:
+            res = db.create_group_conversation(
+                uid,
+                title,
+                body.description,
+                body.member_ids,
+                avatar_color=body.avatar_color,
+                avatar_url=body.avatar_url,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        gid = res["group"]["id"]
+        hub.broadcast_to_conv(
+            gid,
+            {"type": "conversation_updated", "conversation_id": gid},
+            {"type": "conversation:updated", "conversation_id": gid},
+        )
+        return res
+
+    raise HTTPException(status_code=400, detail="type must be 'direct' or 'group'")
+
+
+@app.get("/v1/conversations/{conv_id}")
+def v1_conversation_get(
+    conv_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Get conversation or group details for a member."""
+    uid = ctx["user"]["id"]
+    conv = db.get_conversation_for_user(conv_id, uid)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    if conv["type"] == "group":
+        grp = db.get_group_details(conv_id, uid, online_user_ids=hub.online_user_ids())
+        if grp is None:
+            raise HTTPException(status_code=404, detail="Group not found")
+        return grp
+    items = db._hydrate_conversation_rows(uid, [conv], online_user_ids=hub.online_user_ids())
+    if not items:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return items[0]
+
+
+@app.patch("/v1/conversations/{conv_id}")
+def v1_conversation_patch(
+    conv_id: int,
+    body: dict[str, Any],
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Update group title/name, avatar_url, description, avatar_color, or admin toggles."""
+    uid = ctx["user"]["id"]
+    if not db.is_conversation_member(conv_id, uid):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    try:
+        grp, sys_text = db.update_group_info(conv_id, uid, body)
+    except ValueError as exc:
+        msg = str(exc)
+        status = 403 if "only group admins" in msg.lower() else (404 if "not found" in msg.lower() else 400)
+        raise HTTPException(status_code=status, detail=msg) from exc
+
+    hub.broadcast_to_conv(
+        conv_id,
+        {"type": "conversation_updated", "conversation_id": conv_id, "sys_text": sys_text},
+        {"type": "conversation:updated", "conversation_id": conv_id, "sys_text": sys_text, "group": grp},
+    )
+    return grp
+
+
+@app.post("/v1/conversations/{conv_id}/members")
+def v1_conversation_add_members(
+    conv_id: int,
+    body: GroupMembersRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Add members to a group conversation."""
+    uid = ctx["user"]["id"]
+    if not db.is_conversation_member(conv_id, uid):
+        raise HTTPException(status_code=404, detail="Group not found")
+    try:
+        added, skipped, sys_texts = db.add_group_members(conv_id, uid, body.user_ids)
+    except ValueError as exc:
+        msg = str(exc)
+        status = 403 if "only group admins" in msg.lower() else 400
+        raise HTTPException(status_code=status, detail=msg) from exc
+    hub.broadcast_to_conv(
+        conv_id,
+        {"type": "member_added", "conversation_id": conv_id, "user_ids": added},
+        {"type": "conversation:member_updated", "conversation_id": conv_id, "added": added, "sys_texts": sys_texts},
+    )
+    return {"added": added, "skipped": skipped, "sys_texts": sys_texts}
+
+
+@app.delete("/v1/conversations/{conv_id}/members/{target_user_id}")
+def v1_conversation_remove_member(
+    conv_id: int,
+    target_user_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Kick a member (admin only) or leave group (self), with last-admin auto-handoff."""
+    uid = ctx["user"]["id"]
+    if not db.is_conversation_member(conv_id, uid):
+        raise HTTPException(status_code=404, detail="Group not found")
+    try:
+        sys_text, promoted_id = db.remove_group_member(conv_id, uid, target_user_id)
+    except ValueError as exc:
+        msg = str(exc)
+        status = 403 if "only group admins" in msg.lower() else (404 if "not a member" in msg.lower() else 400)
+        raise HTTPException(status_code=status, detail=msg) from exc
+    v1_ev = {"type": "member_removed", "conversation_id": conv_id, "user_id": target_user_id, "promoted_id": promoted_id}
+    v2_ev = {"type": "conversation:member_updated", "conversation_id": conv_id, "removed_user_id": target_user_id, "promoted_id": promoted_id, "sys_text": sys_text}
+    hub.broadcast_to_conv(conv_id, v1_ev, v2_ev)
+    hub.send_to_user_protocol(target_user_id, v1_ev, v2_ev)
+    return {"ok": True, "promoted_id": promoted_id, "sys_text": sys_text}
+
+
+@app.patch("/v1/conversations/{conv_id}/members/{target_user_id}")
+def v1_conversation_patch_member(
+    conv_id: int,
+    target_user_id: int,
+    body: MemberPatchRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Promote/demote role (admin-only) and/or set participant nickname (1:1 or group)."""
+    uid = ctx["user"]["id"]
+    if not db.is_conversation_member(conv_id, uid):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    if body.role is None and body.nickname is None:
+        raise HTTPException(status_code=400, detail="Provide role or nickname")
+
+    out: dict[str, Any] = {"ok": True, "conversation_id": conv_id, "user_id": target_user_id}
+    if body.role is not None:
+        try:
+            role_sys = db.set_group_member_role(conv_id, uid, target_user_id, body.role)
+            out["role"] = body.role
+            out["role_sys_text"] = role_sys
+        except ValueError as exc:
+            msg = str(exc)
+            status = 403 if "only group admins" in msg.lower() else (404 if "not a member" in msg.lower() else 400)
+            raise HTTPException(status_code=status, detail=msg) from exc
+
+    if body.nickname is not None:
+        try:
+            nick_res = db.set_conversation_member_nickname(conv_id, uid, target_user_id, body.nickname)
+            out["nickname"] = nick_res["nickname"]
+            out["nick_sys_text"] = nick_res["sys_text"]
+            sys_v1 = hub._format_msg_new(nick_res["sys_msg"])
+            hub.broadcast_to_conv(conv_id, sys_v1, hub._as_v2_msg_new(sys_v1))
+        except ValueError as exc:
+            msg = str(exc)
+            status = 404 if "not found" in msg.lower() else 400
+            raise HTTPException(status_code=status, detail=msg) from exc
+
+    hub.broadcast_to_conv(
+        conv_id,
+        {"type": "conversation_updated", "conversation_id": conv_id},
+        {"type": "conversation:member_updated", "conversation_id": conv_id, "user_id": target_user_id, **{k: v for k, v in out.items() if k in {"role", "nickname"}}},
+    )
+    return out
+
+
+@app.patch("/v1/conversations/{conv_id}/preferences")
+def v1_conversation_preferences(
+    conv_id: int,
+    body: dict[str, Any],
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Update is_pinned, muted_until ('15m','1h','8h','24h','always',null), is_archived, is_unread_marked."""
+    uid = ctx["user"]["id"]
+    try:
+        res = db.update_conversation_preferences(conv_id, uid, body)
+    except ValueError as exc:
+        msg = str(exc)
+        status = 404 if "not found" in msg.lower() else 400
+        raise HTTPException(status_code=status, detail=msg) from exc
+    return res
+
+
+@app.delete("/v1/conversations/{conv_id}")
+def v1_conversation_delete_thread(
+    conv_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, bool]:
+    """Delete conversation history for current user only without affecting other participants."""
+    uid = ctx["user"]["id"]
+    try:
+        db.delete_conversation_thread_for_user(conv_id, uid)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True}
+
+
+@app.post("/v1/conversations/{conv_id}/accept")
+def v1_conversation_accept_request(
+    conv_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Accept a pending Message Request, moving it into the main Chats inbox."""
+    uid = ctx["user"]["id"]
+    try:
+        conv = db.accept_message_request(conv_id, uid)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    hub.send_to_user_protocol(
+        uid,
+        {"type": "conversation_updated", "conversation_id": conv_id},
+        {"type": "conversation:updated", "conversation_id": conv_id},
+    )
+    return conv
+
+
+@app.get("/v1/relationships")
+def v1_relationships_list(
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Return friends, pending requests, blocked, and restricted users."""
+    return db.get_relationships(ctx["user"]["id"], online_user_ids=hub.online_user_ids())
+
+
+@app.post("/v1/relationships")
+def v1_relationships_set(
+    body: RelationshipRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Send/accept friend requests, block/unblock, or silently restrict/unrestrict a user."""
+    uid = ctx["user"]["id"]
+    act = body.action or body.status or ""
+    try:
+        res = db.set_relationship(uid, body.target_user_id, act)
+    except ValueError as exc:
+        msg = str(exc)
+        status = 404 if "not found" in msg.lower() else 400
+        raise HTTPException(status_code=status, detail=msg) from exc
+
+    act_low = act.strip().lower()
+    if act_low in {"block", "blocked", "unblock"}:
+        hub.send_to_user(uid, {"type": "block_updated", "user_id": body.target_user_id, "blocked": act_low in {"block", "blocked"}})
+        hub.refresh_presence_for_user(uid)
+    elif act_low in {"restrict", "restricted", "unrestrict"}:
+        # Never notify restricted user; only silently update presence state
+        hub.refresh_presence_for_user(uid)
+    else:
+        hub.send_to_user_protocol(
+            uid,
+            {"type": "contact_updated", "user_id": body.target_user_id},
+            {"type": "relationship:updated", "user_id": body.target_user_id, "status": res["status"]},
+        )
+        hub.send_to_user_protocol(
+            body.target_user_id,
+            {"type": "contact_updated", "user_id": uid},
+            {"type": "relationship:updated", "user_id": uid, "status": res["status"]},
+        )
+    return res
+
+
+@app.delete("/v1/relationships/{target_user_id}")
+def v1_relationships_delete(
+    target_user_id: int,
+    kind: str = Query(default="all"),
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, bool]:
+    """Remove friendship, pending request, block, or restriction."""
+    uid = ctx["user"]["id"]
+    res = db.remove_relationship(uid, target_user_id, kind=kind)
+    hub.refresh_presence_for_user(uid)
+    if kind in {"all", "friend", "pending"}:
+        hub.send_to_user_protocol(
+            uid,
+            {"type": "contact_updated", "user_id": target_user_id},
+            {"type": "relationship:updated", "user_id": target_user_id, "status": "none"},
+        )
+        hub.send_to_user_protocol(
+            target_user_id,
+            {"type": "contact_updated", "user_id": uid},
+            {"type": "relationship:updated", "user_id": uid, "status": "none"},
+        )
+    return res
+
+
+@app.post("/v1/reports")
+def v1_reports_create(
+    body: UserReportRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Submit a user, conversation, or message safety report."""
+    uid = ctx["user"]["id"]
+    try:
+        rep = db.create_user_report(
+            uid,
+            body.reason,
+            target_user_id=body.target_user_id,
+            conversation_id=body.conversation_id,
+            message_id=body.message_id,
+            details=body.details,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        status = 429 if "rate limit" in msg.lower() else (404 if "not found" in msg.lower() else 400)
+        raise HTTPException(status_code=status, detail=msg) from exc
+    hub.emit_admin_event("report_created", report=rep)
+    return rep
 
 
 @app.get("/v1/conversations/{conv_id}/messages")
@@ -1329,10 +1688,6 @@ class GroupCreateRequest(BaseModel):
     description: str = ""
     member_ids: list[int] = []
     avatar_color: int = 0
-
-
-class GroupMembersRequest(BaseModel):
-    user_ids: list[int]
 
 
 @app.post("/api/groups")
@@ -2430,6 +2785,16 @@ def admin_dismiss_report(
         raise HTTPException(status_code=404, detail="Report not found")
     db.add_audit(actor["role"], actor["role"], "report_dismiss", target=str(report_id), ip=actor["ip"])
     return {"dismissed": report_id}
+
+
+@app.get("/api/admin/user-reports")
+@app.get("/v1/admin/reports")
+def admin_list_user_reports(
+    status: str = Query(default=""),
+    actor: dict[str, Any] = Depends(require_role("admin", "moderator")),
+) -> list[dict[str, Any]]:
+    """Read-only moderator list of user/conversation/message safety reports."""
+    return db.list_user_reports(status=status)
 
 
 @app.get("/api/admin/wordfilter")

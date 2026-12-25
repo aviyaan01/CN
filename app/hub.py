@@ -1418,14 +1418,18 @@ class ChatHub:
         r_id = row.get("reply_to_id")
         txt = "This message was deleted" if is_del else (None if is_e2ee else (row["text"] or ""))
         ts_val = int(row["ts"])
+        sid = int(row["sender_id"])
+        nick_map = db.get_conversation_member_nicknames(cid)
+        dname = row.get("sender_display_name") or row.get("sender_username") or "system"
         return {
             "type": "msg_new",
             "id": mid,
             "server_msg_id": mid,
             "conversation_id": cid,
-            "sender_id": int(row["sender_id"]),
+            "sender_id": sid,
             "sender_username": row.get("sender_username") or "system",
-            "sender_display_name": row.get("sender_display_name") or row.get("sender_username") or "system",
+            "sender_display_name": dname,
+            "sender_display_label": nick_map.get(sid) or dname,
             "sender_avatar_color": int(row.get("sender_avatar_color") or 0),
             "sender_avatar_data": row.get("sender_avatar_data"),
             "client_msg_id": row["client_msg_id"],
@@ -1436,6 +1440,7 @@ class ChatHub:
             "text": txt,
             "content": txt,
             "attachment": None if is_del else db._parse_attachment(row.get("attachment_json")),
+            "mentions": [] if is_del else db._parse_json_list(row.get("mentions_json")),
             "deleted": is_del,
             "deleted_for_all_at": row.get("deleted_for_all_at") or row.get("deleted_at"),
             "deleted_by": row.get("deleted_by"),
@@ -1596,6 +1601,8 @@ class ChatHub:
                 continue
             by_sender.setdefault(sid, []).append(item["id"])
         for sid, mids in by_sender.items():
+            if db.is_restricted(reader_id, sid):
+                continue
             if not db.get_user_settings(sid)["read_receipts"]:
                 continue
             read_ids = [
@@ -1708,6 +1715,20 @@ class ChatHub:
             self._send_safe(client, {"type": "error", "text": "Conversation not found."})
             return
 
+        conv_meta = db.get_conversation_for_user(conv_id, uid)
+        if conv_meta and conv_meta["type"] == "dm":
+            mids_dm = db.get_conversation_member_ids(conv_id)
+            other_dm_id = next((m for m in mids_dm if m != uid), None)
+            if other_dm_id is not None and db._is_blocked_between(uid, other_dm_id):
+                self._send_safe(client, {"type": "error", "text": "Cannot send messages to a blocked user."})
+                return
+            if conv_meta.get("is_request"):
+                # Replying to a Message Request accepts it on sender's side (unless restricted? Only creator->receiver)
+                db._run_query(
+                    "UPDATE conversation_members SET is_request = 0 WHERE conversation_id = ? AND user_id = ?",
+                    (conv_id, uid),
+                )
+
         settings = db.get_runtime_settings()
         raw_env = msg.get("envelope")
         is_e2ee_msg = raw_env is not None
@@ -1760,6 +1781,7 @@ class ChatHub:
                 )
             )
             fwd_from = msg.get("forwarded_from_id") if isinstance(msg.get("forwarded_from_id"), int) else None
+            mentions = db.parse_conversation_mentions(conv_id, None, msg.get("mentions"))
             try:
                 saved, is_dup = db.save_conv_message(
                     conv_id,
@@ -1772,6 +1794,7 @@ class ChatHub:
                     envelope=env,
                     key_id=env["sender_key_id"],
                     forwarded_from_id=fwd_from,
+                    mentions=mentions,
                 )
             except ValueError as exc:
                 self._send_safe(client, {"type": "error", "text": str(exc)})
@@ -1853,6 +1876,11 @@ class ChatHub:
             if not allowed:
                 return
 
+            rate_limited, _flagged = db.check_dm_spam_heuristic(uid, conv_id, text)
+            if rate_limited:
+                self._send_safe(client, {"type": "error", "text": "Spam rate limit exceeded, slow down."})
+                return
+
             kind = str(msg.get("kind") or "text")
             if kind not in {"text", "system", "file"}:
                 kind = "text"
@@ -1870,6 +1898,7 @@ class ChatHub:
                 )
             )
             fwd_from = msg.get("forwarded_from_id") if isinstance(msg.get("forwarded_from_id"), int) else None
+            mentions = db.parse_conversation_mentions(conv_id, text, msg.get("mentions"))
 
             try:
                 saved, is_dup = db.save_conv_message(
@@ -1880,6 +1909,7 @@ class ChatHub:
                     kind=kind,
                     reply_to_id=reply_to,
                     forwarded_from_id=fwd_from,
+                    mentions=mentions,
                 )
             except ValueError as exc:
                 self._send_safe(client, {"type": "error", "text": str(exc)})

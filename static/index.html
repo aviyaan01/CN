@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="/static/css/shell.css" />
   <link rel="stylesheet" href="/static/css/attachments.css" />
   <link rel="stylesheet" href="/static/css/e2ee.css" />
+  <link rel="stylesheet" href="/static/css/groups-org.css" />
 </head>
 <body>
   <!-- Auth Screen (Log in / Sign up) -->
@@ -287,7 +288,16 @@
             <span class="muted">You blocked this user. Unblock to send messages.</span>
             <button id="conv-unblock-btn" type="button" class="btn btn-primary">Unblock</button>
           </div>
+          <div id="conv-request-banner" class="msg-request-banner" hidden>
+            <span id="req-banner-text" class="muted" style="font-size:13px;">Message request</span>
+            <div class="msg-request-actions">
+              <button id="req-accept-btn" type="button" class="btn btn-primary">Accept</button>
+              <button id="req-delete-btn" type="button" class="btn">Delete</button>
+              <button id="req-block-btn" type="button" class="btn btn-danger">Block</button>
+            </div>
+          </div>
           <div id="conv-composer-wrap" class="conv-composer-wrap">
+            <div id="mention-autocomplete" class="mention-autocomplete" hidden></div>
             <div id="reply-bar" class="composer-banner" hidden>
               <div class="composer-banner-info">
                 <strong id="reply-bar-sender"></strong>
@@ -487,11 +497,51 @@
   <!-- Context Menu for Chat List -->
   <div id="chat-ctx-menu" class="pop-menu ctx-menu" hidden>
     <button type="button" class="pop-menu-item" data-ctx="pin">Pin / Unpin</button>
+    <button type="button" class="pop-menu-item" data-ctx="mute15m">Mute 15 min</button>
+    <button type="button" class="pop-menu-item" data-ctx="mute1h">Mute 1 hour</button>
     <button type="button" class="pop-menu-item" data-ctx="mute8h">Mute 8 hours</button>
-    <button type="button" class="pop-menu-item" data-ctx="mute1w">Mute 1 week</button>
+    <button type="button" class="pop-menu-item" data-ctx="mute24h">Mute 24 hours</button>
     <button type="button" class="pop-menu-item" data-ctx="muteForever">Mute always / Unmute</button>
     <button type="button" class="pop-menu-item" data-ctx="archive">Archive / Unarchive</button>
+    <button type="button" class="pop-menu-item" data-ctx="unread">Mark as unread</button>
     <button type="button" class="pop-menu-item" data-ctx="read">Mark as read</button>
+    <button type="button" class="pop-menu-item danger" data-ctx="deleteThread">Delete thread</button>
+  </div>
+
+  <!-- Nicknames Modal (1:1 & Group) -->
+  <div id="nicknames-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="nick-title" style="max-width:440px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 id="nick-title" class="section-title" style="margin:0;">Nicknames</h2>
+        <button id="nick-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <div id="nick-list" class="stack-sm" style="max-height:320px;overflow-y:auto;"></div>
+    </div>
+  </div>
+
+  <!-- Safety Report Modal -->
+  <div id="safety-report-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="srep-title" style="max-width:420px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 id="srep-title" class="section-title" style="margin:0;">Report</h2>
+        <button id="srep-close" type="button" class="btn btn-ghost">Cancel</button>
+      </div>
+      <form id="srep-form" class="stack-sm">
+        <div id="srep-target-label" class="muted" style="font-size:13px;"></div>
+        <div class="field-group">
+          <label class="field-label" for="srep-reason">Reason</label>
+          <select id="srep-reason">
+            <option value="spam">Spam</option>
+            <option value="harassment">Harassment</option>
+            <option value="scam">Scam or fraud</option>
+            <option value="inappropriate">Inappropriate content</option>
+            <option value="other">Other</option>
+          </select>
+        </div>
+        <textarea id="srep-details" rows="3" maxlength="1000" placeholder="Additional details (optional)..."></textarea>
+        <button type="submit" class="btn btn-danger touch-target">Submit Report</button>
+      </form>
+    </div>
   </div>
 
   <!-- New DM Modal -->

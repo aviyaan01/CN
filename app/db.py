@@ -568,6 +568,45 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
     )
     exec_fn(
         f"""
+        CREATE TABLE IF NOT EXISTS relationships (
+            user_id {int_type} NOT NULL,
+            target_user_id {int_type} NOT NULL,
+            status TEXT NOT NULL,
+            created_at {int_type} NOT NULL,
+            updated_at {int_type} NOT NULL,
+            PRIMARY KEY (user_id, target_user_id)
+        )
+        """
+    )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS restricted_users (
+            owner_id {int_type} NOT NULL,
+            target_user_id {int_type} NOT NULL,
+            created_at {int_type} NOT NULL,
+            PRIMARY KEY (owner_id, target_user_id)
+        )
+        """
+    )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS user_reports (
+            id {pk_type},
+            reporter_id {int_type} NOT NULL,
+            target_user_id {int_type},
+            conversation_id {int_type},
+            message_id {int_type},
+            reason TEXT NOT NULL,
+            details TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'open',
+            created_at {int_type} NOT NULL,
+            reviewed_by TEXT,
+            reviewed_at {int_type}
+        )
+        """
+    )
+    exec_fn(
+        f"""
         CREATE TABLE IF NOT EXISTS user_keys (
             id {pk_type},
             user_id {int_type} NOT NULL,
@@ -610,6 +649,12 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
     _migrate_col("conversations", "admins_edit_only", "INTEGER NOT NULL DEFAULT 1")
     _migrate_col("conversations", "theme_id", "TEXT NOT NULL DEFAULT 'default_blue'")
     _migrate_col("conversations", "quick_emoji", "TEXT NOT NULL DEFAULT '👍'")
+    _migrate_col("conversations", "avatar_url", "TEXT")
+    _migrate_col("conversation_members", "nickname", "TEXT")
+    _migrate_col("conversation_members", "is_unread_marked", "INTEGER NOT NULL DEFAULT 0")
+    _migrate_col("conversation_members", "is_request", "INTEGER NOT NULL DEFAULT 0")
+    _migrate_col("conversation_members", "deleted_before_id", int_type)
+    _migrate_col("conversation_members", "thread_deleted_at", int_type)
     # Phase A: idempotent migrations for conversation-aware files & attachments
     _migrate_col("files", "conversation_id", int_type)
     _migrate_col("files", "message_id", int_type)
@@ -632,6 +677,7 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
     _migrate_col("messages", "pinned_at", int_type)
     _migrate_col("messages", "pinned_by", int_type)
     _migrate_col("messages", "deleted_for_all_at", int_type)
+    _migrate_col("messages", "mentions_json", "TEXT")
     _migrate_col("user_settings", "show_active", "INTEGER NOT NULL DEFAULT 1")
     _migrate_col("reports", "is_e2ee", "INTEGER NOT NULL DEFAULT 0")
     _migrate_col("reports", "evidence", "TEXT")
@@ -646,6 +692,8 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
 
     exec_fn("CREATE INDEX IF NOT EXISTS idx_messages_conv_id ON messages (conversation_id, id)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_messages_pinned ON messages (conversation_id, pinned_at)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_relationships_user ON relationships (user_id, status)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_user_reports_status ON user_reports (status, created_at DESC)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_user_keys_uid ON user_keys (user_id, revoked_at)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_files_conv ON files (conversation_id, created_at DESC)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_files_msg ON files (message_id)")
@@ -2386,16 +2434,22 @@ def ensure_lobby_conversation() -> dict[str, Any]:
     return dict(row) if row else {"id": cid, "type": "group", "name": "Lobby"}
 
 
-def add_conversation_member(conversation_id: int, user_id: int, role: str = "member") -> None:
+def add_conversation_member(
+    conversation_id: int,
+    user_id: int,
+    role: str = "member",
+    *,
+    is_request: bool = False,
+) -> None:
     """Add user_id to conversation_id idempotently."""
     now = int(time.time())
     _run_query(
         """
-        INSERT INTO conversation_members (conversation_id, user_id, role, joined_at, last_read_message_id, pinned, archived)
-        VALUES (?, ?, ?, ?, 0, 0, 0)
+        INSERT INTO conversation_members (conversation_id, user_id, role, joined_at, last_read_message_id, pinned, archived, is_request)
+        VALUES (?, ?, ?, ?, 0, 0, 0, ?)
         ON CONFLICT(conversation_id, user_id) DO NOTHING
         """,
-        (conversation_id, user_id, role, now),
+        (conversation_id, user_id, role, now, 1 if is_request else 0),
     )
 
 
@@ -2413,7 +2467,9 @@ def get_conversation_for_user(conversation_id: int, user_id: int) -> dict[str, A
     """Return conversation dict only if user_id is a member."""
     row = _run_query(
         """
-        SELECT c.*, cm.role AS my_role, cm.last_read_message_id, cm.muted_until, cm.pinned, cm.archived
+        SELECT c.*, cm.role AS my_role, cm.last_read_message_id, cm.muted_until,
+               cm.pinned, cm.archived, cm.nickname AS my_nickname,
+               cm.is_unread_marked, cm.is_request, cm.deleted_before_id, cm.thread_deleted_at
         FROM conversations c
         JOIN conversation_members cm ON cm.conversation_id = c.id
         WHERE c.id = ? AND cm.user_id = ?
@@ -2425,9 +2481,25 @@ def get_conversation_for_user(conversation_id: int, user_id: int) -> dict[str, A
         return None
     row["pinned"] = bool(row["pinned"])
     row["archived"] = bool(row["archived"])
+    row["is_unread_marked"] = bool(row.get("is_unread_marked"))
+    row["is_request"] = bool(row.get("is_request"))
     row["theme_id"] = str(row.get("theme_id") or "default_blue")
     row["quick_emoji"] = str(row.get("quick_emoji") or "👍")
     return row
+
+
+def get_conversation_member_nicknames(conversation_id: int) -> dict[int, str]:
+    """Return {user_id: nickname} for members with an explicit conversation nickname."""
+    rows = _run_query(
+        """
+        SELECT user_id, nickname
+        FROM conversation_members
+        WHERE conversation_id = ? AND nickname IS NOT NULL AND nickname != ''
+        """,
+        (conversation_id,),
+        fetch="all",
+    )
+    return {int(r["user_id"]): str(r["nickname"]) for r in rows}
 
 
 def get_conversation_member_ids(conversation_id: int) -> list[int]:
@@ -2518,6 +2590,44 @@ def get_or_create_dm(user_id: int, target_user_id: int) -> dict[str, Any]:
     return dict(row) if row else {"id": cid, "type": "dm", "dm_key": dm_key}
 
 
+def _parse_json_list(raw: Any) -> list[Any]:
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return raw
+    try:
+        val = json.loads(str(raw))
+        return val if isinstance(val, list) else []
+    except Exception:
+        return []
+
+
+def is_restricted(owner_id: int, target_user_id: int) -> bool:
+    """Return True if owner_id has restricted target_user_id."""
+    try:
+        row = _run_query(
+            "SELECT 1 FROM restricted_users WHERE owner_id = ? AND target_user_id = ?",
+            (owner_id, target_user_id),
+            fetch="one",
+        )
+        return row is not None
+    except Exception:
+        return False
+
+
+def are_friends(user_a: int, user_b: int) -> bool:
+    """Return True if user_a and user_b have an accepted 'friend' relationship."""
+    try:
+        row = _run_query(
+            "SELECT 1 FROM relationships WHERE user_id = ? AND target_user_id = ? AND status = 'friend'",
+            (user_a, user_b),
+            fetch="one",
+        )
+        return row is not None
+    except Exception:
+        return False
+
+
 def save_conv_message(
     conversation_id: int,
     sender_id: int,
@@ -2531,6 +2641,7 @@ def save_conv_message(
     envelope: dict[str, Any] | None = None,
     key_id: str | None = None,
     forwarded_from_id: int | None = None,
+    mentions: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Save message idempotently by (sender_id, client_msg_id). Returns (msg_dict, is_duplicate)."""
     existing = _run_query(
@@ -2559,6 +2670,7 @@ def save_conv_message(
     now = int(ts if ts is not None else time.time())
     att_json = json.dumps(attachment, ensure_ascii=False) if attachment is not None else None
     env_json = json.dumps(envelope, ensure_ascii=False) if envelope is not None else None
+    ment_json = json.dumps(mentions, ensure_ascii=False) if mentions else None
     stored_text = None if e2ee else (text if text is not None else "")
     e2ee_flag = 1 if e2ee else 0
     if _use_postgres():
@@ -2566,9 +2678,9 @@ def save_conv_message(
             """
             INSERT INTO messages (
                 conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts,
-                attachment_json, e2ee, envelope, key_id, forwarded_from_id
+                attachment_json, e2ee, envelope, key_id, forwarded_from_id, mentions_json
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
             """,
             (
                 conversation_id,
@@ -2583,6 +2695,7 @@ def save_conv_message(
                 env_json,
                 key_id,
                 forwarded_from_id,
+                ment_json,
             ),
             fetch="one",
         )
@@ -2593,9 +2706,9 @@ def save_conv_message(
                 """
                 INSERT INTO messages (
                     conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts,
-                    attachment_json, e2ee, envelope, key_id, forwarded_from_id
+                    attachment_json, e2ee, envelope, key_id, forwarded_from_id, mentions_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     conversation_id,
@@ -2610,12 +2723,23 @@ def save_conv_message(
                     env_json,
                     key_id,
                     forwarded_from_id,
+                    ment_json,
                 ),
                 fetch="lastrowid",
             )
             or 0
         )
     _run_query("UPDATE conversations SET last_message_id = ? WHERE id = ?", (mid, conversation_id))
+    # Auto-unarchive for other members unless currently muted
+    _run_query(
+        """
+        UPDATE conversation_members
+        SET archived = 0
+        WHERE conversation_id = ? AND user_id != ? AND archived = 1
+              AND (muted_until IS NULL OR (muted_until > 0 AND muted_until <= ?))
+        """,
+        (conversation_id, sender_id, now),
+    )
     row = _run_query(
         """
         SELECT m.*, u.username AS sender_username, u.display_name AS sender_display_name,
@@ -2657,10 +2781,19 @@ def mark_messages_read(
 ) -> list[dict[str, Any]]:
     """Mark messages <= up_to_id as read by user_id; return newly read [{id, sender_id}]."""
     now = int(ts if ts is not None else time.time())
+    cm_row = _run_query(
+        "SELECT is_request FROM conversation_members WHERE conversation_id = ? AND user_id = ?",
+        (conversation_id, user_id),
+        fetch="one",
+    )
+    if cm_row and bool(cm_row.get("is_request")):
+        # Unaccepted message requests never mark messages read or send Seen receipts
+        return []
     _run_query(
         """
         UPDATE conversation_members
-        SET last_read_message_id = CASE WHEN last_read_message_id < ? THEN ? ELSE last_read_message_id END
+        SET last_read_message_id = CASE WHEN last_read_message_id < ? THEN ? ELSE last_read_message_id END,
+            is_unread_marked = 0
         WHERE conversation_id = ? AND user_id = ?
         """,
         (up_to_id, up_to_id, conversation_id, user_id),
@@ -2741,10 +2874,12 @@ def get_undelivered_messages_for_user(user_id: int, batch_size: int = 200) -> li
 
 
 def can_see_presence(viewer_id: int, target_id: int) -> bool:
-    """Mutual privacy check: if either side disables show_active/last_seen, hide exact active state."""
+    """Mutual privacy check + asymmetric Restrict check: hide active status when blocked, hidden, or restricted."""
     if viewer_id == target_id:
         return True
     if _is_blocked_between(viewer_id, target_id):
+        return False
+    if is_restricted(target_id, viewer_id):
         return False
     v_set = get_user_settings(viewer_id)
     if not v_set.get("show_active", True) or v_set["last_seen_visibility"] == "nobody":
@@ -2772,6 +2907,63 @@ def get_shared_conversation_user_ids(user_id: int) -> list[int]:
     return [int(r["user_id"]) for r in rows]
 
 
+def create_or_get_direct_conversation(user_id: int, target_user_id: int) -> dict[str, Any]:
+    """V1 direct conversation creation/lookup with block/privacy checks and Message Requests routing."""
+    if user_id == target_user_id:
+        raise ValueError("Cannot start a direct message with yourself.")
+    target = get_user_by_id(target_user_id)
+    if target is None or not target["is_active"]:
+        raise ValueError("User not found.")
+    if _is_blocked_between(user_id, target_user_id):
+        raise PermissionError("Cannot message a blocked user.")
+    t_settings = get_user_settings(target_user_id)
+    if t_settings["who_can_message"] == "contacts" and not _is_in_contacts(target_user_id, user_id) and not are_friends(user_id, target_user_id):
+        raise PermissionError("This user only accepts messages from friends or contacts.")
+
+    target_is_req = is_restricted(target_user_id, user_id) or (
+        not are_friends(user_id, target_user_id) and not _is_in_contacts(target_user_id, user_id)
+    )
+    dm_key = f"{min(user_id, target_user_id)}:{max(user_id, target_user_id)}"
+    existing = _run_query("SELECT * FROM conversations WHERE dm_key = ?", (dm_key,), fetch="one")
+    if existing is not None:
+        cid = int(existing["id"])
+        add_conversation_member(cid, user_id, is_request=False)
+        add_conversation_member(cid, target_user_id, is_request=target_is_req)
+        # Re-open thread on initiator's side if previously deleted
+        _run_query(
+            "UPDATE conversation_members SET thread_deleted_at = NULL, is_request = 0 WHERE conversation_id = ? AND user_id = ?",
+            (cid, user_id),
+        )
+        return get_conversation_for_user(cid, user_id) or dict(existing)
+
+    now = int(time.time())
+    if _use_postgres():
+        r = _run_query(
+            """
+            INSERT INTO conversations (type, dm_key, name, description, avatar_color, created_by, created_at)
+            VALUES ('dm', ?, '', '', 0, ?, ?) RETURNING id
+            """,
+            (dm_key, user_id, now),
+            fetch="one",
+        )
+        cid = int(r["id"])
+    else:
+        cid = int(
+            _run_query(
+                """
+                INSERT INTO conversations (type, dm_key, name, description, avatar_color, created_by, created_at)
+                VALUES ('dm', ?, '', '', 0, ?, ?)
+                """,
+                (dm_key, user_id, now),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+    add_conversation_member(cid, user_id, is_request=False)
+    add_conversation_member(cid, target_user_id, is_request=target_is_req)
+    return get_conversation_for_user(cid, user_id) or {"id": cid, "type": "dm", "dm_key": dm_key}
+
+
 def _hydrate_conversation_rows(
     user_id: int,
     rows: list[dict[str, Any]],
@@ -2779,11 +2971,16 @@ def _hydrate_conversation_rows(
 ) -> list[dict[str, Any]]:
     online_set = online_user_ids or set()
     my_settings = get_user_settings(user_id)
-    nick_map = get_contact_nickname_map(user_id)
+    contact_nick_map = get_contact_nickname_map(user_id)
     out = []
     for r in rows:
         cid = int(r["id"])
+        del_before = int(r.get("deleted_before_id") or 0)
+        thread_deleted = r.get("thread_deleted_at") is not None
         member_ids = get_conversation_member_ids(cid)
+        conv_nick_map = get_conversation_member_nicknames(cid)
+        nick_map = {**contact_nick_map, **conv_nick_map}
+
         last_msg = None
         lm = _run_query(
             """
@@ -2791,17 +2988,25 @@ def _hydrate_conversation_rows(
             FROM messages m
             LEFT JOIN users u ON u.id = m.sender_id
             LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
-            WHERE m.conversation_id = ? AND mh.message_id IS NULL
+            WHERE m.conversation_id = ? AND m.id > ? AND mh.message_id IS NULL
             ORDER BY m.id DESC
             LIMIT 1
             """,
-            (user_id, cid),
+            (user_id, cid, del_before),
             fetch="one",
         )
+        if thread_deleted and lm is None:
+            # User deleted this thread and no newer messages arrived since
+            continue
+
         if lm is not None:
             tick = None
             if int(lm["sender_id"]) == user_id:
                 allow_read = bool(my_settings["read_receipts"])
+                if r["type"] == "dm":
+                    other_ids_chk = [uid for uid in member_ids if uid != user_id]
+                    if other_ids_chk and is_restricted(other_ids_chk[0], user_id):
+                        allow_read = False
                 tick = get_message_tick_status(int(lm["id"]), user_id, member_ids, allow_read_ticks=allow_read)
             att = _parse_attachment(lm.get("attachment_json")) if lm["deleted_at"] is None else None
             is_e2ee_msg = bool(lm.get("e2ee"))
@@ -2825,12 +3030,14 @@ def _hydrate_conversation_rows(
                 "kind": lm["kind"],
                 "e2ee": is_e2ee_msg,
                 "deleted": lm["deleted_at"] is not None,
+                "mentions": _parse_json_list(lm.get("mentions_json")),
                 "envelope": None if lm["deleted_at"] is not None else _parse_attachment(lm.get("envelope")),
                 "attachment": att,
                 "ts": int(lm["ts"]),
                 "tick": tick,
             }
 
+        unread_after_id = max(int(r["last_read_message_id"] or 0), del_before)
         unread_row = _run_query(
             """
             SELECT COUNT(*) AS cnt
@@ -2839,9 +3046,13 @@ def _hydrate_conversation_rows(
             WHERE m.conversation_id = ? AND m.id > ? AND m.sender_id != ? AND m.deleted_at IS NULL
                   AND mh.message_id IS NULL
             """,
-            (user_id, cid, int(r["last_read_message_id"] or 0), user_id),
+            (user_id, cid, unread_after_id, user_id),
             fetch="one",
         )
+        raw_unread = int(unread_row["cnt"]) if unread_row else 0
+        is_unread_marked = bool(r.get("is_unread_marked"))
+        unread_count = max(raw_unread, 1) if is_unread_marked else raw_unread
+
         other_user = None
         if last_msg is not None:
             sid = last_msg["sender_id"]
@@ -2868,14 +3079,16 @@ def _hydrate_conversation_rows(
                         "online": (ou["id"] in online_set) if vis else False,
                         "last_seen_at": ou["last_seen_at"] if vis else None,
                         "is_blocked_by_me": is_blocked(user_id, ou["id"]),
+                        "is_restricted_by_me": is_restricted(user_id, ou["id"]),
+                        "is_friend": are_friends(user_id, ou["id"]),
                     }
 
         member_reads: list[dict[str, Any]] = []
-        if my_settings.get("read_receipts", True):
+        if my_settings.get("read_receipts", True) and not bool(r.get("is_request")):
             mr_rows = _run_query(
                 """
-                SELECT cm.user_id, cm.last_read_message_id, u.username, u.display_name,
-                       u.avatar_color, u.avatar_data
+                SELECT cm.user_id, cm.last_read_message_id, cm.is_request AS m_req,
+                       u.username, u.display_name, u.avatar_color, u.avatar_data
                 FROM conversation_members cm
                 JOIN users u ON u.id = cm.user_id
                 WHERE cm.conversation_id = ? AND cm.user_id != ? AND cm.last_read_message_id > 0
@@ -2886,6 +3099,8 @@ def _hydrate_conversation_rows(
             for mr in mr_rows:
                 muid = int(mr["user_id"])
                 if _is_blocked_between(user_id, muid):
+                    continue
+                if bool(mr.get("m_req")) or is_restricted(muid, user_id):
                     continue
                 if not get_user_settings(muid).get("read_receipts", True):
                     continue
@@ -2910,14 +3125,21 @@ def _hydrate_conversation_rows(
                 "type": r["type"],
                 "e2ee": dm_e2ee,
                 "name": r["name"],
+                "title": r["name"],
                 "description": r["description"],
                 "avatar_color": int(r["avatar_color"]),
+                "avatar_data": r.get("avatar_url"),
+                "avatar_url": r.get("avatar_url"),
                 "invite_code": r["invite_code"],
                 "pinned": bool(r["pinned"]),
+                "is_pinned": bool(r["pinned"]),
                 "archived": bool(r["archived"]),
+                "is_archived": bool(r["archived"]),
+                "is_unread_marked": is_unread_marked,
+                "is_request": bool(r.get("is_request")),
                 "muted_until": r["muted_until"],
                 "last_read_message_id": int(r["last_read_message_id"] or 0),
-                "unread_count": int(unread_row["cnt"]) if unread_row else 0,
+                "unread_count": unread_count,
                 "last_message": last_msg,
                 "other_user": other_user,
                 "member_count": len(member_ids),
@@ -2934,13 +3156,15 @@ def _hydrate_conversation_rows(
 
 
 def list_user_conversations(user_id: int, online_user_ids: set[int] | None = None) -> list[dict[str, Any]]:
-    """List conversations for user_id ordered pinned first then last_message_id desc."""
+    """List accepted conversations for user_id ordered pinned first then last_message_id desc."""
     rows = _run_query(
         """
-        SELECT c.*, cm.role AS my_role, cm.last_read_message_id, cm.muted_until, cm.pinned, cm.archived
+        SELECT c.*, cm.role AS my_role, cm.last_read_message_id, cm.muted_until,
+               cm.pinned, cm.archived, cm.is_unread_marked, cm.is_request,
+               cm.deleted_before_id, cm.thread_deleted_at
         FROM conversations c
         JOIN conversation_members cm ON cm.conversation_id = c.id
-        WHERE cm.user_id = ?
+        WHERE cm.user_id = ? AND COALESCE(cm.is_request, 0) = 0
         ORDER BY cm.pinned DESC, COALESCE(c.last_message_id, 0) DESC, c.id DESC
         """,
         (user_id,),
@@ -2954,10 +3178,21 @@ def list_user_conversations_paged(
     online_user_ids: set[int] | None = None,
     cursor: str | None = None,
     limit: int = 30,
+    folder: str | None = None,
 ) -> dict[str, Any]:
     """Keyset cursor-paginated conversations list returning {items, next_cursor}."""
     limit = max(1, min(100, int(limit)))
     params: list[Any] = [user_id]
+    folder_clean = (folder or "all").strip().lower()
+    if folder_clean == "requests":
+        folder_sql = "AND COALESCE(cm.is_request, 0) = 1"
+    elif folder_clean == "inbox":
+        folder_sql = "AND COALESCE(cm.is_request, 0) = 0 AND cm.archived = 0"
+    elif folder_clean == "archived":
+        folder_sql = "AND COALESCE(cm.is_request, 0) = 0 AND cm.archived = 1"
+    else:
+        folder_sql = "AND COALESCE(cm.is_request, 0) = 0"
+
     cursor_sql = ""
     if cursor:
         parts = str(cursor).split(":")
@@ -2978,10 +3213,12 @@ def list_user_conversations_paged(
     params.append(limit + 1)
     rows = _run_query(
         f"""
-        SELECT c.*, cm.role AS my_role, cm.last_read_message_id, cm.muted_until, cm.pinned, cm.archived
+        SELECT c.*, cm.role AS my_role, cm.last_read_message_id, cm.muted_until,
+               cm.pinned, cm.archived, cm.is_unread_marked, cm.is_request,
+               cm.deleted_before_id, cm.thread_deleted_at
         FROM conversations c
         JOIN conversation_members cm ON cm.conversation_id = c.id
-        WHERE cm.user_id = ? {cursor_sql}
+        WHERE cm.user_id = ? {folder_sql} {cursor_sql}
         ORDER BY cm.pinned DESC, COALESCE(c.last_message_id, 0) DESC, c.id DESC
         LIMIT ?
         """,
@@ -3004,9 +3241,15 @@ def get_conversation_messages(
     before_id: int | None = None,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
-    """Cursor-paged messages (newest first) for a conversation, skipping hidden for user_id."""
+    """Cursor-paged messages (newest first) for a conversation, skipping hidden & deleted-thread history."""
     limit = max(1, min(100, limit))
-    params: list[Any] = [user_id, conversation_id]
+    cm_row = _run_query(
+        "SELECT deleted_before_id FROM conversation_members WHERE conversation_id = ? AND user_id = ?",
+        (conversation_id, user_id),
+        fetch="one",
+    )
+    del_before = int(cm_row["deleted_before_id"] or 0) if cm_row and cm_row.get("deleted_before_id") is not None else 0
+    params: list[Any] = [user_id, conversation_id, del_before]
     before_sql = ""
     if before_id is not None:
         before_sql = "AND m.id < ?"
@@ -3019,7 +3262,7 @@ def get_conversation_messages(
         FROM messages m
         LEFT JOIN users u ON u.id = m.sender_id
         LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
-        WHERE m.conversation_id = ? AND mh.message_id IS NULL {before_sql}
+        WHERE m.conversation_id = ? AND m.id > ? AND mh.message_id IS NULL {before_sql}
         ORDER BY m.id DESC
         LIMIT ?
         """,
@@ -3028,7 +3271,7 @@ def get_conversation_messages(
     )
     member_ids = get_conversation_member_ids(conversation_id)
     my_rr = get_user_settings(user_id)["read_receipts"]
-    nick_map = get_contact_nickname_map(user_id)
+    nick_map = {**get_contact_nickname_map(user_id), **get_conversation_member_nicknames(conversation_id)}
     blocked_ids = get_blocked_user_ids(user_id)
     out = []
     for r in rows:
@@ -3036,7 +3279,12 @@ def get_conversation_messages(
         sid = int(r["sender_id"])
         tick = None
         if sid == user_id:
-            tick = get_message_tick_status(mid, user_id, member_ids, allow_read_ticks=my_rr)
+            allow_read = bool(my_rr)
+            if len(member_ids) == 2:
+                other_id = next((m for m in member_ids if m != user_id), None)
+                if other_id and is_restricted(other_id, user_id):
+                    allow_read = False
+            tick = get_message_tick_status(mid, user_id, member_ids, allow_read_ticks=allow_read)
         is_del = r["deleted_at"] is not None
         uname = r["sender_username"] or "system"
         dname = r["sender_display_name"] or uname
@@ -3059,6 +3307,7 @@ def get_conversation_messages(
                 "text": "This message was deleted" if is_del else (None if is_e2ee_row else (r["text"] or "")),
                 "content": "This message was deleted" if is_del else (None if is_e2ee_row else (r["text"] or "")),
                 "attachment": None if is_del else _parse_attachment(r.get("attachment_json")),
+                "mentions": [] if is_del else _parse_json_list(r.get("mentions_json")),
                 "deleted": is_del,
                 "deleted_for_all_at": r.get("deleted_for_all_at") or r.get("deleted_at"),
                 "deleted_by": r.get("deleted_by"),
@@ -3701,6 +3950,12 @@ def toggle_message_reaction(message_id: int, user_id: int, emoji: str) -> tuple[
 
 def get_pinned_messages(conversation_id: int, user_id: int) -> list[dict[str, Any]]:
     """Return pinned non-deleted, non-hidden messages for conversation_id (newest pinned first)."""
+    cm_row = _run_query(
+        "SELECT deleted_before_id FROM conversation_members WHERE conversation_id = ? AND user_id = ?",
+        (conversation_id, user_id),
+        fetch="one",
+    )
+    del_before = int(cm_row["deleted_before_id"] or 0) if cm_row and cm_row.get("deleted_before_id") is not None else 0
     rows = _run_query(
         """
         SELECT m.id, m.conversation_id, m.sender_id, m.kind, m.text, m.e2ee, m.ts,
@@ -3709,11 +3964,11 @@ def get_pinned_messages(conversation_id: int, user_id: int) -> list[dict[str, An
         FROM messages m
         LEFT JOIN users u ON u.id = m.sender_id
         LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
-        WHERE m.conversation_id = ? AND m.pinned_at IS NOT NULL AND m.deleted_at IS NULL
+        WHERE m.conversation_id = ? AND m.id > ? AND m.pinned_at IS NOT NULL AND m.deleted_at IS NULL
               AND mh.message_id IS NULL
         ORDER BY m.pinned_at DESC, m.id DESC
         """,
-        (user_id, conversation_id),
+        (user_id, conversation_id, del_before),
         fetch="all",
     )
     out: list[dict[str, Any]] = []
@@ -3914,12 +4169,28 @@ def _can_invite_user(actor_id: int, target_id: int) -> bool:
     return True
 
 
+def _clean_group_avatar_url(url: str | None) -> str | None:
+    if url is None:
+        return None
+    s = str(url).strip()
+    if not s:
+        return ""
+    if s.startswith("data:image/"):
+        if len(s) > 220_000:
+            raise ValueError("Avatar image exceeds 200 KB.")
+        return s
+    if s.startswith(("https://", "http://", "/api/files/", "/static/")):
+        return s[:1000]
+    raise ValueError("Invalid avatar_url format.")
+
+
 def create_group_conversation(
     creator_id: int,
     name: str,
     description: str = "",
     member_ids: list[int] | None = None,
     avatar_color: int = 0,
+    avatar_url: str | None = None,
 ) -> dict[str, Any]:
     """Create a group conversation, add eligible members, and save creation system message."""
     clean_name = clean_unicode_name(name)
@@ -3927,6 +4198,7 @@ def create_group_conversation(
         raise ValueError("Group name must be 1 to 40 characters.")
     clean_desc = clean_unicode_name(description)[:200]
     color = max(0, min(9, int(avatar_color or 0)))
+    clean_av = _clean_group_avatar_url(avatar_url) or None
     max_members = int(get_setting("max_group_members"))
 
     now = int(time.time())
@@ -3934,11 +4206,11 @@ def create_group_conversation(
     if _use_postgres():
         r = _run_query(
             """
-            INSERT INTO conversations (type, name, description, avatar_color, created_by, created_at, invite_code, announce_only, admins_edit_only)
-            VALUES ('group', ?, ?, ?, ?, ?, ?, 0, 1)
+            INSERT INTO conversations (type, name, description, avatar_color, avatar_url, created_by, created_at, invite_code, announce_only, admins_edit_only)
+            VALUES ('group', ?, ?, ?, ?, ?, ?, ?, 0, 1)
             RETURNING id
             """,
-            (clean_name, clean_desc, color, creator_id, now, inv),
+            (clean_name, clean_desc, color, clean_av, creator_id, now, inv),
             fetch="one",
         )
         gid = int(r["id"])
@@ -3946,10 +4218,10 @@ def create_group_conversation(
         gid = int(
             _run_query(
                 """
-                INSERT INTO conversations (type, name, description, avatar_color, created_by, created_at, invite_code, announce_only, admins_edit_only)
-                VALUES ('group', ?, ?, ?, ?, ?, ?, 0, 1)
+                INSERT INTO conversations (type, name, description, avatar_color, avatar_url, created_by, created_at, invite_code, announce_only, admins_edit_only)
+                VALUES ('group', ?, ?, ?, ?, ?, ?, ?, 0, 1)
                 """,
-                (clean_name, clean_desc, color, creator_id, now, inv),
+                (clean_name, clean_desc, color, clean_av, creator_id, now, inv),
                 fetch="lastrowid",
             )
             or 0
@@ -3992,7 +4264,8 @@ def get_group_details(
     nick_map = get_contact_nickname_map(viewer_id)
     rows = _run_query(
         """
-        SELECT cm.user_id, cm.role, cm.joined_at, u.username, u.display_name, u.avatar_color, u.avatar_data
+        SELECT cm.user_id, cm.role, cm.joined_at, cm.nickname AS member_nickname,
+               u.username, u.display_name, u.avatar_color, u.avatar_data
         FROM conversation_members cm
         JOIN users u ON u.id = cm.user_id
         WHERE cm.conversation_id = ? AND u.is_active = 1
@@ -4005,12 +4278,14 @@ def get_group_details(
     for r in rows:
         uid = int(r["user_id"])
         vis = can_see_presence(viewer_id, uid)
+        mnick = str(r.get("member_nickname") or "")
         members.append(
             {
                 "user_id": uid,
                 "username": r["username"],
                 "display_name": r["display_name"],
-                "display_label": nick_map.get(uid) or r["display_name"] or f"@{r['username']}",
+                "nickname": mnick,
+                "display_label": mnick or nick_map.get(uid) or r["display_name"] or f"@{r['username']}",
                 "role": r["role"],
                 "avatar_color": int(r["avatar_color"]),
                 "avatar_data": r["avatar_data"],
@@ -4021,8 +4296,11 @@ def get_group_details(
         "id": int(conv["id"]),
         "type": "group",
         "name": conv["name"],
+        "title": conv["name"],
         "description": conv["description"],
         "avatar_color": int(conv["avatar_color"]),
+        "avatar_url": conv.get("avatar_url"),
+        "avatar_data": conv.get("avatar_url"),
         "invite_code": conv["invite_code"],
         "my_role": conv["my_role"],
         "announce_only": bool(conv.get("announce_only")),
@@ -4034,7 +4312,7 @@ def get_group_details(
 
 
 def update_group_info(group_id: int, actor_id: int, updates: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
-    """Update group name, description, avatar_color, announce_only, admins_edit_only."""
+    """Update group title/name, description, avatar_color, avatar_url, announce_only, admins_edit_only."""
     conv = get_conversation_for_user(group_id, actor_id)
     if conv is None or conv["type"] != "group":
         raise ValueError("Group not found")
@@ -4046,23 +4324,35 @@ def update_group_info(group_id: int, actor_id: int, updates: dict[str, Any]) -> 
     new_name = conv["name"]
     new_desc = conv["description"]
     new_color = int(conv["avatar_color"])
+    new_avatar_url = conv.get("avatar_url")
     new_ann = 1 if bool(conv.get("announce_only")) else 0
     new_aeo = 1 if admins_edit_only else 0
-    sys_text = None
+    sys_texts: list[str] = []
 
-    if "name" in updates and updates["name"] is not None:
-        clean = clean_unicode_name(updates["name"])
+    raw_name = updates["title"] if ("title" in updates and updates["title"] is not None) else updates.get("name")
+    if raw_name is not None:
+        clean = clean_unicode_name(raw_name)
         if len(clean) < 1 or len(clean) > 40:
             raise ValueError("Group name must be 1 to 40 characters.")
         if clean != new_name:
             new_name = clean
             actor = get_user_by_id(actor_id)
             aname = actor["display_name"] if actor else "Someone"
-            sys_text = f"{aname} changed the group name to {new_name}"
+            sys_texts.append(f"{aname} changed the group name to {new_name}")
     if "description" in updates and updates["description"] is not None:
         new_desc = clean_unicode_name(updates["description"])[:200]
     if "avatar_color" in updates and updates["avatar_color"] is not None:
         new_color = max(0, min(9, int(updates["avatar_color"])))
+    if "avatar_url" in updates:
+        if not is_g_admin and admins_edit_only:
+            raise ValueError("Only group admins can edit group info.")
+        cleaned_av = _clean_group_avatar_url(updates["avatar_url"])
+        next_av = cleaned_av if cleaned_av else None
+        if next_av != new_avatar_url:
+            new_avatar_url = next_av
+            actor = get_user_by_id(actor_id)
+            aname = actor["display_name"] if actor else "Someone"
+            sys_texts.append(f"{aname} updated the group photo" if next_av else f"{aname} removed the group photo")
     if "announce_only" in updates and updates["announce_only"] is not None:
         if not is_g_admin:
             raise ValueError("Only group admins can change announcement mode.")
@@ -4075,28 +4365,28 @@ def update_group_info(group_id: int, actor_id: int, updates: dict[str, Any]) -> 
     _run_query(
         """
         UPDATE conversations
-        SET name = ?, description = ?, avatar_color = ?, announce_only = ?, admins_edit_only = ?
+        SET name = ?, description = ?, avatar_color = ?, avatar_url = ?, announce_only = ?, admins_edit_only = ?
         WHERE id = ?
         """,
-        (new_name, new_desc, new_color, new_ann, new_aeo, group_id),
+        (new_name, new_desc, new_color, new_avatar_url, new_ann, new_aeo, group_id),
     )
-    if sys_text:
+    for st in sys_texts:
         save_conv_message(
             group_id,
             actor_id,
-            f"sys-rename-{group_id}-{int(time.time())}-{secrets.token_hex(3)}",
-            sys_text,
+            f"sys-gupd-{group_id}-{int(time.time())}-{secrets.token_hex(3)}",
+            st,
             kind="system",
         )
-    return get_group_details(group_id, actor_id) or {}, sys_text
+    return get_group_details(group_id, actor_id) or {}, (sys_texts[-1] if sys_texts else None)
 
 
 def add_group_members(group_id: int, actor_id: int, user_ids: list[int]) -> tuple[list[int], list[int], list[str]]:
-    """Add members to a group (group admins only). Returns (added_ids, skipped_ids, sys_texts)."""
+    """Add members to a group (group admins, or any member when admins_edit_only is false)."""
     conv = get_conversation_for_user(group_id, actor_id)
     if conv is None or conv["type"] != "group":
         raise ValueError("Group not found")
-    if conv["my_role"] != "admin":
+    if bool(conv.get("admins_edit_only", 1)) and conv["my_role"] != "admin":
         raise ValueError("Only group admins can add members.")
 
     max_members = int(get_setting("max_group_members"))
@@ -4131,7 +4421,7 @@ def add_group_members(group_id: int, actor_id: int, user_ids: list[int]) -> tupl
 
 
 def remove_group_member(group_id: int, actor_id: int, target_user_id: int) -> tuple[str, int | None]:
-    """Remove a member or leave a group. Auto-promotes longest member if last admin leaves."""
+    """Remove a member or leave a group. Auto-promotes oldest remaining member if last admin leaves."""
     conv = get_conversation_for_user(group_id, actor_id)
     if conv is None or conv["type"] != "group":
         raise ValueError("Group not found")
@@ -4153,7 +4443,7 @@ def remove_group_member(group_id: int, actor_id: int, target_user_id: int) -> tu
     )
     if not remaining_admins:
         oldest = _run_query(
-            "SELECT user_id FROM conversation_members WHERE conversation_id = ? ORDER BY joined_at ASC LIMIT 1",
+            "SELECT user_id FROM conversation_members WHERE conversation_id = ? ORDER BY joined_at ASC, user_id ASC LIMIT 1",
             (group_id,),
             fetch="one",
         )
@@ -4182,7 +4472,7 @@ def remove_group_member(group_id: int, actor_id: int, target_user_id: int) -> tu
     return sys_text, promoted_id
 
 
-def set_group_member_role(group_id: int, actor_id: int, target_user_id: int, role: str) -> None:
+def set_group_member_role(group_id: int, actor_id: int, target_user_id: int, role: str) -> str:
     """Promote or demote a group member (group admins only; keeps at least one admin)."""
     conv = get_conversation_for_user(group_id, actor_id)
     if conv is None or conv["type"] != "group":
@@ -4205,6 +4495,529 @@ def set_group_member_role(group_id: int, actor_id: int, target_user_id: int, rol
         "UPDATE conversation_members SET role = ? WHERE conversation_id = ? AND user_id = ?",
         (role, group_id, target_user_id),
     )
+    actor_u = get_user_by_id(actor_id)
+    target_u = get_user_by_id(target_user_id)
+    aname = actor_u["display_name"] if actor_u else "Admin"
+    tname = target_u["display_name"] if target_u else "member"
+    sys_text = f"{aname} made {tname} an admin" if role == "admin" else f"{aname} removed {tname} as admin"
+    save_conv_message(
+        group_id,
+        actor_id,
+        f"sys-role-{group_id}-{target_user_id}-{int(time.time())}-{secrets.token_hex(2)}",
+        sys_text,
+        kind="system",
+    )
+    return sys_text
+
+
+def set_conversation_member_nickname(
+    conv_id: int, actor_id: int, target_user_id: int, nickname: str
+) -> dict[str, Any]:
+    """Set or clear a participant's nickname inside a 1:1 or group conversation."""
+    if not is_conversation_member(conv_id, actor_id) or not is_conversation_member(conv_id, target_user_id):
+        raise ValueError("Conversation or member not found.")
+    clean = clean_unicode_name(nickname)
+    if len(clean) > 30:
+        raise ValueError("Nickname must be 30 characters or less.")
+    val = clean if clean else None
+    _run_query(
+        "UPDATE conversation_members SET nickname = ? WHERE conversation_id = ? AND user_id = ?",
+        (val, conv_id, target_user_id),
+    )
+    actor_u = get_user_by_id(actor_id)
+    target_u = get_user_by_id(target_user_id)
+    aname = actor_u["display_name"] if actor_u else "Someone"
+    tname = target_u["display_name"] if target_u else "user"
+    sys_text = f"{aname} set {tname}'s nickname to {clean}" if clean else f"{aname} cleared {tname}'s nickname"
+    sys_msg, _ = save_conv_message(
+        conv_id,
+        actor_id,
+        f"sys-nick-{conv_id}-{target_user_id}-{int(time.time())}-{secrets.token_hex(2)}",
+        sys_text,
+        kind="system",
+    )
+    return {
+        "conversation_id": conv_id,
+        "user_id": target_user_id,
+        "nickname": clean,
+        "sys_text": sys_text,
+        "sys_msg": sys_msg,
+    }
+
+
+def parse_conversation_mentions(
+    conv_id: int, text: str | None, client_mentions: Any = None
+) -> list[dict[str, Any]]:
+    """Resolve verified [{user_id, username}] mentions from structured input and @username tokens."""
+    members = _run_query(
+        """
+        SELECT cm.user_id, u.username, u.display_name
+        FROM conversation_members cm
+        JOIN users u ON u.id = cm.user_id
+        WHERE cm.conversation_id = ? AND u.is_active = 1
+        """,
+        (conv_id,),
+        fetch="all",
+    )
+    by_id = {int(m["user_id"]): m for m in members}
+    by_uname = {str(m["username"]).lower(): m for m in members}
+    resolved: dict[int, dict[str, Any]] = {}
+
+    if isinstance(client_mentions, list):
+        for item in client_mentions:
+            if not isinstance(item, dict):
+                continue
+            uid = item.get("user_id")
+            if isinstance(uid, int) and uid in by_id:
+                m = by_id[uid]
+                resolved[uid] = {"user_id": uid, "username": m["username"]}
+            elif isinstance(item.get("username"), str):
+                m = by_uname.get(item["username"].lower().lstrip("@"))
+                if m is not None:
+                    mid = int(m["user_id"])
+                    resolved[mid] = {"user_id": mid, "username": m["username"]}
+
+    if text:
+        for match in re.finditer(r"(?<!\w)@([A-Za-z0-9_]{2,32})", text):
+            m = by_uname.get(match.group(1).lower())
+            if m is not None:
+                mid = int(m["user_id"])
+                resolved[mid] = {"user_id": mid, "username": m["username"]}
+
+    return list(resolved.values())
+
+
+def parse_mute_duration(value: Any) -> int | None:
+    """Convert '15m', '1h', '8h', '24h', 'always', None, or epoch int into muted_until value."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError("Invalid muted_until value.")
+    if isinstance(value, (int, float)):
+        v = int(value)
+        if v < 0:
+            raise ValueError("Invalid muted_until timestamp.")
+        return v
+    s = str(value).strip().lower()
+    if s in {"off", "none", "null", "unmute"}:
+        return None
+    if s in {"always", "forever", "0"}:
+        return 0
+    durations = {"15m": 900, "1h": 3600, "8h": 28800, "24h": 86400}
+    if s in durations:
+        return int(time.time()) + durations[s]
+    raise ValueError("muted_until must be '15m', '1h', '8h', '24h', 'always', null, or epoch timestamp.")
+
+
+def update_conversation_preferences(
+    conversation_id: int, user_id: int, updates: dict[str, Any]
+) -> dict[str, Any]:
+    """Update is_pinned, muted_until, is_archived, is_unread_marked for a participant."""
+    cur = get_conversation_for_user(conversation_id, user_id)
+    if cur is None:
+        raise ValueError("Conversation not found")
+
+    pinned = 1 if bool(updates.get("is_pinned", updates.get("pinned", cur["pinned"]))) else 0
+    archived = 1 if bool(updates.get("is_archived", updates.get("archived", cur["archived"]))) else 0
+    unread_marked = 1 if bool(updates.get("is_unread_marked", cur.get("is_unread_marked", False))) else 0
+    if "muted_until" in updates:
+        muted_until = parse_mute_duration(updates["muted_until"])
+    else:
+        muted_until = cur["muted_until"]
+
+    _run_query(
+        """
+        UPDATE conversation_members
+        SET pinned = ?, archived = ?, muted_until = ?, is_unread_marked = ?
+        WHERE conversation_id = ? AND user_id = ?
+        """,
+        (pinned, archived, muted_until, unread_marked, conversation_id, user_id),
+    )
+    updated = get_conversation_for_user(conversation_id, user_id)
+    assert updated is not None
+    return updated
+
+
+def accept_message_request(conversation_id: int, user_id: int) -> dict[str, Any]:
+    """Accept a pending Message Request, moving it into the main inbox and enabling Seen."""
+    cur = get_conversation_for_user(conversation_id, user_id)
+    if cur is None:
+        raise ValueError("Conversation not found")
+    _run_query(
+        "UPDATE conversation_members SET is_request = 0, archived = 0 WHERE conversation_id = ? AND user_id = ?",
+        (conversation_id, user_id),
+    )
+    rows = _run_query(
+        """
+        SELECT c.*, cm.role AS my_role, cm.last_read_message_id, cm.muted_until,
+               cm.pinned, cm.archived, cm.is_unread_marked, cm.is_request,
+               cm.deleted_before_id, cm.thread_deleted_at
+        FROM conversations c
+        JOIN conversation_members cm ON cm.conversation_id = c.id
+        WHERE c.id = ? AND cm.user_id = ?
+        """,
+        (conversation_id, user_id),
+        fetch="all",
+    )
+    hydrated = _hydrate_conversation_rows(user_id, rows)
+    return hydrated[0] if hydrated else cur
+
+
+def delete_conversation_thread_for_user(conversation_id: int, user_id: int) -> None:
+    """Delete conversation thread history for user_id only without affecting other participants."""
+    if not is_conversation_member(conversation_id, user_id):
+        raise ValueError("Conversation not found")
+    max_row = _run_query(
+        "SELECT COALESCE(MAX(id), 0) AS max_id FROM messages WHERE conversation_id = ?",
+        (conversation_id,),
+        fetch="one",
+    )
+    max_id = int(max_row["max_id"]) if max_row and max_row.get("max_id") is not None else 0
+    now = int(time.time())
+    _run_query(
+        """
+        UPDATE conversation_members
+        SET deleted_before_id = ?, thread_deleted_at = ?, pinned = 0, archived = 0,
+            is_unread_marked = 0, is_request = 0
+        WHERE conversation_id = ? AND user_id = ?
+        """,
+        (max_id, now, conversation_id, user_id),
+    )
+
+
+def check_dm_spam_heuristic(sender_id: int, conversation_id: int, text: str | None) -> tuple[bool, bool]:
+    """Check non-friend DM burst spam / repeated URLs. Returns (rate_limited, should_flag_request)."""
+    conv = _run_query("SELECT type FROM conversations WHERE id = ?", (conversation_id,), fetch="one")
+    if not conv or conv["type"] != "dm":
+        return False, False
+    mids = get_conversation_member_ids(conversation_id)
+    other_id = next((m for m in mids if m != sender_id), None)
+    if other_id is None or are_friends(sender_id, other_id) or _is_in_contacts(other_id, sender_id):
+        return False, False
+
+    now = int(time.time())
+    recent = _run_query(
+        """
+        SELECT text, ts FROM messages
+        WHERE conversation_id = ? AND sender_id = ? AND ts >= ?
+        ORDER BY id DESC LIMIT 10
+        """,
+        (conversation_id, sender_id, now - 15),
+        fetch="all",
+    )
+    if len(recent) >= 6:
+        return True, True
+    clean_txt = (text or "").strip().lower()
+    if clean_txt:
+        dup_count = sum(1 for r in recent if (r.get("text") or "").strip().lower() == clean_txt)
+        url_count = len(re.findall(r"https?://\S+", clean_txt))
+        if dup_count >= 2 or url_count >= 2:
+            _run_query(
+                "UPDATE conversation_members SET is_request = 1 WHERE conversation_id = ? AND user_id = ?",
+                (conversation_id, other_id),
+            )
+            return False, True
+    return False, False
+
+
+def _user_rel_card(user_id: int, extra: dict[str, Any] | None = None, online_ids: set[int] | None = None, viewer_id: int | None = None) -> dict[str, Any] | None:
+    u = get_user_by_id(user_id)
+    if u is None or not u["is_active"]:
+        return None
+    onl = False
+    if viewer_id is not None and online_ids is not None and can_see_presence(viewer_id, user_id):
+        onl = user_id in online_ids
+    card = {
+        "user_id": int(u["id"]),
+        "username": u["username"],
+        "display_name": u["display_name"],
+        "avatar_color": int(u["avatar_color"]),
+        "avatar_data": u["avatar_data"],
+        "online": onl,
+    }
+    if extra:
+        card.update(extra)
+    return card
+
+
+def get_relationships(user_id: int, online_user_ids: set[int] | None = None) -> dict[str, Any]:
+    """Return grouped friends, pending_sent, pending_received, blocked, and restricted lists."""
+    rows = _run_query(
+        "SELECT target_user_id, status, created_at FROM relationships WHERE user_id = ? ORDER BY updated_at DESC",
+        (user_id,),
+        fetch="all",
+    )
+    friends: list[dict[str, Any]] = []
+    pending_sent: list[dict[str, Any]] = []
+    pending_received: list[dict[str, Any]] = []
+    for r in rows:
+        tid = int(r["target_user_id"])
+        st = r["status"]
+        card = _user_rel_card(tid, {"status": st, "created_at": int(r["created_at"])}, online_user_ids, user_id)
+        if card is None:
+            continue
+        if st == "friend":
+            friends.append(card)
+        elif st == "pending_sent":
+            pending_sent.append(card)
+        elif st == "pending_received":
+            pending_received.append(card)
+
+    blocked = list_blocks(user_id)
+    res_rows = _run_query(
+        "SELECT target_user_id, created_at FROM restricted_users WHERE owner_id = ? ORDER BY created_at DESC",
+        (user_id,),
+        fetch="all",
+    )
+    restricted = []
+    for r in res_rows:
+        card = _user_rel_card(int(r["target_user_id"]), {"status": "restricted", "created_at": int(r["created_at"])})
+        if card is not None:
+            restricted.append(card)
+
+    return {
+        "friends": friends,
+        "pending_sent": pending_sent,
+        "pending_received": pending_received,
+        "blocked": blocked,
+        "restricted": restricted,
+    }
+
+
+def set_relationship(user_id: int, target_user_id: int, action: str) -> dict[str, Any]:
+    """Update friend request, friendship, block, or restrict relationship."""
+    if user_id == target_user_id:
+        raise ValueError("Cannot modify relationship with yourself.")
+    target = get_user_by_id(target_user_id)
+    if target is None or not target["is_active"]:
+        raise ValueError("User not found.")
+
+    act = (action or "").strip().lower()
+    now = int(time.time())
+
+    if act in {"pending", "friend_request", "request"}:
+        if _is_blocked_between(user_id, target_user_id):
+            raise ValueError("Cannot send friend request to a blocked user.")
+        if are_friends(user_id, target_user_id):
+            return {"status": "friend", "target_user_id": target_user_id}
+        inc = _run_query(
+            "SELECT status FROM relationships WHERE user_id = ? AND target_user_id = ?",
+            (user_id, target_user_id),
+            fetch="one",
+        )
+        if inc and inc["status"] == "pending_received":
+            act = "accept"
+        else:
+            for uid_a, uid_b, st in ((user_id, target_user_id, "pending_sent"), (target_user_id, user_id, "pending_received")):
+                _run_query(
+                    """
+                    INSERT INTO relationships (user_id, target_user_id, status, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id, target_user_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at
+                    """,
+                    (uid_a, uid_b, st, now, now),
+                )
+            return {"status": "pending_sent", "target_user_id": target_user_id}
+
+    if act in {"accept", "friend"}:
+        if _is_blocked_between(user_id, target_user_id):
+            raise ValueError("Cannot accept friend request from a blocked user.")
+        if act == "accept":
+            inc = _run_query(
+                "SELECT status FROM relationships WHERE user_id = ? AND target_user_id = ?",
+                (user_id, target_user_id),
+                fetch="one",
+            )
+            if not inc or inc["status"] not in {"pending_received", "friend"}:
+                raise ValueError("No pending friend request from this user.")
+        for uid_a, uid_b in ((user_id, target_user_id), (target_user_id, user_id)):
+            _run_query(
+                """
+                INSERT INTO relationships (user_id, target_user_id, status, created_at, updated_at)
+                VALUES (?, ?, 'friend', ?, ?)
+                ON CONFLICT(user_id, target_user_id) DO UPDATE SET status = 'friend', updated_at = EXCLUDED.updated_at
+                """,
+                (uid_a, uid_b, now, now),
+            )
+        dm_key = f"{min(user_id, target_user_id)}:{max(user_id, target_user_id)}"
+        dm_row = _run_query("SELECT id FROM conversations WHERE dm_key = ?", (dm_key,), fetch="one")
+        if dm_row is not None:
+            _run_query(
+                "UPDATE conversation_members SET is_request = 0 WHERE conversation_id = ?",
+                (int(dm_row["id"]),),
+            )
+        return {"status": "friend", "target_user_id": target_user_id}
+
+    if act in {"decline", "cancel"}:
+        _run_query(
+            """
+            DELETE FROM relationships
+            WHERE ((user_id = ? AND target_user_id = ?) OR (user_id = ? AND target_user_id = ?))
+              AND status IN ('pending_sent', 'pending_received')
+            """,
+            (user_id, target_user_id, target_user_id, user_id),
+        )
+        return {"status": "none", "target_user_id": target_user_id}
+
+    if act in {"block", "blocked"}:
+        add_block(user_id, target_user_id)
+        _run_query(
+            """
+            DELETE FROM relationships
+            WHERE ((user_id = ? AND target_user_id = ?) OR (user_id = ? AND target_user_id = ?))
+              AND status IN ('pending_sent', 'pending_received')
+            """,
+            (user_id, target_user_id, target_user_id, user_id),
+        )
+        return {"status": "blocked", "target_user_id": target_user_id}
+
+    if act == "unblock":
+        remove_block(user_id, target_user_id)
+        return {"status": "none", "target_user_id": target_user_id}
+
+    if act in {"restrict", "restricted"}:
+        _run_query(
+            """
+            INSERT INTO restricted_users (owner_id, target_user_id, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(owner_id, target_user_id) DO NOTHING
+            """,
+            (user_id, target_user_id, now),
+        )
+        dm_key = f"{min(user_id, target_user_id)}:{max(user_id, target_user_id)}"
+        dm_row = _run_query("SELECT id FROM conversations WHERE dm_key = ?", (dm_key,), fetch="one")
+        if dm_row is not None:
+            _run_query(
+                "UPDATE conversation_members SET is_request = 1 WHERE conversation_id = ? AND user_id = ?",
+                (int(dm_row["id"]), user_id),
+            )
+        return {"status": "restricted", "target_user_id": target_user_id}
+
+    if act == "unrestrict":
+        _run_query(
+            "DELETE FROM restricted_users WHERE owner_id = ? AND target_user_id = ?",
+            (user_id, target_user_id),
+        )
+        return {"status": "none", "target_user_id": target_user_id}
+
+    raise ValueError("Unsupported relationship action.")
+
+
+def remove_relationship(user_id: int, target_user_id: int, kind: str = "all") -> dict[str, bool]:
+    """Remove friendship/pending, block, and/or restrict between user_id and target_user_id."""
+    k = (kind or "all").strip().lower()
+    if k in {"all", "friend", "pending"}:
+        _run_query(
+            "DELETE FROM relationships WHERE (user_id = ? AND target_user_id = ?) OR (user_id = ? AND target_user_id = ?)",
+            (user_id, target_user_id, target_user_id, user_id),
+        )
+    if k in {"all", "block", "blocked"}:
+        remove_block(user_id, target_user_id)
+    if k in {"all", "restrict", "restricted"}:
+        _run_query(
+            "DELETE FROM restricted_users WHERE owner_id = ? AND target_user_id = ?",
+            (user_id, target_user_id),
+        )
+    return {"ok": True}
+
+
+VALID_USER_REPORT_REASONS = frozenset({"spam", "harassment", "scam", "inappropriate", "other"})
+
+
+def create_user_report(
+    reporter_id: int,
+    reason: str,
+    target_user_id: int | None = None,
+    conversation_id: int | None = None,
+    message_id: int | None = None,
+    details: str = "",
+) -> dict[str, Any]:
+    """Submit a user, conversation, or message safety report into user_reports."""
+    clean_reason = (reason or "other").strip().lower()
+    if clean_reason not in VALID_USER_REPORT_REASONS:
+        raise ValueError("Invalid report reason.")
+    if target_user_id is None and conversation_id is None and message_id is None:
+        raise ValueError("Provide target_user_id, conversation_id, or message_id.")
+    if target_user_id is not None and get_user_by_id(int(target_user_id)) is None:
+        raise ValueError("Reported user not found.")
+    if conversation_id is not None and not is_conversation_member(int(conversation_id), reporter_id):
+        raise ValueError("Conversation not found.")
+    if message_id is not None:
+        msg_row = get_message_by_id(int(message_id))
+        if msg_row is None or not is_conversation_member(int(msg_row["conversation_id"]), reporter_id):
+            raise ValueError("Reported message not found.")
+        if target_user_id is None:
+            target_user_id = int(msg_row["sender_id"])
+        if conversation_id is None:
+            conversation_id = int(msg_row["conversation_id"])
+
+    hour_ago = int(time.time()) - 3600
+    cnt_row = _run_query(
+        "SELECT COUNT(*) AS cnt FROM user_reports WHERE reporter_id = ? AND created_at >= ?",
+        (reporter_id, hour_ago),
+        fetch="one",
+    )
+    if cnt_row and int(cnt_row["cnt"]) >= 10:
+        raise ValueError("Report rate limit reached (max 10 reports per hour).")
+
+    now = int(time.time())
+    clean_details = str(details or "").strip()[:1000]
+    if _use_postgres():
+        row = _run_query(
+            """
+            INSERT INTO user_reports (reporter_id, target_user_id, conversation_id, message_id, reason, details, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'open', ?) RETURNING id
+            """,
+            (reporter_id, target_user_id, conversation_id, message_id, clean_reason, clean_details, now),
+            fetch="one",
+        )
+        rid = int(row["id"])
+    else:
+        rid = int(
+            _run_query(
+                """
+                INSERT INTO user_reports (reporter_id, target_user_id, conversation_id, message_id, reason, details, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'open', ?)
+                """,
+                (reporter_id, target_user_id, conversation_id, message_id, clean_reason, clean_details, now),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+    return {
+        "id": rid,
+        "reporter_id": reporter_id,
+        "target_user_id": target_user_id,
+        "conversation_id": conversation_id,
+        "message_id": message_id,
+        "reason": clean_reason,
+        "details": clean_details,
+        "status": "open",
+        "created_at": now,
+    }
+
+
+def list_user_reports(status: str = "") -> list[dict[str, Any]]:
+    """Return read-only safety reports list for admins/moderators."""
+    where_sql = ""
+    params: list[Any] = []
+    if status.strip():
+        where_sql = "WHERE r.status = ?"
+        params.append(status.strip())
+    rows = _run_query(
+        f"""
+        SELECT r.*, rep.username AS reporter_username, tgt.username AS target_username
+        FROM user_reports r
+        LEFT JOIN users rep ON rep.id = r.reporter_id
+        LEFT JOIN users tgt ON tgt.id = r.target_user_id
+        {where_sql}
+        ORDER BY r.id DESC
+        LIMIT 200
+        """,
+        tuple(params),
+        fetch="all",
+    )
+    return [dict(r) for r in rows]
 
 
 def regenerate_group_invite(group_id: int, actor_id: int) -> str:
