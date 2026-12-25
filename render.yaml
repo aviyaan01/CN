@@ -16,7 +16,21 @@ services:
         value: "false"
       - key: DATABASE_URL
         sync: false
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_KEY
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: "netchat-uploads"
+      - key: SERVER_RSA_PRIVATE_KEY
+        sync: false
       - key: ADMIN_PASSWORD
+        sync: false
+      - key: MOD_PASSWORD
         sync: false
       - key: FRONTEND_ORIGINS
         sync: false
