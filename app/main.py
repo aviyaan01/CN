@@ -42,7 +42,7 @@ from app.config import (
     WEB_PORT,
 )
 from app.crypto import load_or_create_server_key
-from app.db import check_db, init_db
+from app.db import init_db
 from app.events import get_app_logs, get_events, log_app, subscribe, unsubscribe
 from app.filetransfer import (
     INLINE_SAFE_MIMES,
@@ -408,8 +408,8 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    """Health check endpoint for Render/Railway and Neon DB connectivity."""
-    return {"status": "ok", "db": "ok" if check_db() else "error"}
+    """Lightweight liveness check for Render and external keep-alive pings."""
+    return {"status": "ok"}
 
 
 @app.get("/")
