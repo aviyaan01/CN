@@ -41,6 +41,7 @@ from app.config import (
 
 _db_lock = threading.Lock()
 _pg_pool: Any = None
+_pg_pool_url: str | None = None
 _pg_pool_lock = threading.Lock()
 _turso_client: Any = None
 _turso_config_key: tuple[str, str] | None = None
@@ -63,36 +64,59 @@ def _sql(query: str) -> str:
 
 
 def _get_pg_pool():
-    """Lazily create and return the psycopg ConnectionPool for Neon Postgres."""
-    global _pg_pool
+    """Lazily create and return the psycopg ConnectionPool for external Postgres."""
+    global _pg_pool, _pg_pool_url
+    url = DATABASE_URL.strip()
     with _pg_pool_lock:
-        if _pg_pool is not None:
+        if _pg_pool is not None and _pg_pool_url == url:
             return _pg_pool
+        if _pg_pool is not None:
+            try:
+                _pg_pool.close()
+            except Exception:
+                pass
+            _pg_pool = None
+            _pg_pool_url = None
         from psycopg.rows import dict_row
         from psycopg_pool import ConnectionPool
 
+        conn_kwargs: dict[str, Any] = {"row_factory": dict_row}
+        url_lower = url.lower()
+        if "sslmode=" not in url_lower:
+            conn_kwargs["sslmode"] = "require"
+        if "connect_timeout=" not in url_lower:
+            conn_kwargs["connect_timeout"] = 10
+
         _pg_pool = ConnectionPool(
-            conninfo=DATABASE_URL,
+            conninfo=url,
             min_size=1,
             max_size=5,
             timeout=10.0,
             open=True,
             check=ConnectionPool.check_connection,
-            kwargs={"sslmode": "require", "row_factory": dict_row},
+            kwargs=conn_kwargs,
         )
+        _pg_pool_url = url
         return _pg_pool
+
+
+def _reset_pg_pool() -> None:
+    """Close and clear the Postgres connection pool safely."""
+    global _pg_pool, _pg_pool_url
+    with _pg_pool_lock:
+        if _pg_pool is not None:
+            try:
+                _pg_pool.close()
+            except Exception:
+                pass
+            _pg_pool = None
+        _pg_pool_url = None
 
 
 @atexit.register
 def _close_pg_pool() -> None:
     """Close the Postgres connection pool cleanly before interpreter shutdown."""
-    global _pg_pool
-    if _pg_pool is not None:
-        try:
-            _pg_pool.close()
-        except Exception:
-            pass
-        _pg_pool = None
+    _reset_pg_pool()
 
 
 def _close_client_safely(client: Any) -> None:
@@ -245,195 +269,109 @@ def _run_query(
                 return res
 
 
-def init_db() -> None:
-    """Create the bans, mutes, messages, and audit_log tables idempotently."""
-    int_type = "BIGINT" if _use_postgres() else "INTEGER"
-    if _use_postgres():
-        _run_query(
-            """
-            CREATE TABLE IF NOT EXISTS bans (
-                nickname TEXT PRIMARY KEY,
-                banned_at BIGINT NOT NULL,
-                banned_by TEXT NOT NULL,
-                last_addr TEXT NOT NULL,
-                reason TEXT NOT NULL DEFAULT '',
-                expires_at BIGINT,
-                banned_by_role TEXT NOT NULL DEFAULT 'admin'
-            )
-            """
+def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
+    """Execute idempotent schema creation and column migrations via `exec_fn`."""
+    int_type = "BIGINT" if is_postgres else "INTEGER"
+    pk_type = "BIGSERIAL PRIMARY KEY" if is_postgres else "INTEGER PRIMARY KEY AUTOINCREMENT"
+
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS bans (
+            nickname TEXT PRIMARY KEY,
+            banned_at {int_type} NOT NULL,
+            banned_by TEXT NOT NULL,
+            last_addr TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            expires_at {int_type},
+            banned_by_role TEXT NOT NULL DEFAULT 'admin'
         )
-        _run_query(
-            """
-            CREATE TABLE IF NOT EXISTS mutes (
-                nickname TEXT PRIMARY KEY,
-                until_ts BIGINT NOT NULL,
-                reason TEXT NOT NULL DEFAULT '',
-                muted_by TEXT NOT NULL
-            )
-            """
+        """
+    )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS mutes (
+            nickname TEXT PRIMARY KEY,
+            until_ts {int_type} NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            muted_by TEXT NOT NULL
         )
-        _run_query(
-            """
-            CREATE TABLE IF NOT EXISTS conversations (
-                id BIGSERIAL PRIMARY KEY,
-                type TEXT NOT NULL,
-                dm_key TEXT UNIQUE,
-                name TEXT NOT NULL DEFAULT '',
-                description TEXT NOT NULL DEFAULT '',
-                avatar_color INTEGER NOT NULL DEFAULT 0,
-                created_by BIGINT NOT NULL DEFAULT 0,
-                created_at BIGINT NOT NULL,
-                invite_code TEXT UNIQUE,
-                last_message_id BIGINT
-            )
-            """
+        """
+    )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS conversations (
+            id {pk_type},
+            type TEXT NOT NULL,
+            dm_key TEXT UNIQUE,
+            name TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            avatar_color INTEGER NOT NULL DEFAULT 0,
+            created_by {int_type} NOT NULL DEFAULT 0,
+            created_at {int_type} NOT NULL,
+            invite_code TEXT UNIQUE,
+            last_message_id {int_type}
         )
-        _run_query(
-            """
-            CREATE TABLE IF NOT EXISTS conversation_members (
-                conversation_id BIGINT NOT NULL,
-                user_id BIGINT NOT NULL,
-                role TEXT NOT NULL DEFAULT 'member',
-                joined_at BIGINT NOT NULL,
-                last_read_message_id BIGINT NOT NULL DEFAULT 0,
-                muted_until BIGINT,
-                pinned INTEGER NOT NULL DEFAULT 0,
-                archived INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (conversation_id, user_id)
-            )
-            """
+        """
+    )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS conversation_members (
+            conversation_id {int_type} NOT NULL,
+            user_id {int_type} NOT NULL,
+            role TEXT NOT NULL DEFAULT 'member',
+            joined_at {int_type} NOT NULL,
+            last_read_message_id {int_type} NOT NULL DEFAULT 0,
+            muted_until {int_type},
+            pinned INTEGER NOT NULL DEFAULT 0,
+            archived INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (conversation_id, user_id)
         )
-        has_conv = _run_query(
-            "SELECT 1 FROM information_schema.columns WHERE table_name = 'messages' AND column_name = 'conversation_id'",
+        """
+    )
+
+    if is_postgres:
+        has_msg_tbl = exec_fn("SELECT to_regclass('messages') AS reg", fetch="one")
+        has_conv = exec_fn(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'messages' AND column_name = 'conversation_id'",
             fetch="one",
         )
-        has_msg_tbl = _run_query("SELECT to_regclass('public.messages') AS reg", fetch="one")
         if has_msg_tbl and has_msg_tbl.get("reg") and has_conv is None:
-            _run_query("DROP TABLE IF EXISTS messages")
-        _run_query(
-            """
-            CREATE TABLE IF NOT EXISTS messages (
-                id BIGSERIAL PRIMARY KEY,
-                conversation_id BIGINT NOT NULL,
-                sender_id BIGINT NOT NULL,
-                client_msg_id TEXT NOT NULL,
-                kind TEXT NOT NULL DEFAULT 'text',
-                text TEXT,
-                reply_to_id BIGINT,
-                ts BIGINT NOT NULL,
-                edited_at BIGINT,
-                deleted_at BIGINT,
-                deleted_by TEXT NOT NULL DEFAULT '',
-                UNIQUE (sender_id, client_msg_id)
-            )
-            """
-        )
-        _run_query(
-            """
-            CREATE TABLE IF NOT EXISTS message_receipts (
-                message_id BIGINT NOT NULL,
-                user_id BIGINT NOT NULL,
-                delivered_at BIGINT,
-                read_at BIGINT,
-                PRIMARY KEY (message_id, user_id)
-            )
-            """
-        )
+            exec_fn("DROP TABLE IF EXISTS messages")
     else:
-        _run_query(
-            """
-            CREATE TABLE IF NOT EXISTS bans (
-                nickname TEXT PRIMARY KEY,
-                banned_at INTEGER NOT NULL,
-                banned_by TEXT NOT NULL,
-                last_addr TEXT NOT NULL,
-                reason TEXT NOT NULL DEFAULT '',
-                expires_at INTEGER,
-                banned_by_role TEXT NOT NULL DEFAULT 'admin'
-            )
-            """
-        )
-        _run_query(
-            """
-            CREATE TABLE IF NOT EXISTS mutes (
-                nickname TEXT PRIMARY KEY,
-                until_ts INTEGER NOT NULL,
-                reason TEXT NOT NULL DEFAULT '',
-                muted_by TEXT NOT NULL
-            )
-            """
-        )
-        _run_query(
-            """
-            CREATE TABLE IF NOT EXISTS conversations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                type TEXT NOT NULL,
-                dm_key TEXT UNIQUE,
-                name TEXT NOT NULL DEFAULT '',
-                description TEXT NOT NULL DEFAULT '',
-                avatar_color INTEGER NOT NULL DEFAULT 0,
-                created_by INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL,
-                invite_code TEXT UNIQUE,
-                last_message_id INTEGER
-            )
-            """
-        )
-        _run_query(
-            """
-            CREATE TABLE IF NOT EXISTS conversation_members (
-                conversation_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                role TEXT NOT NULL DEFAULT 'member',
-                joined_at INTEGER NOT NULL,
-                last_read_message_id INTEGER NOT NULL DEFAULT 0,
-                muted_until INTEGER,
-                pinned INTEGER NOT NULL DEFAULT 0,
-                archived INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (conversation_id, user_id)
-            )
-            """
-        )
-        msg_cols = _run_query("PRAGMA table_info(messages)", fetch="all")
+        msg_cols = exec_fn("PRAGMA table_info(messages)", fetch="all")
         if msg_cols and not any(c["name"] == "conversation_id" for c in msg_cols):
-            _run_query("DROP TABLE IF EXISTS messages")
-        _run_query(
-            """
-            CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                conversation_id INTEGER NOT NULL,
-                sender_id INTEGER NOT NULL,
-                client_msg_id TEXT NOT NULL,
-                kind TEXT NOT NULL DEFAULT 'text',
-                text TEXT,
-                reply_to_id INTEGER,
-                ts INTEGER NOT NULL,
-                edited_at INTEGER,
-                deleted_at INTEGER,
-                deleted_by TEXT NOT NULL DEFAULT '',
-                UNIQUE (sender_id, client_msg_id)
-            )
-            """
-        )
-        _run_query(
-            """
-            CREATE TABLE IF NOT EXISTS message_receipts (
-                message_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                delivered_at INTEGER,
-                read_at INTEGER,
-                PRIMARY KEY (message_id, user_id)
-            )
-            """
-        )
-    _ensure_column("bans", "reason", "TEXT NOT NULL DEFAULT ''")
-    _ensure_column("bans", "expires_at", int_type)
-    _ensure_column("bans", "banned_by_role", "TEXT NOT NULL DEFAULT 'admin'")
-    _ensure_column("conversations", "announce_only", "INTEGER NOT NULL DEFAULT 0")
-    _ensure_column("conversations", "admins_edit_only", "INTEGER NOT NULL DEFAULT 1")
-    _run_query("CREATE INDEX IF NOT EXISTS idx_messages_conv_id ON messages (conversation_id, id)")
+            exec_fn("DROP TABLE IF EXISTS messages")
 
-    _run_query(
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS messages (
+            id {pk_type},
+            conversation_id {int_type} NOT NULL,
+            sender_id {int_type} NOT NULL,
+            client_msg_id TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'text',
+            text TEXT,
+            reply_to_id {int_type},
+            ts {int_type} NOT NULL,
+            edited_at {int_type},
+            deleted_at {int_type},
+            deleted_by TEXT NOT NULL DEFAULT '',
+            UNIQUE (sender_id, client_msg_id)
+        )
+        """
+    )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS message_receipts (
+            message_id {int_type} NOT NULL,
+            user_id {int_type} NOT NULL,
+            delivered_at {int_type},
+            read_at {int_type},
+            PRIMARY KEY (message_id, user_id)
+        )
+        """
+    )
+    exec_fn(
         f"""
         CREATE TABLE IF NOT EXISTS rooms_meta (
             name TEXT PRIMARY KEY,
@@ -446,7 +384,7 @@ def init_db() -> None:
         )
         """
     )
-    _run_query(
+    exec_fn(
         """
         INSERT INTO rooms_meta (name, topic, locked, read_only, max_users, created_by, created_at)
         VALUES (?, '', 0, 0, 0, 'system', ?)
@@ -454,9 +392,7 @@ def init_db() -> None:
         """,
         ("general", int(time.time())),
     )
-
-    pk_type = "BIGSERIAL PRIMARY KEY" if _use_postgres() else "INTEGER PRIMARY KEY AUTOINCREMENT"
-    _run_query(
+    exec_fn(
         f"""
         CREATE TABLE IF NOT EXISTS reports (
             id {pk_type},
@@ -472,7 +408,7 @@ def init_db() -> None:
         )
         """
     )
-    _run_query(
+    exec_fn(
         f"""
         CREATE TABLE IF NOT EXISTS word_filter (
             word TEXT PRIMARY KEY,
@@ -482,7 +418,7 @@ def init_db() -> None:
         )
         """
     )
-    _run_query(
+    exec_fn(
         f"""
         CREATE TABLE IF NOT EXISTS announcements (
             id {pk_type},
@@ -494,39 +430,22 @@ def init_db() -> None:
         )
         """
     )
-
-    if _use_postgres():
-        _run_query(
-            """
-            CREATE TABLE IF NOT EXISTS audit_log (
-                id BIGSERIAL PRIMARY KEY,
-                ts BIGINT NOT NULL,
-                actor_role TEXT NOT NULL,
-                actor_label TEXT NOT NULL,
-                action TEXT NOT NULL,
-                target TEXT NOT NULL,
-                detail TEXT NOT NULL,
-                ip TEXT NOT NULL
-            )
-            """
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id {pk_type},
+            ts {int_type} NOT NULL,
+            actor_role TEXT NOT NULL,
+            actor_label TEXT NOT NULL,
+            action TEXT NOT NULL,
+            target TEXT NOT NULL,
+            detail TEXT NOT NULL,
+            ip TEXT NOT NULL
         )
-    else:
-        _run_query(
-            """
-            CREATE TABLE IF NOT EXISTS audit_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts INTEGER NOT NULL,
-                actor_role TEXT NOT NULL,
-                actor_label TEXT NOT NULL,
-                action TEXT NOT NULL,
-                target TEXT NOT NULL,
-                detail TEXT NOT NULL,
-                ip TEXT NOT NULL
-            )
-            """
-        )
-    _run_query("CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log (ts DESC)")
-    _run_query(
+        """
+    )
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log (ts DESC)")
+    exec_fn(
         f"""
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
@@ -536,7 +455,7 @@ def init_db() -> None:
         )
         """
     )
-    _run_query(
+    exec_fn(
         f"""
         CREATE TABLE IF NOT EXISTS files (
             id TEXT PRIMARY KEY,
@@ -549,7 +468,7 @@ def init_db() -> None:
         )
         """
     )
-    _run_query(
+    exec_fn(
         f"""
         CREATE TABLE IF NOT EXISTS users (
             id {pk_type},
@@ -569,7 +488,7 @@ def init_db() -> None:
         )
         """
     )
-    _run_query(
+    exec_fn(
         f"""
         CREATE TABLE IF NOT EXISTS user_settings (
             user_id {int_type} PRIMARY KEY,
@@ -580,7 +499,7 @@ def init_db() -> None:
         )
         """
     )
-    _run_query(
+    exec_fn(
         f"""
         CREATE TABLE IF NOT EXISTS sessions (
             id {pk_type},
@@ -594,9 +513,9 @@ def init_db() -> None:
         )
         """
     )
-    _run_query("CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions (user_id)")
-    _run_query("CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions (token_hash)")
-    _run_query(
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions (user_id)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions (token_hash)")
+    exec_fn(
         f"""
         CREATE TABLE IF NOT EXISTS message_hidden (
             user_id {int_type} NOT NULL,
@@ -605,7 +524,7 @@ def init_db() -> None:
         )
         """
     )
-    _run_query(
+    exec_fn(
         f"""
         CREATE TABLE IF NOT EXISTS message_edits (
             id {pk_type},
@@ -615,7 +534,7 @@ def init_db() -> None:
         )
         """
     )
-    _run_query(
+    exec_fn(
         f"""
         CREATE TABLE IF NOT EXISTS reactions (
             message_id {int_type} NOT NULL,
@@ -626,7 +545,7 @@ def init_db() -> None:
         )
         """
     )
-    _run_query(
+    exec_fn(
         f"""
         CREATE TABLE IF NOT EXISTS contacts (
             owner_id {int_type} NOT NULL,
@@ -637,7 +556,7 @@ def init_db() -> None:
         )
         """
     )
-    _run_query(
+    exec_fn(
         f"""
         CREATE TABLE IF NOT EXISTS blocks (
             blocker_id {int_type} NOT NULL,
@@ -647,22 +566,7 @@ def init_db() -> None:
         )
         """
     )
-    # Phase A: idempotent migrations for conversation-aware files & attachments
-    _ensure_column("files", "conversation_id", int_type)
-    _ensure_column("files", "message_id", int_type)
-    _ensure_column("files", "uploader_id", int_type)
-    _ensure_column("files", "mime", "TEXT NOT NULL DEFAULT 'application/octet-stream'")
-    _ensure_column("files", "sha256", "TEXT NOT NULL DEFAULT ''")
-    _ensure_column("files", "kind", "TEXT NOT NULL DEFAULT 'file'")
-    _ensure_column("files", "duration", "REAL")
-    _ensure_column("files", "width", "INTEGER")
-    _ensure_column("files", "height", "INTEGER")
-    _ensure_column("files", "thumb", "TEXT")
-    _ensure_column("files", "created_at", int_type)
-    _ensure_column("files", "deleted_at", int_type)
-    _ensure_column("messages", "attachment_json", "TEXT")
-    # Phase B: E2EE user keys, message envelope columns, and report evidence
-    _run_query(
+    exec_fn(
         f"""
         CREATE TABLE IF NOT EXISTS user_keys (
             id {pk_type},
@@ -678,37 +582,108 @@ def init_db() -> None:
         )
         """
     )
-    _run_query("CREATE INDEX IF NOT EXISTS idx_user_keys_uid ON user_keys (user_id, revoked_at)")
-    _ensure_column("messages", "e2ee", "INTEGER NOT NULL DEFAULT 0")
-    _ensure_column("messages", "envelope", "TEXT")
-    _ensure_column("messages", "key_id", "TEXT")
-    _ensure_column("reports", "is_e2ee", "INTEGER NOT NULL DEFAULT 0")
-    _ensure_column("reports", "evidence", "TEXT")
+
+    existing_cols: set[tuple[str, str]] | None = None
+    if is_postgres:
+        col_rows = exec_fn(
+            "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = current_schema()",
+            fetch="all",
+        )
+        existing_cols = {(r["table_name"], r["column_name"]) for r in col_rows}
+
+    def _migrate_col(table: str, column: str, col_def: str) -> None:
+        _ensure_column(table, column, col_def, existing_cols=existing_cols, exec_fn=exec_fn)
+
+    _migrate_col("bans", "reason", "TEXT NOT NULL DEFAULT ''")
+    _migrate_col("bans", "expires_at", int_type)
+    _migrate_col("bans", "banned_by_role", "TEXT NOT NULL DEFAULT 'admin'")
+    _migrate_col("conversations", "announce_only", "INTEGER NOT NULL DEFAULT 0")
+    _migrate_col("conversations", "admins_edit_only", "INTEGER NOT NULL DEFAULT 1")
+    # Phase A: idempotent migrations for conversation-aware files & attachments
+    _migrate_col("files", "conversation_id", int_type)
+    _migrate_col("files", "message_id", int_type)
+    _migrate_col("files", "uploader_id", int_type)
+    _migrate_col("files", "mime", "TEXT NOT NULL DEFAULT 'application/octet-stream'")
+    _migrate_col("files", "sha256", "TEXT NOT NULL DEFAULT ''")
+    _migrate_col("files", "kind", "TEXT NOT NULL DEFAULT 'file'")
+    _migrate_col("files", "duration", "REAL")
+    _migrate_col("files", "width", "INTEGER")
+    _migrate_col("files", "height", "INTEGER")
+    _migrate_col("files", "thumb", "TEXT")
+    _migrate_col("files", "created_at", int_type)
+    _migrate_col("files", "deleted_at", int_type)
+    _migrate_col("messages", "attachment_json", "TEXT")
+    # Phase B: E2EE user keys, message envelope columns, and report evidence
+    _migrate_col("messages", "e2ee", "INTEGER NOT NULL DEFAULT 0")
+    _migrate_col("messages", "envelope", "TEXT")
+    _migrate_col("messages", "key_id", "TEXT")
+    _migrate_col("reports", "is_e2ee", "INTEGER NOT NULL DEFAULT 0")
+    _migrate_col("reports", "evidence", "TEXT")
+
+    if is_postgres:
+        nullable_row = exec_fn(
+            "SELECT is_nullable FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'messages' AND column_name = 'text'",
+            fetch="one",
+        )
+        if nullable_row and nullable_row.get("is_nullable") == "NO":
+            exec_fn("ALTER TABLE messages ALTER COLUMN text DROP NOT NULL")
+
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_messages_conv_id ON messages (conversation_id, id)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_user_keys_uid ON user_keys (user_id, revoked_at)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_files_conv ON files (conversation_id, created_at DESC)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_files_msg ON files (message_id)")
+
+
+def init_db() -> None:
+    """Create all tables, indexes, and idempotent column migrations."""
     if _use_postgres():
-        try:
-            _run_query("ALTER TABLE messages ALTER COLUMN text DROP NOT NULL")
-        except Exception:
-            pass
-    _run_query("CREATE INDEX IF NOT EXISTS idx_files_conv ON files (conversation_id, created_at DESC)")
-    _run_query("CREATE INDEX IF NOT EXISTS idx_files_msg ON files (message_id)")
+        pool = _get_pg_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                def _pg_exec(query: str, params: tuple[Any, ...] = (), *, fetch: str = "none") -> Any:
+                    cur.execute(_sql(query), params)
+                    if fetch == "one":
+                        return cur.fetchone()
+                    if fetch == "all":
+                        return cur.fetchall()
+                    return None
+
+                _init_schema(_pg_exec, is_postgres=True)
+            conn.commit()
+    else:
+        _init_schema(_run_query, is_postgres=False)
+
     invalidate_settings_cache()
     ensure_lobby_conversation()
 
 
-def _ensure_column(table: str, column: str, col_def: str) -> None:
-    """Idempotently add a column to a table on both SQLite and Postgres."""
+def _ensure_column(
+    table: str,
+    column: str,
+    col_def: str,
+    *,
+    existing_cols: set[tuple[str, str]] | None = None,
+    exec_fn: Any = None,
+) -> None:
+    """Idempotently add a column to a table on SQLite, Turso, and Postgres."""
+    runner = exec_fn or _run_query
     if _use_postgres():
-        exists = _run_query(
-            "SELECT 1 FROM information_schema.columns WHERE table_name = ? AND column_name = ?",
-            (table, column),
-            fetch="one",
-        )
-        if exists is None:
-            _run_query(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {col_def}")
+        if existing_cols is not None:
+            if (table, column) in existing_cols:
+                return
+        else:
+            exists = runner(
+                "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?",
+                (table, column),
+                fetch="one",
+            )
+            if exists is not None:
+                return
+        runner(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {col_def}")
     else:
-        cols = _run_query(f"PRAGMA table_info({table})", fetch="all")
+        cols = runner(f"PRAGMA table_info({table})", fetch="all")
         if not any(c["name"] == column for c in cols):
-            _run_query(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+            runner(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
 
 
 def check_db() -> bool:
@@ -3381,19 +3356,20 @@ def get_conversation_media(
     """Return media, files, or links shared in a conversation (newest first)."""
     limit = max(1, min(100, limit))
     params: list[Any] = [user_id, conversation_id]
-    before_sql = ""
-    if before_id is not None:
-        before_sql = "AND m.id < ?"
-        params.append(before_id)
-
     clean_kind = (kind or "").strip().lower()
     if clean_kind == "links":
-        where_extra = "AND (m.text LIKE '%http://%' OR m.text LIKE '%https://%')"
+        where_extra = "AND (m.text LIKE ? OR m.text LIKE ?)"
+        params.extend(["%http://%", "%https://%"])
         fetch_limit = limit
     else:
         where_extra = "AND m.kind = 'file' AND m.attachment_json IS NOT NULL"
         # Fetch extra rows when filtering by sub-kind in Python (works identically on SQLite & Postgres)
         fetch_limit = limit * 4 if clean_kind in {"media", "files", "image", "video", "audio", "voice", "file"} else limit
+
+    before_sql = ""
+    if before_id is not None:
+        before_sql = "AND m.id < ?"
+        params.append(before_id)
 
     params.append(fetch_limit)
     rows = _run_query(
