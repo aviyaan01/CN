@@ -8,6 +8,7 @@ signed short-lived media URL tokens, and .part cleanup on cancel/disconnect/expi
 import base64
 import hashlib
 import hmac
+import io
 import os
 from pathlib import Path
 import re
@@ -15,14 +16,19 @@ import secrets
 import threading
 import time
 from typing import Any
+from urllib.parse import quote
 import zlib
 
+import httpx
+
+from app import config as _config
 from app import db
 from app.config import ADMIN_PASSWORD, FILE_URL_TTL_SECONDS, MAX_FILE_SIZE_MB
 from app.events import log_app
 from app.ratelimit import TokenBucket
 
 UPLOADS_DIR = Path(__file__).resolve().parent.parent / "uploads"
+CLOUD_URI_PREFIX = "supabase://"
 MAX_FILE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 MAX_THUMB_BYTES = 15 * 1024
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -194,6 +200,97 @@ def _sanitize_thumb(raw_thumb: Any) -> str | None:
     return raw_thumb
 
 
+def _cloud_config() -> tuple[str, str, str]:
+    """Return (supabase_url, supabase_key, bucket) from runtime config."""
+    url = (_config.SUPABASE_URL or "").strip().rstrip("/")
+    key = (_config.SUPABASE_KEY or "").strip()
+    bucket = (_config.SUPABASE_STORAGE_BUCKET or "netchat-uploads").strip() or "netchat-uploads"
+    return url, key, bucket
+
+
+def use_cloud_storage() -> bool:
+    """Return True when Supabase Storage credentials are configured."""
+    url, key, bucket = _cloud_config()
+    return bool(url and key and bucket)
+
+
+def _parse_cloud_uri(stored_path: str) -> tuple[str, str] | None:
+    """Parse 'supabase://<bucket>/<object_key>' into (bucket, object_key)."""
+    if not stored_path.startswith(CLOUD_URI_PREFIX):
+        return None
+    rest = stored_path[len(CLOUD_URI_PREFIX) :]
+    bucket, sep, object_key = rest.partition("/")
+    if not sep or not bucket or not object_key:
+        return None
+    return bucket, object_key
+
+
+def _upload_to_supabase(object_key: str, data: bytes, mime: str) -> str:
+    """Upload bytes to Supabase Storage and return a persistent 'supabase://...' URI."""
+    url, key, bucket = _cloud_config()
+    endpoint = f"{url}/storage/v1/object/{quote(bucket, safe='')}/{quote(object_key, safe='/')}"
+    resp = httpx.post(
+        endpoint,
+        content=data,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "apikey": key,
+            "Content-Type": mime,
+            "x-upsert": "true",
+        },
+        timeout=30.0,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Supabase upload failed ({resp.status_code}): {resp.text[:200]}")
+    returned_key = f"{bucket}/{object_key}"
+    try:
+        body = resp.json()
+        if isinstance(body, dict) and body.get("Key"):
+            returned_key = str(body["Key"]).lstrip("/")
+    except Exception:
+        pass
+    return f"{CLOUD_URI_PREFIX}{returned_key}"
+
+
+def create_cloud_signed_url(
+    stored_path: str,
+    expires_in: int = FILE_URL_TTL_SECONDS,
+    download_name: str | None = None,
+) -> str | None:
+    """Create a short-lived signed download URL from Supabase Storage."""
+    parsed = _parse_cloud_uri(stored_path)
+    if parsed is None:
+        return None
+    bucket, object_key = parsed
+    url, key, _ = _cloud_config()
+    if not url or not key:
+        return None
+    endpoint = f"{url}/storage/v1/object/sign/{quote(bucket, safe='')}/{quote(object_key, safe='/')}"
+    resp = httpx.post(
+        endpoint,
+        json={"expiresIn": max(1, int(expires_in))},
+        headers={
+            "Authorization": f"Bearer {key}",
+            "apikey": key,
+        },
+        timeout=15.0,
+    )
+    if resp.status_code >= 400:
+        return None
+    body = resp.json()
+    signed = str(body.get("signedURL") or body.get("signedUrl") or "").strip()
+    if not signed:
+        return None
+    if signed.startswith("/storage/v1/"):
+        signed = f"{url}{signed}"
+    elif signed.startswith("/"):
+        signed = f"{url}/storage/v1{signed}"
+    if download_name:
+        sep = "&" if "?" in signed else "?"
+        signed = f"{signed}{sep}download={quote(download_name)}"
+    return signed
+
+
 def cleanup_stale_parts(max_age_seconds: int = 3600) -> int:
     """Delete leftover .part files in uploads/ older than max_age_seconds."""
     if not UPLOADS_DIR.is_dir():
@@ -321,21 +418,32 @@ class FileTransferManager:
         clean_reply = reply_to if isinstance(reply_to, int) else None
 
         transfer_id = secrets.token_hex(16)
-        UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-        part_path = UPLOADS_DIR / f"{transfer_id}.part"
+        cloud = use_cloud_storage()
 
         # Abort any previous incomplete transfer from this client
         self.cleanup_client(client)
 
-        fh = open(part_path, "wb")
+        if cloud:
+            state_storage: dict[str, Any] = {
+                "cloud": True,
+                "buf": io.BytesIO(),
+            }
+        else:
+            UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+            part_path = UPLOADS_DIR / f"{transfer_id}.part"
+            state_storage = {
+                "cloud": False,
+                "part_path": part_path,
+                "fh": open(part_path, "wb"),
+            }
+
         with self._lock:
             self._active[id(client)] = {
                 "id": transfer_id,
                 "name": safe_name,
                 "expected_size": size,
                 "max_bytes": max_bytes,
-                "part_path": part_path,
-                "fh": fh,
+                **state_storage,
                 "expected_seq": 0,
                 "bytes_received": 0,
                 "chunks_ok": 0,
@@ -420,8 +528,11 @@ class FileTransferManager:
         if deficit > 0:
             time.sleep(min(0.5, deficit / bucket.rate))
 
-        state["fh"].write(raw_bytes)
-        state["fh"].flush()
+        if state.get("cloud"):
+            state["buf"].write(raw_bytes)
+        else:
+            state["fh"].write(raw_bytes)
+            state["fh"].flush()
         state["bytes_received"] += len(raw_bytes)
         state["expected_seq"] += 1
         state["chunks_ok"] += 1
@@ -429,7 +540,7 @@ class FileTransferManager:
         client.send({"type": "file_ack", "seq": seq, "ok": True})
 
     def end(self, client: Any, sha256_hex: Any) -> tuple[str, str, int] | None:
-        """Verify whole-file SHA-256, sniff MIME, finalize in uploads/, and return metadata."""
+        """Verify whole-file SHA-256, sniff MIME, finalize in cloud or uploads/, and return metadata."""
         with self._lock:
             state = self._active.pop(id(client), None)
 
@@ -437,29 +548,39 @@ class FileTransferManager:
             client.send({"type": "error", "text": "No active file transfer to finish."})
             return None
 
-        state["fh"].close()
-        part_path: Path = state["part_path"]
+        is_cloud = bool(state.get("cloud"))
         transfer_id: str = state["id"]
         safe_name: str = state["name"]
         bytes_received: int = state["bytes_received"]
         chunks_ok: int = state["chunks_ok"]
         retries: int = state["retries"]
 
-        hasher = hashlib.sha256()
-        first_bytes = b""
-        with open(part_path, "rb") as rf:
-            while block := rf.read(65536):
-                if not first_bytes:
-                    first_bytes = block[:64]
-                hasher.update(block)
-        computed_sha = hasher.hexdigest().lower()
+        if is_cloud:
+            payload = state["buf"].getvalue()
+            state["buf"].close()
+            computed_sha = hashlib.sha256(payload).hexdigest().lower()
+            first_bytes = payload[:64]
+            part_path: Path | None = None
+        else:
+            state["fh"].close()
+            part_path = state["part_path"]
+            payload = b""
+            hasher = hashlib.sha256()
+            first_bytes = b""
+            with open(part_path, "rb") as rf:
+                while block := rf.read(65536):
+                    if not first_bytes:
+                        first_bytes = block[:64]
+                    hasher.update(block)
+            computed_sha = hasher.hexdigest().lower()
 
         expected_sha = str(sha256_hex or "").strip().lower()
         if expected_sha and expected_sha != computed_sha:
-            try:
-                part_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if part_path is not None:
+                try:
+                    part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             log_app(
                 "WARNING",
                 f"File {safe_name} ({bytes_received}B, chunks={chunks_ok}, retries={retries}) failed SHA-256",
@@ -473,8 +594,21 @@ class FileTransferManager:
         if final_kind in {"image", "video", "audio", "voice"} and detected_mime not in INLINE_SAFE_MIMES:
             final_kind = "file"
 
-        final_path = UPLOADS_DIR / f"{transfer_id}_{safe_name}"
-        os.replace(part_path, final_path)
+        if is_cloud:
+            try:
+                stored_path = _upload_to_supabase(
+                    f"{transfer_id}_{safe_name}", payload, detected_mime
+                )
+            except Exception as exc:
+                log_app("WARNING", f"Cloud upload failed for {safe_name}: {exc}")
+                client.send({"type": "error", "text": "Cloud file upload failed."})
+                return None
+        else:
+            assert part_path is not None
+            final_path = UPLOADS_DIR / f"{transfer_id}_{safe_name}"
+            os.replace(part_path, final_path)
+            stored_path = str(final_path)
+
         meta = {
             "file_id": transfer_id,
             "name": safe_name,
@@ -492,7 +626,7 @@ class FileTransferManager:
             "reply_to": state["reply_to"],
         }
         with self._lock:
-            self._completed[transfer_id] = (final_path, safe_name)
+            self._completed[transfer_id] = (stored_path, safe_name)
             self._completed_meta[transfer_id] = meta
 
         try:
@@ -502,7 +636,7 @@ class FileTransferManager:
                 bytes_received,
                 getattr(client, "nickname", ""),
                 getattr(client, "room", "general"),
-                str(final_path),
+                stored_path,
                 conversation_id=state["conversation_id"],
                 uploader_id=getattr(client, "user_id", None),
                 mime=detected_mime,
@@ -529,26 +663,63 @@ class FileTransferManager:
             return dict(meta) if meta else None
 
     def cleanup_client(self, client: Any) -> None:
-        """Remove and delete any incomplete .part file if the client disconnects or cancels."""
+        """Remove and delete any incomplete upload buffer or .part file on cancel/disconnect."""
         with self._lock:
             state = self._active.pop(id(client), None)
         if state is None:
             return
-        try:
-            state["fh"].close()
-        except OSError:
-            pass
-        try:
-            state["part_path"].unlink(missing_ok=True)
-        except OSError:
-            pass
+        if state.get("cloud"):
+            try:
+                state["buf"].close()
+            except Exception:
+                pass
+        else:
+            try:
+                state["fh"].close()
+            except OSError:
+                pass
+            try:
+                state["part_path"].unlink(missing_ok=True)
+            except OSError:
+                pass
         log_app(
             "WARNING",
             f"Cleaned up incomplete file transfer {state['name']} from {client.nickname}",
         )
 
-    def resolve_file(self, file_id: str) -> tuple[Path, str] | None:
-        """Return (resolved_path, original_name) for an active completed transfer_id."""
+    def delete_stored_file(self, stored_path: str) -> None:
+        """Delete a stored file from Supabase Storage or local uploads/."""
+        if not stored_path:
+            return
+        parsed = _parse_cloud_uri(stored_path)
+        if parsed is not None:
+            bucket, object_key = parsed
+            url, key, _ = _cloud_config()
+            if url and key:
+                try:
+                    httpx.request(
+                        "DELETE",
+                        f"{url}/storage/v1/object/{quote(bucket, safe='')}",
+                        json={"prefixes": [object_key]},
+                        headers={
+                            "Authorization": f"Bearer {key}",
+                            "apikey": key,
+                        },
+                        timeout=15.0,
+                    )
+                except Exception as exc:
+                    log_app("WARNING", f"Failed to delete cloud object {object_key}: {exc}")
+            return
+        try:
+            target_path = Path(stored_path).resolve()
+            uploads_root = UPLOADS_DIR.resolve()
+            if (target_path.parent == uploads_root or uploads_root in target_path.parents) and target_path.is_file():
+                target_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def resolve_file_target(self, file_id: str) -> tuple[str, Path | str, str] | None:
+        """Return ('cloud', uri, name) or ('local', Path, name) for an active completed file."""
         if not file_id or not file_id.isalnum():
             return None
         try:
@@ -558,19 +729,34 @@ class FileTransferManager:
         if row is not None:
             if row.get("deleted_at") is not None:
                 return None
-            path = Path(str(row["path"]))
+            stored = str(row["path"])
             name = str(row["name"])
         else:
             with self._lock:
                 entry = self._completed.get(file_id)
             if entry is None:
                 return None
-            path, name = entry
-        resolved = path.resolve()
+            stored = str(entry[0])
+            name = entry[1]
+
+        if stored.startswith(CLOUD_URI_PREFIX):
+            if _parse_cloud_uri(stored) is None:
+                return None
+            return "cloud", stored, name
+
+        resolved = Path(stored).resolve()
         uploads_root = UPLOADS_DIR.resolve()
         if resolved.parent != uploads_root or not resolved.is_file():
             return None
-        return resolved, name
+        return "local", resolved, name
+
+    def resolve_file(self, file_id: str) -> tuple[Path, str] | None:
+        """Return (resolved_path, original_name) for a local completed transfer_id."""
+        target = self.resolve_file_target(file_id)
+        if target is None or target[0] != "local":
+            return None
+        assert isinstance(target[1], Path)
+        return target[1], target[2]
 
 
 file_manager = FileTransferManager()

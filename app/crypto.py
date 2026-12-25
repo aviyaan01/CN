@@ -14,43 +14,93 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from app.config import KEYS_DIR as CONFIG_KEYS_DIR
+from app import config as _config
+from app import db as _db
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 KEYS_DIR = (
-    Path(CONFIG_KEYS_DIR)
-    if Path(CONFIG_KEYS_DIR).is_absolute()
-    else BASE_DIR / CONFIG_KEYS_DIR
+    Path(_config.KEYS_DIR)
+    if Path(_config.KEYS_DIR).is_absolute()
+    else BASE_DIR / _config.KEYS_DIR
 )
 PRIVATE_KEY_PATH = KEYS_DIR / "server_private.pem"
+_DB_SECRET_KEY = "server_rsa_private_pem"
 
 _key_lock = threading.Lock()
 _cached_private_key: rsa.RSAPrivateKey | None = None
 _cached_public_pem: str | None = None
+_cached_source_key: tuple[str, bool, bool, str] | None = None
+
+
+def _parse_pem_input(raw: str) -> bytes:
+    """Decode raw PEM text (including escaped \\n or base64-encoded PEM) to bytes."""
+    cleaned = raw.strip()
+    if "\\n" in cleaned and "-----BEGIN" in cleaned:
+        cleaned = cleaned.replace("\\n", "\n")
+    if cleaned.startswith("-----BEGIN"):
+        return cleaned.encode("utf-8")
+    return base64.b64decode(cleaned, validate=True)
+
+
+def _generate_rsa_keypair_pem() -> tuple[rsa.RSAPrivateKey, bytes]:
+    """Generate a fresh RSA-2048 private key and PKCS8 PEM bytes."""
+    private_key = rsa.generate_private_key(
+        public_exponent=65537,
+        key_size=2048,
+    )
+    pem_bytes = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    return private_key, pem_bytes
 
 
 def load_or_create_server_key() -> tuple[rsa.RSAPrivateKey, str]:
-    """Load the RSA-2048 server key from keys/server_private.pem, or create it."""
-    global _cached_private_key, _cached_public_pem
+    """Load the RSA-2048 server key from env, external DB, or local keys/ fallback."""
+    global _cached_private_key, _cached_public_pem, _cached_source_key
+    env_pem = (_config.SERVER_RSA_PRIVATE_KEY or "").strip()
+    use_ext_db = _db._use_postgres() or _db._use_turso()
+    source_key = (env_pem, use_ext_db, _config.KEYS_DIR == "", str(PRIVATE_KEY_PATH))
+
     with _key_lock:
-        if _cached_private_key is not None and _cached_public_pem is not None:
+        if (
+            _cached_private_key is not None
+            and _cached_public_pem is not None
+            and _cached_source_key == source_key
+        ):
             return _cached_private_key, _cached_public_pem
 
-        KEYS_DIR.mkdir(parents=True, exist_ok=True)
-        if PRIVATE_KEY_PATH.exists():
-            pem_bytes = PRIVATE_KEY_PATH.read_bytes()
+        private_key: rsa.RSAPrivateKey | None = None
+
+        # 1. Explicit environment variable (survives ephemeral Render deploys without disk)
+        if env_pem:
+            pem_bytes = _parse_pem_input(env_pem)
             private_key = serialization.load_pem_private_key(pem_bytes, password=None)
-        else:
-            private_key = rsa.generate_private_key(
-                public_exponent=65537,
-                key_size=2048,
-            )
-            pem_bytes = private_key.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.PKCS8,
-                encryption_algorithm=serialization.NoEncryption(),
-            )
-            PRIVATE_KEY_PATH.write_bytes(pem_bytes)
+
+        # 2. Persistent external DB secret (Postgres / Turso)
+        if private_key is None and use_ext_db:
+            try:
+                stored_pem = _db.get_server_secret(_DB_SECRET_KEY)
+                if stored_pem:
+                    private_key = serialization.load_pem_private_key(
+                        stored_pem.encode("utf-8"), password=None
+                    )
+                else:
+                    private_key, pem_bytes = _generate_rsa_keypair_pem()
+                    _db.set_server_secret(_DB_SECRET_KEY, pem_bytes.decode("utf-8"))
+            except Exception:
+                private_key = None
+
+        # 3. Local disk fallback for local SQLite dev and standalone unit tests
+        if private_key is None:
+            KEYS_DIR.mkdir(parents=True, exist_ok=True)
+            if PRIVATE_KEY_PATH.exists():
+                pem_bytes = PRIVATE_KEY_PATH.read_bytes()
+                private_key = serialization.load_pem_private_key(pem_bytes, password=None)
+            else:
+                private_key, pem_bytes = _generate_rsa_keypair_pem()
+                PRIVATE_KEY_PATH.write_bytes(pem_bytes)
 
         public_pem = (
             private_key.public_key()
@@ -62,6 +112,7 @@ def load_or_create_server_key() -> tuple[rsa.RSAPrivateKey, str]:
         )
         _cached_private_key = private_key
         _cached_public_pem = public_pem
+        _cached_source_key = source_key
         return private_key, public_pem
 
 

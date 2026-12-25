@@ -5,4 +5,5 @@ cryptography
 psutil
 psycopg[binary,pool]
 libsql-client
+httpx
 argon2-cffi

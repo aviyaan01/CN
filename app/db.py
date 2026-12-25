@@ -582,6 +582,15 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
         )
         """
     )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS server_secrets (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at {int_type} NOT NULL
+        )
+        """
+    )
 
     existing_cols: set[tuple[str, str]] | None = None
     if is_postgres:
@@ -1497,6 +1506,30 @@ def update_settings(
     with _settings_lock:
         _settings_cache = dict(current)
     return dict(current), changes
+
+
+def get_server_secret(key: str) -> str | None:
+    """Return a stored server secret value by key, or None if not present."""
+    row = _run_query(
+        "SELECT value FROM server_secrets WHERE key = ?",
+        (key,),
+        fetch="one",
+    )
+    return str(row["value"]) if row is not None else None
+
+
+def set_server_secret(key: str, value: str) -> None:
+    """Insert or update a persistent server secret in the database."""
+    _run_query(
+        """
+        INSERT INTO server_secrets (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET
+            value = EXCLUDED.value,
+            updated_at = EXCLUDED.updated_at
+        """,
+        (key, value, int(time.time())),
+    )
 
 
 # --- File manager persistence (Phase 13 Part E) ---
@@ -3335,14 +3368,8 @@ def delete_message_for_everyone(
         )
         from app import filetransfer as _ft
 
-        uploads_root = _ft.UPLOADS_DIR.resolve()
         for frow in linked_files:
-            try:
-                p = Path(str(frow["path"])).resolve()
-                if (p.parent == uploads_root or uploads_root in p.parents) and p.is_file():
-                    p.unlink(missing_ok=True)
-            except OSError:
-                pass
+            _ft.file_manager.delete_stored_file(str(frow["path"]))
     return conv_id
 
 

@@ -22,11 +22,11 @@ from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import backlog_lab, db, netstats, nettools
+from app import backlog_lab, config as _config, db, netstats, nettools
 from app.config import (
     ADMIN_BOOTSTRAP,
     ADMIN_PASSWORD,
@@ -47,6 +47,7 @@ from app.events import get_app_logs, get_events, log_app, subscribe, unsubscribe
 from app.filetransfer import (
     INLINE_SAFE_MIMES,
     cleanup_stale_parts,
+    create_cloud_signed_url,
     create_signed_file_token,
     file_manager,
     verify_signed_file_token,
@@ -371,9 +372,15 @@ async def add_security_headers(request: Request, call_next):
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-    connect_src = " ".join(["'self'", "ws:", "wss:", *FRONTEND_ORIGINS])
-    media_src = " ".join(["'self'", "blob:", *FRONTEND_ORIGINS])
-    img_src = " ".join(["'self'", "data:", "blob:", *FRONTEND_ORIGINS])
+    extra_origins: list[str] = [*FRONTEND_ORIGINS]
+    supa_url = (_config.SUPABASE_URL or "").strip()
+    if supa_url:
+        parsed_supa = urlparse(supa_url)
+        if parsed_supa.scheme and parsed_supa.netloc:
+            extra_origins.append(f"{parsed_supa.scheme}://{parsed_supa.netloc}")
+    connect_src = " ".join(["'self'", "ws:", "wss:", *extra_origins])
+    media_src = " ".join(["'self'", "blob:", *extra_origins])
+    img_src = " ".join(["'self'", "data:", "blob:", *extra_origins])
     response.headers.setdefault(
         "Content-Security-Policy",
         f"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
@@ -1469,13 +1476,32 @@ def download_protected_file(
     if conv_id is not None and not db.is_conversation_member(int(conv_id), uid):
         raise HTTPException(status_code=404, detail="File not found")
 
-    resolved = file_manager.resolve_file(file_id)
-    if resolved is None:
+    target = file_manager.resolve_file_target(file_id)
+    if target is None:
         raise HTTPException(status_code=404, detail="File not found")
 
-    path, safe_name = resolved
+    kind_loc, location, safe_name = target
     mime = str(row.get("mime") or "application/octet-stream")
     is_inline = (mime in INLINE_SAFE_MIMES) and not bool(download)
+
+    if kind_loc == "cloud":
+        signed_url = create_cloud_signed_url(
+            str(location),
+            download_name=None if is_inline else safe_name,
+        )
+        if not signed_url:
+            raise HTTPException(status_code=502, detail="Could not generate download URL")
+        return RedirectResponse(
+            url=signed_url,
+            status_code=307,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, max-age=60",
+            },
+        )
+
+    assert isinstance(location, Path)
+    path = location
     disposition = "inline" if is_inline else "attachment"
     safe_hdr_name = safe_name.replace('"', "_")
     file_size = path.stat().st_size
@@ -1515,14 +1541,24 @@ def download_protected_file(
 
 
 @app.get("/files/{file_id}")
-def download_file(file_id: str) -> FileResponse:
-    """Serve an uploaded file as an attachment, strictly inside uploads/."""
-    resolved = file_manager.resolve_file(file_id)
-    if resolved is None:
+def download_file(file_id: str) -> Response:
+    """Serve an uploaded file as an attachment from cloud storage or uploads/."""
+    target = file_manager.resolve_file_target(file_id)
+    if target is None:
         raise HTTPException(status_code=404, detail="File not found")
-    path, safe_name = resolved
+    kind_loc, location, safe_name = target
+    if kind_loc == "cloud":
+        signed_url = create_cloud_signed_url(str(location), download_name=safe_name)
+        if not signed_url:
+            raise HTTPException(status_code=502, detail="Could not generate download URL")
+        return RedirectResponse(
+            url=signed_url,
+            status_code=307,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+    assert isinstance(location, Path)
     return FileResponse(
-        path=str(path),
+        path=str(location),
         filename=safe_name,
         media_type="application/octet-stream",
     )
@@ -2189,13 +2225,7 @@ def admin_delete_file(
         raise HTTPException(status_code=404, detail="File not found")
     with file_manager._lock:
         file_manager._completed.pop(file_id, None)
-    try:
-        target_path = Path(row["path"]).resolve()
-        uploads_root = (Path(__file__).resolve().parent.parent / "uploads").resolve()
-        if uploads_root in target_path.parents and target_path.is_file():
-            target_path.unlink(missing_ok=True)
-    except OSError:
-        pass
+    file_manager.delete_stored_file(str(row["path"]))
     db.add_audit(
         actor["role"],
         actor["role"],
