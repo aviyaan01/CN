@@ -33,6 +33,7 @@ def test_tcp_server_two_clients_bangla_and_coalesced_lines():
     port = srv.getsockname()[1]
 
     stop = threading.Event()
+    handlers: list[threading.Thread] = []
 
     def accept_loop():
         srv.settimeout(0.2)
@@ -43,9 +44,11 @@ def test_tcp_server_two_clients_bangla_and_coalesced_lines():
                 continue
             except OSError:
                 break
-            threading.Thread(
+            h = threading.Thread(
                 target=tcp_server.handle, args=(conn, addr), daemon=True
-            ).start()
+            )
+            handlers.append(h)
+            h.start()
 
     t = threading.Thread(target=accept_loop, daemon=True)
     t.start()
@@ -86,3 +89,6 @@ def test_tcp_server_two_clients_bangla_and_coalesced_lines():
         c1.close()
         c2.close()
         srv.close()
+        t.join(timeout=2.0)
+        for h in handlers:
+            h.join(timeout=2.0)
