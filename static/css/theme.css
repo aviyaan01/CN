@@ -16,6 +16,7 @@
   --brand-grad: linear-gradient(135deg, #6366F1 0%, #22D3EE 100%);
   --accent: #38BDF8;
   --success: #34D399;
+  --online-dot: #31A24C;
   --warning: #FBBF24;
   --danger: #F87171;
 
@@ -33,7 +34,7 @@
   --kind-ws: #A855F7;
 
   /* Typography */
-  --font-ui: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-ui: "Inter", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
   --font-bangla: "Hind Siliguri", "Noto Sans Bengali", "Inter", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 

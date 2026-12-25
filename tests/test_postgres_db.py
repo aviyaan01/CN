@@ -98,6 +98,8 @@ def test_init_db_postgres_uses_single_connection_and_skips_redundant_alters(monk
                     ("bans", "banned_by_role"),
                     ("conversations", "announce_only"),
                     ("conversations", "admins_edit_only"),
+                    ("conversations", "theme_id"),
+                    ("conversations", "quick_emoji"),
                     ("files", "conversation_id"),
                     ("files", "message_id"),
                     ("files", "uploader_id"),

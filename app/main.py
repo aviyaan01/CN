@@ -207,6 +207,11 @@ class DeleteAccountRequest(BaseModel):
     username: str
 
 
+class ConversationThemeRequest(BaseModel):
+    theme_id: str | None = None
+    quick_emoji: str | None = None
+
+
 _user_auth_lock = threading.Lock()
 _user_avail_hits: dict[str, list[float]] = {}
 _register_hits: dict[str, list[float]] = {}
@@ -871,6 +876,41 @@ def conversations_update_prefs(
         return db.update_conversation_member_prefs(conv_id, ctx["user"]["id"], body)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.patch("/api/conversations/{conv_id}/theme")
+def conversations_update_theme(
+    conv_id: int,
+    body: ConversationThemeRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Update per-conversation theme_id / quick_emoji and broadcast to participants."""
+    uid = ctx["user"]["id"]
+    if body.theme_id is None and body.quick_emoji is None:
+        raise HTTPException(status_code=400, detail="Provide theme_id or quick_emoji")
+    try:
+        res = db.update_conversation_theme(
+            conv_id,
+            uid,
+            theme_id=body.theme_id,
+            quick_emoji=body.quick_emoji,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        status = 404 if "not found" in msg.lower() else 400
+        raise HTTPException(status_code=status, detail=msg) from exc
+
+    hub.broadcast_to_conv(
+        conv_id,
+        {
+            "type": "conversation_updated",
+            "conversation_id": conv_id,
+            "theme_id": res["theme_id"],
+            "quick_emoji": res["quick_emoji"],
+            "updated_by": uid,
+        },
+    )
+    return res
 
 
 @app.get("/api/messages/{msg_id}/info")

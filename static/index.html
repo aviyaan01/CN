@@ -8,6 +8,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;600&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/css/theme.css" />
+  <link rel="stylesheet" href="/static/css/messenger-tokens.css" />
   <link rel="stylesheet" href="/static/css/base.css" />
   <link rel="stylesheet" href="/static/css/components.css" />
   <link rel="stylesheet" href="/static/css/shell.css" />
@@ -93,66 +94,107 @@
     </div>
   </div>
 
-  <!-- 3-Pane App Shell -->
+  <!-- 3-Column Messenger App Shell -->
   <div id="app-shell" class="wa-shell" hidden>
-    <!-- Pane 1: Slim Icon Rail -->
+    <!-- Column 1: Slim Icon Rail (Desktop) / 4-Tab Bottom Navigation (Mobile) -->
     <aside class="slim-rail" aria-label="Primary navigation">
       <div class="rail-top">
         <button type="button" class="rail-btn active" data-rail="chats" title="Chats" aria-label="Chats">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
           <span class="rail-label">Chats</span>
         </button>
-        <button type="button" class="rail-btn" data-rail="contacts" title="Contacts" aria-label="Contacts">
+        <button type="button" class="rail-btn" data-rail="calls" title="Calls" aria-label="Calls">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
+          <span class="rail-label">Calls</span>
+        </button>
+        <button type="button" class="rail-btn" data-rail="people" title="People" aria-label="People">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-          <span class="rail-label">Contacts</span>
+          <span class="rail-label">People</span>
         </button>
-        <button type="button" class="rail-btn" data-rail="groups" title="Groups" aria-label="Groups">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
-          <span class="rail-label">Groups</span>
+        <button type="button" class="rail-btn" data-rail="stories" title="Stories" aria-label="Stories">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>
+          <span class="rail-label">Stories</span>
         </button>
-        <button type="button" class="rail-btn" data-rail="settings" title="Settings" aria-label="Settings">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-          <span class="rail-label">Settings</span>
-        </button>
-        <a id="rail-admin-link" href="/admin" class="rail-btn" title="Admin panel" aria-label="Admin panel" hidden>
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-          <span class="rail-label">Admin</span>
-        </a>
       </div>
 
       <div class="rail-bottom">
+        <div class="avatar-menu-wrap">
+          <button id="rail-devtools-btn" type="button" class="rail-btn" title="Developer &amp; Admin Tools" aria-label="Developer and Admin Tools" aria-expanded="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+            <span class="rail-label">Tools</span>
+          </button>
+          <div id="rail-devtools-menu" class="pop-menu" hidden>
+            <div class="pop-menu-section">NetChat Tools</div>
+            <a href="/dashboard" class="pop-menu-item">📊 Dashboard</a>
+            <a href="/network-lab" class="pop-menu-item">🧪 Network Lab</a>
+            <a href="/lifecycle" class="pop-menu-item">🔌 Lifecycle</a>
+            <a href="/architecture" class="pop-menu-item">🏗️ Architecture</a>
+            <a id="rail-admin-link" href="/admin" class="pop-menu-item" hidden>🛡️ Admin Panel</a>
+          </div>
+        </div>
+        <button id="rail-settings-btn" type="button" class="rail-btn" title="Settings" aria-label="Settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span class="rail-label">Settings</span>
+        </button>
         <div class="avatar-menu-wrap">
           <button id="rail-avatar-btn" type="button" class="rail-avatar-btn" aria-label="Account menu" aria-expanded="false">
             <span id="rail-avatar" class="avatar-circle"></span>
           </button>
           <div id="rail-avatar-menu" class="pop-menu" hidden>
             <button id="menu-profile-btn" type="button" class="pop-menu-item">Profile</button>
+            <button id="menu-settings-btn" type="button" class="pop-menu-item">Settings</button>
+            <div class="pop-menu-divider"></div>
+            <div class="pop-menu-section">NetChat Tools</div>
+            <a href="/dashboard" class="pop-menu-item">Dashboard</a>
+            <a href="/network-lab" class="pop-menu-item">Network Lab</a>
+            <a href="/lifecycle" class="pop-menu-item">Lifecycle</a>
+            <a href="/architecture" class="pop-menu-item">Architecture</a>
+            <a id="menu-admin-link" href="/admin" class="pop-menu-item" hidden>Admin Panel</a>
+            <div class="pop-menu-divider"></div>
             <button id="menu-logout-btn" type="button" class="pop-menu-item danger">Log out</button>
           </div>
         </div>
       </div>
     </aside>
 
-    <!-- Pane 2: Chat / List Pane -->
+    <!-- Column 2: Chats / Calls / People / Stories List Pane -->
     <section id="list-pane" class="list-pane" aria-label="Chat list">
       <div class="list-pane-header">
-        <h1 id="list-pane-title" class="pane-title">Chats</h1>
-        <div class="list-header-actions" style="position:relative;">
+        <div class="list-title-left">
+          <button id="list-avatar-btn" type="button" class="rail-avatar-btn mobile-only" aria-label="Profile and menu">
+            <span id="list-avatar" class="avatar-circle"></span>
+          </button>
+          <h1 id="list-pane-title" class="pane-title">Chats</h1>
+        </div>
+        <div class="list-header-actions">
           <span id="ws-conn-dot" class="conn-dot" title="WebSocket status"></span>
-          <button id="new-chat-btn" type="button" class="btn-icon touch-target" title="New" aria-label="New menu">+</button>
-          <div id="new-chat-menu" class="pop-menu" style="left:auto;right:0;top:44px;bottom:auto;min-width:190px;" hidden>
-            <button type="button" class="pop-menu-item" data-newact="chat">New chat</button>
+          <button id="new-chat-btn" type="button" class="btn-icon touch-target" title="Compose / New" aria-label="Compose menu">✎</button>
+          <div id="new-chat-menu" class="pop-menu" style="left:auto;right:0;top:44px;bottom:auto;min-width:210px;" hidden>
+            <button type="button" class="pop-menu-item" data-newact="chat">New message</button>
             <button type="button" class="pop-menu-item" data-newact="contact">Add contact</button>
             <button type="button" class="pop-menu-item" data-newact="myqr">My invite and QR</button>
             <button type="button" class="pop-menu-item" data-newact="scan">Scan or paste invite</button>
             <button type="button" class="pop-menu-item" data-newact="group">Create group</button>
+            <div class="pop-menu-divider"></div>
+            <button type="button" class="pop-menu-item" data-newact="settings">Profile &amp; Settings</button>
+            <div class="pop-menu-section">NetChat Tools</div>
+            <a href="/dashboard" class="pop-menu-item">Dashboard</a>
+            <a href="/network-lab" class="pop-menu-item">Network Lab</a>
+            <a href="/lifecycle" class="pop-menu-item">Lifecycle</a>
+            <a href="/architecture" class="pop-menu-item">Architecture</a>
+            <a id="new-menu-admin-link" href="/admin" class="pop-menu-item" hidden>Admin Panel</a>
+            <div class="pop-menu-divider"></div>
+            <button type="button" class="pop-menu-item danger" data-newact="logout">Log out</button>
           </div>
         </div>
       </div>
 
-      <div class="list-search-wrap">
-        <input id="chat-list-search" type="search" placeholder="Search chats..." aria-label="Search chats" />
+      <div id="list-search-wrap" class="list-search-wrap">
+        <input id="chat-list-search" type="search" placeholder="Search Messenger..." aria-label="Search chats" />
       </div>
+
+      <!-- Horizontal Tray: Your Note + Active Friends + Stories -->
+      <div id="stories-notes-tray" class="stories-notes-tray" aria-label="Active friends and stories"></div>
 
       <div id="chat-filter-chips" class="chip-row">
         <button type="button" class="chip active" data-filter="all">All</button>
@@ -162,9 +204,12 @@
       </div>
 
       <div id="chat-list-items" class="chat-list-items"></div>
+      <div id="calls-sub-view" class="tab-sub-view" hidden></div>
+      <div id="people-sub-view" class="tab-sub-view" hidden></div>
+      <div id="stories-sub-view" class="tab-sub-view" hidden></div>
     </section>
 
-    <!-- Pane 3: Main Conversation / Profile / Settings View -->
+    <!-- Column 3: Main Conversation / Profile / Settings View + Collapsible Info Drawer -->
     <main id="detail-pane" class="detail-pane">
       <!-- Empty State -->
       <div id="empty-detail" class="empty-detail">
@@ -173,88 +218,114 @@
           <line x1="8" y1="9" x2="16" y2="9"/>
           <line x1="8" y1="13" x2="13" y2="13"/>
         </svg>
-        <h2>NetChat</h2>
-        <p class="muted">Select a chat or start a new one</p>
+        <h2>NetChat Messenger</h2>
+        <p class="muted">Select a chat or start a new conversation</p>
       </div>
 
       <!-- Active Conversation View -->
-      <div id="conv-view" class="conv-view" hidden>
+      <div id="conv-view" class="conv-view" data-chat-theme="default_blue" hidden>
         <div id="conv-drop-overlay" class="drop-overlay" hidden>
           <div class="drop-overlay-card">
             <strong>Drop files to send</strong>
             <p class="muted" style="margin:4px 0 0;font-size:12px;">Photos, videos, audio, or documents (up to 10 files)</p>
           </div>
         </div>
-        <header class="conv-header">
-          <button id="conv-back-btn" type="button" class="btn-icon mobile-only touch-target" aria-label="Back to list">←</button>
-          <span id="conv-avatar" class="avatar-circle"></span>
-          <button id="conv-header-info-btn" type="button" class="conv-header-info" style="background:none;border:none;color:inherit;text-align:left;cursor:pointer;padding:0;">
-            <div style="display:flex;align-items:center;gap:6px;">
-              <h2 id="conv-title" class="conv-title">Lobby</h2>
-              <span id="conv-e2ee-badge" hidden title="End-to-end encrypted">🔒</span>
+        <div class="conv-main-col">
+          <header class="conv-header">
+            <button id="conv-back-btn" type="button" class="btn-icon mobile-only touch-target" aria-label="Back to list">←</button>
+            <div class="avatar-wrap">
+              <span id="conv-avatar" class="avatar-circle"></span>
+              <span id="conv-online-dot" class="avatar-online-dot" hidden></span>
             </div>
-            <span id="conv-subtitle" class="muted" style="font-size:12px;">online</span>
-          </button>
-          <span id="conv-users-pill" class="badge" hidden>0 members</span>
-          <button id="conv-search-btn" type="button" class="btn-icon" title="Search in chat (Ctrl+F)" aria-label="Search in chat">🔍</button>
-        </header>
-        <div id="conv-key-warn-banner" class="e2ee-key-warning" hidden>
-          <span>⚠️ Security code changed. Verify the new key before sending.</span>
-          <button id="conv-accept-key-btn" type="button" class="btn btn-primary">Accept new key</button>
-        </div>
-        <div id="conv-search-bar" class="composer-banner" hidden>
-          <input id="conv-search-input" type="search" placeholder="Search in conversation (runs on this device)..." style="flex:1;" />
-          <span class="muted" style="font-size:11px;">Search runs on this device</span>
-          <span id="conv-search-count" class="muted" style="font-size:12px;">0/0</span>
-          <button id="conv-search-prev" type="button" class="btn">Prev</button>
-          <button id="conv-search-next" type="button" class="btn">Next</button>
-          <button id="conv-search-close" type="button" class="btn btn-ghost">✕</button>
-        </div>
-        <div id="conv-messages" class="conv-messages" aria-live="polite"></div>
-        <button id="scroll-latest-btn" type="button" class="btn btn-primary scroll-latest-btn" hidden>Latest</button>
-        <div id="conv-blocked-banner" class="composer-banner" hidden>
-          <span class="muted">You blocked this user. Unblock to send messages.</span>
-          <button id="conv-unblock-btn" type="button" class="btn btn-primary">Unblock</button>
-        </div>
-        <div id="conv-composer-wrap" class="conv-composer-wrap">
-          <div id="reply-bar" class="composer-banner" hidden>
-            <div class="composer-banner-info">
-              <strong id="reply-bar-sender"></strong>
-              <span id="reply-bar-text" class="muted"></span>
+            <button id="conv-header-info-btn" type="button" class="conv-header-info" style="background:none;border:none;color:inherit;text-align:left;cursor:pointer;padding:0;">
+              <div style="display:flex;align-items:center;gap:6px;">
+                <h2 id="conv-title" class="conv-title">Lobby</h2>
+                <span id="conv-e2ee-badge" hidden title="End-to-end encrypted">🔒</span>
+              </div>
+              <span id="conv-subtitle" class="muted" style="font-size:12px;">Active now</span>
+            </button>
+            <span id="conv-users-pill" class="badge" hidden>0 members</span>
+            <div class="conv-header-actions">
+              <button id="conv-audio-call-btn" type="button" class="btn-icon" title="Audio call" aria-label="Start audio call">📞</button>
+              <button id="conv-video-call-btn" type="button" class="btn-icon" title="Video call" aria-label="Start video call">📹</button>
+              <button id="conv-search-btn" type="button" class="btn-icon" title="Search in chat (Ctrl+F)" aria-label="Search in chat">🔍</button>
+              <button id="conv-info-toggle-btn" type="button" class="btn-icon" title="Conversation info" aria-label="Conversation info" aria-expanded="false">ⓘ</button>
             </div>
-            <button id="reply-bar-close" type="button" class="btn btn-ghost" aria-label="Cancel reply">✕</button>
+          </header>
+          <div id="conv-key-warn-banner" class="e2ee-key-warning" hidden>
+            <span>⚠️ Security code changed. Verify the new key before sending.</span>
+            <button id="conv-accept-key-btn" type="button" class="btn btn-primary">Accept new key</button>
           </div>
-          <div id="edit-bar" class="composer-banner" hidden>
-            <div class="composer-banner-info">
-              <strong>Editing message</strong>
-              <span id="edit-bar-text" class="muted"></span>
+          <div id="conv-search-bar" class="composer-banner" hidden>
+            <input id="conv-search-input" type="search" placeholder="Search in conversation (runs on this device)..." style="flex:1;" />
+            <span class="muted" style="font-size:11px;">Search runs on this device</span>
+            <span id="conv-search-count" class="muted" style="font-size:12px;">0/0</span>
+            <button id="conv-search-prev" type="button" class="btn">Prev</button>
+            <button id="conv-search-next" type="button" class="btn">Next</button>
+            <button id="conv-search-close" type="button" class="btn btn-ghost">✕</button>
+          </div>
+          <div id="conv-messages" class="conv-messages" aria-live="polite"></div>
+          <button id="scroll-latest-btn" type="button" class="btn btn-primary scroll-latest-btn" hidden>Latest</button>
+          <div id="conv-blocked-banner" class="composer-banner" hidden>
+            <span class="muted">You blocked this user. Unblock to send messages.</span>
+            <button id="conv-unblock-btn" type="button" class="btn btn-primary">Unblock</button>
+          </div>
+          <div id="conv-composer-wrap" class="conv-composer-wrap">
+            <div id="reply-bar" class="composer-banner" hidden>
+              <div class="composer-banner-info">
+                <strong id="reply-bar-sender"></strong>
+                <span id="reply-bar-text" class="muted"></span>
+              </div>
+              <button id="reply-bar-close" type="button" class="btn btn-ghost" aria-label="Cancel reply">✕</button>
             </div>
-            <button id="edit-bar-close" type="button" class="btn btn-ghost" aria-label="Cancel edit">✕</button>
+            <div id="edit-bar" class="composer-banner" hidden>
+              <div class="composer-banner-info">
+                <strong>Editing message</strong>
+                <span id="edit-bar-text" class="muted"></span>
+              </div>
+              <button id="edit-bar-close" type="button" class="btn btn-ghost" aria-label="Cancel edit">✕</button>
+            </div>
+            <div id="conv-emoji-popup" class="emoji-popup" hidden></div>
+            <div id="conv-attach-menu" class="attach-menu" hidden>
+              <button type="button" class="attach-menu-item" data-att="media">🖼️ Photo or video</button>
+              <button type="button" class="attach-menu-item" data-att="doc">📄 Document / File</button>
+              <button type="button" class="attach-menu-item" data-att="camera">📷 Camera</button>
+              <button type="button" class="attach-menu-item" data-att-future="poll">📊 Poll (coming soon)</button>
+              <button type="button" class="attach-menu-item" data-att-future="location">📍 Location (coming soon)</button>
+            </div>
+            <div id="voice-rec-bar" class="voice-rec-bar" hidden>
+              <button id="voice-cancel-btn" type="button" class="btn btn-ghost" aria-label="Cancel recording">🗑</button>
+              <span class="voice-rec-dot" aria-hidden="true"></span>
+              <span id="voice-rec-timer" class="voice-rec-timer">0:00</span>
+              <div class="voice-level-track"><div id="voice-level-fill" class="voice-level-fill"></div></div>
+              <button id="voice-send-btn" type="button" class="btn btn-primary">Send</button>
+            </div>
+            <form id="conv-form" class="conv-composer">
+              <button id="conv-attach-btn" type="button" class="composer-action-btn" title="More (Files, Polls, Location)" aria-label="More attachments">＋</button>
+              <button id="conv-camera-btn" type="button" class="composer-action-btn" title="Camera" aria-label="Open camera">📷</button>
+              <button id="conv-gallery-btn" type="button" class="composer-action-btn" title="Photo or video gallery" aria-label="Open gallery">🖼️</button>
+              <button id="conv-mic-btn" type="button" class="composer-action-btn" aria-label="Record voice message" title="Voice message">🎤</button>
+              <input id="att-input-media" type="file" accept="image/*,video/*" multiple hidden />
+              <input id="att-input-doc" type="file" multiple hidden />
+              <input id="att-input-camera" type="file" accept="image/*,video/*" capture="environment" hidden />
+              <div class="composer-pill">
+                <textarea id="conv-input" rows="1" maxlength="2000" placeholder="Aa" autocomplete="off"></textarea>
+                <button id="conv-emoji-btn" type="button" class="composer-action-btn" aria-label="Emoji picker" title="Emoji">😊</button>
+              </div>
+              <button id="conv-quick-emoji-btn" type="button" class="composer-quick-btn" title="Send quick emoji" aria-label="Send quick emoji">👍</button>
+              <button id="conv-send-btn" type="submit" class="composer-send-pill" hidden>Send</button>
+            </form>
           </div>
-          <div id="conv-emoji-popup" class="emoji-popup" hidden></div>
-          <div id="conv-attach-menu" class="attach-menu" hidden>
-            <button type="button" class="attach-menu-item" data-att="media">🖼️ Photo or video</button>
-            <button type="button" class="attach-menu-item" data-att="doc">📄 Document</button>
-            <button type="button" class="attach-menu-item" data-att="camera">📷 Camera</button>
-          </div>
-          <div id="voice-rec-bar" class="voice-rec-bar" hidden>
-            <button id="voice-cancel-btn" type="button" class="btn btn-ghost" aria-label="Cancel recording">🗑</button>
-            <span class="voice-rec-dot" aria-hidden="true"></span>
-            <span id="voice-rec-timer" class="voice-rec-timer">0:00</span>
-            <div class="voice-level-track"><div id="voice-level-fill" class="voice-level-fill"></div></div>
-            <button id="voice-send-btn" type="button" class="btn btn-primary">Send</button>
-          </div>
-          <form id="conv-form" class="conv-composer">
-            <button id="conv-emoji-btn" type="button" class="btn-icon touch-target" aria-label="Emoji picker">😊</button>
-            <button id="conv-attach-btn" type="button" class="btn-icon touch-target" aria-label="Attach file">📎</button>
-            <input id="att-input-media" type="file" accept="image/*,video/*" multiple hidden />
-            <input id="att-input-doc" type="file" multiple hidden />
-            <input id="att-input-camera" type="file" accept="image/*,video/*" capture="environment" hidden />
-            <textarea id="conv-input" rows="1" maxlength="2000" placeholder="Type a message..." autocomplete="off"></textarea>
-            <button id="conv-mic-btn" type="button" class="btn-icon touch-target" aria-label="Record voice message" title="Voice message">🎤</button>
-            <button id="conv-send-btn" type="submit" class="btn btn-primary touch-target">Send</button>
-          </form>
         </div>
+
+        <!-- Collapsible / Slide-over Conversation Info (i) Drawer -->
+        <aside id="conv-info-drawer" class="conv-info-drawer" aria-label="Conversation info" hidden>
+          <div class="info-drawer-header">
+            <strong style="font-size:15px;">Chat info</strong>
+            <button id="conv-info-drawer-close" type="button" class="btn-icon" aria-label="Close info drawer">✕</button>
+          </div>
+          <div id="conv-info-drawer-body" class="info-drawer-body"></div>
+        </aside>
       </div>
 
       <!-- Profile & Settings View -->
@@ -262,7 +333,10 @@
         <header class="conv-header">
           <button id="settings-back-btn" type="button" class="btn-icon mobile-only touch-target" aria-label="Back">←</button>
           <h2 id="settings-title" class="conv-title">Profile &amp; Settings</h2>
-          <button id="settings-theme-btn" type="button" class="btn">Light</button>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button id="settings-theme-btn" type="button" class="btn">Light</button>
+            <button id="settings-logout-btn" type="button" class="btn btn-danger">Log out</button>
+          </div>
         </header>
 
         <div class="settings-scroll">

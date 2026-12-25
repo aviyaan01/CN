@@ -608,6 +608,8 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
     _migrate_col("bans", "banned_by_role", "TEXT NOT NULL DEFAULT 'admin'")
     _migrate_col("conversations", "announce_only", "INTEGER NOT NULL DEFAULT 0")
     _migrate_col("conversations", "admins_edit_only", "INTEGER NOT NULL DEFAULT 1")
+    _migrate_col("conversations", "theme_id", "TEXT NOT NULL DEFAULT 'default_blue'")
+    _migrate_col("conversations", "quick_emoji", "TEXT NOT NULL DEFAULT '👍'")
     # Phase A: idempotent migrations for conversation-aware files & attachments
     _migrate_col("files", "conversation_id", int_type)
     _migrate_col("files", "message_id", int_type)
@@ -2412,6 +2414,8 @@ def get_conversation_for_user(conversation_id: int, user_id: int) -> dict[str, A
         return None
     row["pinned"] = bool(row["pinned"])
     row["archived"] = bool(row["archived"])
+    row["theme_id"] = str(row.get("theme_id") or "default_blue")
+    row["quick_emoji"] = str(row.get("quick_emoji") or "👍")
     return row
 
 
@@ -2880,6 +2884,8 @@ def list_user_conversations(user_id: int, online_user_ids: set[int] | None = Non
                 "my_role": r["my_role"],
                 "announce_only": bool(r.get("announce_only")),
                 "admins_edit_only": bool(r.get("admins_edit_only", 1)),
+                "theme_id": str(r.get("theme_id") or "default_blue"),
+                "quick_emoji": str(r.get("quick_emoji") or "👍"),
             }
         )
     return out
@@ -2981,6 +2987,59 @@ def update_conversation_member_prefs(
     updated = get_conversation_for_user(conversation_id, user_id)
     assert updated is not None
     return updated
+
+
+CHAT_THEME_PRESETS: frozenset[str] = frozenset(
+    {
+        "default_blue",
+        "messenger_gradient",
+        "berry",
+        "emerald",
+        "sunset",
+        "monochrome",
+    }
+)
+
+
+def update_conversation_theme(
+    conversation_id: int,
+    user_id: int,
+    *,
+    theme_id: str | None = None,
+    quick_emoji: str | None = None,
+) -> dict[str, Any]:
+    """Validate and update per-conversation theme_id and/or quick_emoji."""
+    cur = get_conversation_for_user(conversation_id, user_id)
+    if cur is None:
+        raise ValueError("Conversation not found")
+
+    new_theme = str(cur.get("theme_id") or "default_blue")
+    if theme_id is not None:
+        clean_theme = str(theme_id).strip()
+        if clean_theme not in CHAT_THEME_PRESETS:
+            raise ValueError(f"Invalid theme_id: {clean_theme!r}")
+        new_theme = clean_theme
+
+    new_emoji = str(cur.get("quick_emoji") or "👍")
+    if quick_emoji is not None:
+        clean_emoji = "".join(ch for ch in str(quick_emoji) if ord(ch) >= 32 and ord(ch) != 127).strip()
+        if not clean_emoji or len(clean_emoji) > 16:
+            raise ValueError("quick_emoji must be 1 to 16 characters")
+        new_emoji = clean_emoji
+
+    _run_query(
+        """
+        UPDATE conversations
+        SET theme_id = ?, quick_emoji = ?
+        WHERE id = ?
+        """,
+        (new_theme, new_emoji, conversation_id),
+    )
+    return {
+        "conversation_id": conversation_id,
+        "theme_id": new_theme,
+        "quick_emoji": new_emoji,
+    }
 
 
 def search_discoverable_users(query: str, exclude_user_id: int, limit: int = 20) -> list[dict[str, Any]]:
@@ -3665,6 +3724,8 @@ def get_group_details(
         "my_role": conv["my_role"],
         "announce_only": bool(conv.get("announce_only")),
         "admins_edit_only": bool(conv.get("admins_edit_only", 1)),
+        "theme_id": str(conv.get("theme_id") or "default_blue"),
+        "quick_emoji": str(conv.get("quick_emoji") or "👍"),
         "members": members,
     }
 

@@ -1,0 +1,91 @@
+/* Messenger Visual Design Tokens & Chat Theme Presets */
+
+:root {
+  /* OLED Dark Mode (default) */
+  --bg: #000000;
+  --surface-1: #121212;
+  --surface-2: #1E1E1E;
+  --surface-3: #242526;
+  --surface-glass: rgba(18, 18, 18, 0.9);
+  --border: rgba(255, 255, 255, 0.1);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --text: #E4E6EB;
+  --muted: #B0B3B8;
+
+  /* Messenger Bubble & Presence Tokens */
+  --msg-in-bg: #303030;
+  --msg-in-text: #E4E6EB;
+  --msg-out-bg: #0084FF;
+  --msg-out-text: #FFFFFF;
+  --chat-accent: #0084FF;
+  --brand-indigo: #0084FF;
+  --brand-cyan: #0099FF;
+  --brand-grad: linear-gradient(135deg, #0099FF, #A033FF);
+  --accent: #0084FF;
+  --online-dot: #31A24C;
+  --online-ring: #121212;
+
+  /* Typography */
+  --font-ui: "Inter", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  --fs-msg: 15px;
+  --fs-meta: 12px;
+  --fs-sm: 14px;
+  --fs-xs: 12px;
+}
+
+[data-theme="light"] {
+  --bg: #FFFFFF;
+  --surface-1: #FFFFFF;
+  --surface-2: #F0F2F5;
+  --surface-3: #E4E6EB;
+  --surface-glass: rgba(255, 255, 255, 0.92);
+  --border: rgba(0, 0, 0, 0.08);
+  --border-strong: rgba(0, 0, 0, 0.14);
+  --text: #050505;
+  --muted: #65676B;
+
+  --msg-in-bg: #E4E6EB;
+  --msg-in-text: #050505;
+  --msg-out-bg: #0084FF;
+  --msg-out-text: #FFFFFF;
+  --chat-accent: #0084FF;
+  --accent: #0084FF;
+  --online-dot: #31A24C;
+  --online-ring: #FFFFFF;
+}
+
+/* Per-conversation chat theme presets */
+#conv-view[data-chat-theme="default_blue"] {
+  --msg-out-bg: #0084FF;
+  --chat-accent: #0084FF;
+}
+
+#conv-view[data-chat-theme="messenger_gradient"] {
+  --msg-out-bg: linear-gradient(135deg, #0099FF, #A033FF);
+  --chat-accent: #A033FF;
+}
+
+#conv-view[data-chat-theme="berry"] {
+  --msg-out-bg: linear-gradient(135deg, #E1306C, #833AB4);
+  --chat-accent: #E1306C;
+}
+
+#conv-view[data-chat-theme="emerald"] {
+  --msg-out-bg: linear-gradient(135deg, #10B981, #059669);
+  --chat-accent: #10B981;
+}
+
+#conv-view[data-chat-theme="sunset"] {
+  --msg-out-bg: linear-gradient(135deg, #F97316, #EC4899);
+  --chat-accent: #F97316;
+}
+
+#conv-view[data-chat-theme="monochrome"] {
+  --msg-out-bg: #3A3B3C;
+  --chat-accent: #8A8D91;
+}
+
+[data-theme="light"] #conv-view[data-chat-theme="monochrome"] {
+  --msg-out-bg: #1C1E21;
+  --chat-accent: #1C1E21;
+}

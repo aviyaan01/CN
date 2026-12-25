@@ -181,3 +181,73 @@ def test_contacts_privacy_blocking_invites_and_groups():
     rem = c.delete(f"/api/groups/{gid}/members/{u1['id']}", headers=h1).json()
     assert rem["promoted_id"] == u2["id"]
     assert c.get(f"/api/groups/{gid}", headers=h1).status_code == 404
+
+
+def test_conversation_theme_and_quick_emoji_persistence_and_ws_broadcast():
+    c = TestClient(main_mod.app)
+    t1, u1 = _reg(c, "th_alice", "Alice")
+    t2, u2 = _reg(c, "th_bob", "Bob")
+    t3, u3 = _reg(c, "th_outsider", "Outsider")
+    h1 = {"Authorization": f"Bearer {t1}"}
+    h2 = {"Authorization": f"Bearer {t2}"}
+    h3 = {"Authorization": f"Bearer {t3}"}
+
+    dm = c.post("/api/conversations/dm", headers=h1, json={"user_id": u2["id"]}).json()
+    dmid = dm["id"]
+    assert dm["theme_id"] == "default_blue"
+    assert dm["quick_emoji"] == "👍"
+
+    # Validation checks
+    assert c.patch(f"/api/conversations/{dmid}/theme", headers=h1, json={"theme_id": "invalid_theme"}).status_code == 400
+    assert c.patch(f"/api/conversations/{dmid}/theme", headers=h1, json={"quick_emoji": "   "}).status_code == 400
+    assert c.patch(f"/api/conversations/{dmid}/theme", headers=h1, json={"quick_emoji": "x" * 20}).status_code == 400
+    assert c.patch(f"/api/conversations/{dmid}/theme", headers=h3, json={"theme_id": "berry"}).status_code == 404
+
+    # Real-time WebSocket broadcast on theme & quick_emoji update
+    with c.websocket_connect("/ws") as ws1, c.websocket_connect("/ws") as ws2:
+        ws1.send_json({"type": "auth", "token": t1})
+        while ws1.receive_json().get("type") != "ready":
+            pass
+        ws2.send_json({"type": "auth", "token": t2})
+        while ws2.receive_json().get("type") != "ready":
+            pass
+
+        for tid in ("messenger_gradient", "berry", "emerald", "sunset", "monochrome", "default_blue"):
+            res = c.patch(f"/api/conversations/{dmid}/theme", headers=h1, json={"theme_id": tid})
+            assert res.status_code == 200
+            assert res.json()["theme_id"] == tid
+
+        res_emoji = c.patch(
+            f"/api/conversations/{dmid}/theme",
+            headers=h2,
+            json={"theme_id": "berry", "quick_emoji": "🔥"},
+        )
+        assert res_emoji.status_code == 200
+        assert res_emoji.json() == {"conversation_id": dmid, "theme_id": "berry", "quick_emoji": "🔥"}
+
+        got_ws_update = False
+        for _ in range(20):
+            ev = ws1.receive_json()
+            if (
+                ev.get("type") == "conversation_updated"
+                and ev.get("conversation_id") == dmid
+                and ev.get("theme_id") == "berry"
+                and ev.get("quick_emoji") == "🔥"
+            ):
+                got_ws_update = True
+                break
+        assert got_ws_update
+
+    # Persisted across conversation list and group details
+    convs1 = c.get("/api/conversations", headers=h1).json()
+    dm_row = next(x for x in convs1 if x["id"] == dmid)
+    assert dm_row["theme_id"] == "berry"
+    assert dm_row["quick_emoji"] == "🔥"
+
+    grp = c.post("/api/groups", headers=h1, json={"name": "ThemeSquad", "member_ids": [u2["id"]]}).json()["group"]
+    gid = grp["id"]
+    assert c.patch(f"/api/conversations/{gid}/theme", headers=h2, json={"theme_id": "emerald", "quick_emoji": "🎉"}).status_code == 200
+    gdet = c.get(f"/api/groups/{gid}", headers=h1).json()
+    assert gdet["theme_id"] == "emerald"
+    assert gdet["quick_emoji"] == "🎉"
+
