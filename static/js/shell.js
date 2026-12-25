@@ -46,6 +46,8 @@ let currentUser = null;
 let ws = null;
 let reconnectTimer = null;
 let infoDrawerOpen = false;
+let refreshConvInFlight = null;
+let refreshConvTimer = null;
 
 // Conversations & messages state
 let conversations = []; // ordered list from server
@@ -476,25 +478,39 @@ function showDetailPane(mode) {
   else shell.classList.add("mobile-detail");
 }
 
+function scheduleRefreshConversations(delayMs = 250) {
+  if (refreshConvTimer) clearTimeout(refreshConvTimer);
+  refreshConvTimer = setTimeout(() => {
+    refreshConvTimer = null;
+    refreshConversations();
+  }, delayMs);
+}
+
 async function refreshConversations() {
-  try {
-    const resp = await apiFetch("/v1/conversations?limit=30");
-    if (!resp.ok) return;
-    const data = await resp.json();
-    conversations = Array.isArray(data) ? data : (data.items || []);
-    conversationsNextCursor = Array.isArray(data) ? null : (data.next_cursor || null);
-    if (currentUser) localdb.saveConversations(currentUser.id, conversations);
-    renderStoriesNotesTray();
-    renderChatList();
-    if (activeRail === "calls") renderCallsView();
-    else if (activeRail === "people") renderPeopleView();
-    else if (activeRail === "stories") renderStoriesView();
-    updateTabUnreadTitle();
-    if (activeConvId !== null) {
-      updateConvHeader();
-      renderPinnedBar();
+  if (refreshConvInFlight) return refreshConvInFlight;
+  refreshConvInFlight = (async () => {
+    try {
+      const resp = await apiFetch("/v1/conversations?limit=30");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      conversations = Array.isArray(data) ? data : (data.items || []);
+      conversationsNextCursor = Array.isArray(data) ? null : (data.next_cursor || null);
+      if (currentUser) localdb.saveConversations(currentUser.id, conversations);
+      renderStoriesNotesTray();
+      renderChatList();
+      if (activeRail === "calls") renderCallsView();
+      else if (activeRail === "people") renderPeopleView();
+      else if (activeRail === "stories") renderStoriesView();
+      updateTabUnreadTitle();
+      if (activeConvId !== null) {
+        updateConvHeader();
+        renderPinnedBar();
+      }
+    } catch {} finally {
+      refreshConvInFlight = null;
     }
-  } catch {}
+  })();
+  return refreshConvInFlight;
 }
 
 async function loadMoreConversations() {
@@ -1553,6 +1569,22 @@ function renderInfoDrawer() {
   privSec.appendChild(vanishBtn);
 
   if (c.type === "dm" && c.other_user) {
+    if (groupsOrg) {
+      const friendWrap = document.createElement("div");
+      friendWrap.style.cssText = "padding:4px 8px 6px;";
+      friendWrap.appendChild(
+        groupsOrg.createFriendActionControls(c.other_user.id, {
+          compact: true,
+          initialStatus: c.other_user.is_friend ? "friend" : undefined,
+          onUpdated: () => {
+            if (infoDrawerOpen) renderInfoDrawer();
+            updateConvHeader();
+          },
+        })
+      );
+      privSec.appendChild(friendWrap);
+    }
+
     const verifyBtn = document.createElement("button");
     verifyBtn.type = "button";
     verifyBtn.className = "btn btn-ghost";
@@ -2272,6 +2304,12 @@ function connectChatWs() {
       dot.classList.add("online");
       flushOutbox();
       attachments?.onWsReady();
+      groupsOrg?.refreshRelationships().then(() => {
+        if (activeRail === "people") renderPeopleView();
+      });
+      groupsOrg?.refreshMessageRequests().then(() => {
+        if (activeRail === "people") renderPeopleView();
+      });
       refreshConversations();
       return;
     }
@@ -2292,11 +2330,26 @@ function connectChatWs() {
           if (target.e2ee && e2ee) {
             e2ee.cacheOwnMessageId(msg.client_msg_id, ackId, cid, target.text, target.reply_preview);
           }
+          const c = conversations.find((x) => x.id === cid);
+          if (c) {
+            c.last_message = {
+              id: ackId,
+              sender_id: target.sender_id,
+              sender_username: target.sender_username,
+              sender_display_name: target.sender_display_name,
+              text: target.e2ee ? "🔒" : (target.text || ""),
+              kind: target.kind || "text",
+              e2ee: Boolean(target.e2ee),
+              ts: ackTs,
+              tick: target.tick,
+            };
+            renderChatList();
+          }
           if (activeConvId === cid) renderMessages(cid);
           break;
         }
       }
-      refreshConversations();
+      scheduleRefreshConversations(300);
       return;
     }
     if (msg.type === "msg_new" || msg.type === "message:new") {
@@ -2340,8 +2393,10 @@ function connectChatWs() {
           );
         }
       }
-      refreshConversations();
-      groupsOrg?.refreshMessageRequests();
+      scheduleRefreshConversations(250);
+      groupsOrg?.refreshMessageRequests().then(() => {
+        if (activeRail === "people") renderPeopleView();
+      });
       return;
     }
     if (msg.type === "receipt" || msg.type === "message:delivered" || msg.type === "message:read") {
@@ -2507,8 +2562,10 @@ function connectChatWs() {
           }
         }
       }
-      refreshConversations();
-      groupsOrg?.refreshMessageRequests();
+      scheduleRefreshConversations(250);
+      groupsOrg?.refreshMessageRequests().then(() => {
+        if (activeRail === "people") renderPeopleView();
+      });
       return;
     }
     if (msg.type === "member_removed") {
@@ -2732,13 +2789,20 @@ async function enterAppShell(loginPassword = null) {
   }
 
   e2ee?.initForUser(currentUser, loginPassword).then(() => {
-    refreshConversations();
-    if (activeConvId !== null) updateConvHeader();
+    renderChatList();
+    if (activeConvId !== null) {
+      updateConvHeader();
+      renderMessages(activeConvId);
+    }
   });
   refreshConversations();
   refreshContacts();
-  groupsOrg?.refreshRelationships();
-  groupsOrg?.refreshMessageRequests();
+  groupsOrg?.refreshRelationships().then(() => {
+    if (activeRail === "people") renderPeopleView();
+  });
+  groupsOrg?.refreshMessageRequests().then(() => {
+    if (activeRail === "people") renderPeopleView();
+  });
   connectChatWs();
   if (pendingInviteCode) {
     const code = pendingInviteCode;
@@ -2973,27 +3037,32 @@ function showInvitePreview(card) {
   ab.textContent = card.about || "";
 
   const btns = document.createElement("div");
-  btns.style.cssText = "display:flex;gap:8px;margin-top:8px;";
-  const addBtn = document.createElement("button");
-  addBtn.type = "button";
-  addBtn.className = "btn";
-  addBtn.textContent = card.is_contact ? "In Contacts" : "Add contact";
-  addBtn.disabled = Boolean(card.is_contact);
-  addBtn.onclick = async () => {
-    const r = await apiFetch("/api/contacts", { method: "POST", body: JSON.stringify({ user_id: card.id }) });
-    if (r.ok) {
-      addBtn.textContent = "In Contacts";
-      addBtn.disabled = true;
-      toast("Contact added", "success");
-      refreshContacts();
-    }
-  };
+  btns.style.cssText = "display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;justify-content:center;";
+  const friendCtrl = groupsOrg
+    ? groupsOrg.createFriendActionControls(card.id, { initialStatus: card.relationship_status || "none" })
+    : (() => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn";
+        b.textContent = card.is_contact ? "In Contacts" : "Add contact";
+        b.disabled = Boolean(card.is_contact);
+        b.onclick = async () => {
+          const r = await apiFetch("/api/contacts", { method: "POST", body: JSON.stringify({ user_id: card.id }) });
+          if (r.ok) {
+            b.textContent = "In Contacts";
+            b.disabled = true;
+            toast("Contact added", "success");
+            refreshContacts();
+          }
+        };
+        return b;
+      })();
   const msgBtn = document.createElement("button");
   msgBtn.type = "button";
   msgBtn.className = "btn btn-primary";
   msgBtn.textContent = "Message";
   msgBtn.onclick = async () => {
-    const r = await apiFetch("/api/conversations/dm", { method: "POST", body: JSON.stringify({ user_id: card.id }) });
+    const r = await apiFetch("/v1/conversations", { method: "POST", body: JSON.stringify({ type: "direct", user_id: card.id }) });
     if (r.ok) {
       const dm = await r.json();
       modal.hidden = true;
@@ -3004,7 +3073,7 @@ function showInvitePreview(card) {
       toast(err.detail || "Cannot message this user", "error");
     }
   };
-  btns.append(addBtn, msgBtn);
+  btns.append(friendCtrl, msgBtn);
   body.append(av, name, uname, ab, btns);
   modal.hidden = false;
 }
@@ -3032,6 +3101,27 @@ function openContactInfoModal(conv) {
   abEl.className = "muted";
   abEl.style.cssText = "text-align:center;font-size:13px;";
   abEl.textContent = u.about || "";
+
+  // Friend status & Add / Accept / Remove Friend controls
+  const friendControlsSlot = document.createElement("div");
+  friendControlsSlot.style.cssText = "display:flex;justify-content:center;margin:2px 0 6px;";
+  const mountFriendControls = () => {
+    if (!groupsOrg) return;
+    friendControlsSlot.replaceChildren(
+      groupsOrg.createFriendActionControls(u.id, {
+        initialStatus: u.is_friend ? "friend" : undefined,
+        onUpdated: async () => {
+          await refreshConversations();
+          if (infoDrawerOpen) renderInfoDrawer();
+          updateConvHeader();
+        },
+      })
+    );
+  };
+  mountFriendControls();
+  groupsOrg?.refreshRelationships().then(() => {
+    if (!modal.hidden) mountFriendControls();
+  });
 
   // Inline nickname edit
   const nickRow = document.createElement("div");
@@ -3097,7 +3187,7 @@ function openContactInfoModal(conv) {
     refreshConversations();
   };
 
-  body.append(av, labelEl, subEl, abEl, nickRow);
+  body.append(av, labelEl, subEl, abEl, friendControlsSlot, nickRow);
   if (!u.is_blocked_by_me) body.appendChild(reportChkLbl);
   body.append(blkBtn, delChatBtn);
 
@@ -3224,8 +3314,16 @@ function switchNavTab(tabName) {
   }
 
   if (tabName === "calls") renderCallsView();
-  else if (tabName === "people") renderPeopleView();
-  else if (tabName === "stories") renderStoriesView();
+  else if (tabName === "people") {
+    renderPeopleView();
+    Promise.all([
+      groupsOrg?.refreshRelationships(),
+      groupsOrg?.refreshMessageRequests(),
+      refreshContacts(),
+    ]).then(() => {
+      if (activeRail === "people") renderPeopleView();
+    });
+  } else if (tabName === "stories") renderStoriesView();
   else {
     renderStoriesNotesTray();
     renderChatList();
@@ -3375,16 +3473,22 @@ function initShellHandlers() {
       un.textContent = `@${u.username}`;
       info.append(nm, un);
 
-      const addB = document.createElement("button");
-      addB.type = "button";
-      addB.className = "btn";
-      addB.textContent = u.is_contact ? "Added" : "Add Friend";
-      addB.disabled = Boolean(u.is_contact);
-      addB.onclick = async () => {
-        const res = await groupsOrg.setRelationship(u.id, "friend_request");
-        await apiFetch("/api/contacts", { method: "POST", body: JSON.stringify({ user_id: u.id }) });
-        if (res) { addB.textContent = res.status === "friend" ? "Friends" : "Sent"; addB.disabled = true; toast("Friend request sent", "success"); refreshContacts(); }
-      };
+      const friendControl = groupsOrg
+        ? groupsOrg.createFriendActionControls(u.id, { compact: true, initialStatus: u.relationship_status || "none" })
+        : (() => {
+            const addB = document.createElement("button");
+            addB.type = "button";
+            addB.className = "btn";
+            addB.textContent = u.is_contact ? "Added" : "Add Friend";
+            addB.disabled = Boolean(u.is_contact);
+            addB.onclick = async () => {
+              await apiFetch("/api/contacts", { method: "POST", body: JSON.stringify({ user_id: u.id }) });
+              addB.textContent = "Added";
+              addB.disabled = true;
+              refreshContacts();
+            };
+            return addB;
+          })();
 
       const msgB = document.createElement("button");
       msgB.type = "button";
@@ -3405,7 +3509,7 @@ function initShellHandlers() {
           toast(err.detail || "Cannot message this user", "error");
         }
       };
-      row.append(av, info, addB, msgB);
+      row.append(av, info, friendControl, msgB);
       dmResults.appendChild(row);
     }
   }
@@ -3499,6 +3603,13 @@ function initShellHandlers() {
 
   document.getElementById("inv-prev-close").onclick = () => { document.getElementById("invite-preview-modal").hidden = true; };
   document.getElementById("cinfo-close").onclick = () => { document.getElementById("contact-info-modal").hidden = true; };
+  document.addEventListener("click", (e) => {
+    const bd = e.target;
+    if (!(bd instanceof HTMLElement) || !bd.classList.contains("modal-backdrop")) return;
+    if (bd.id === "e2ee-unlock-modal") return;
+    if (bd.id === "scan-invite-modal") stopScanCamera();
+    bd.hidden = true;
+  });
   document.getElementById("conv-header-info-btn").onclick = () => {
     setInfoDrawerOpen(!infoDrawerOpen);
   };
@@ -4506,6 +4617,13 @@ function initPolishAndShortcuts() {
       document.getElementById("my-invite-modal").hidden = true;
       document.getElementById("invite-preview-modal").hidden = true;
       document.getElementById("contact-info-modal").hidden = true;
+      document.getElementById("new-dm-modal").hidden = true;
+      document.getElementById("delete-msg-modal").hidden = true;
+      document.getElementById("msg-info-modal").hidden = true;
+      document.getElementById("reaction-details-modal").hidden = true;
+      document.getElementById("forward-modal").hidden = true;
+      document.getElementById("nicknames-modal").hidden = true;
+      document.getElementById("safety-report-modal").hidden = true;
       attachments?.closeLightbox();
       if (!document.getElementById("scan-invite-modal").hidden) {
         stopScanCamera();

@@ -268,11 +268,15 @@ tbody td {
   align-items: center;
   justify-content: center;
   padding: 16px;
+  overflow-y: auto;
 }
 
 .modal-card {
   width: 100%;
   max-width: 460px;
+  max-height: min(90dvh, 760px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--surface-1);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
@@ -281,6 +285,20 @@ tbody td {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.modal-sticky-header {
+  position: sticky;
+  top: -20px;
+  z-index: 5;
+  background: var(--surface-1);
+  padding: 14px 0 10px;
+  margin: -14px 0 2px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
 }
 
 .modal-actions {

@@ -111,6 +111,7 @@
         <button type="button" class="rail-btn" data-rail="people" title="People" aria-label="People">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           <span class="rail-label">People</span>
+          <span id="people-req-badge" class="rail-badge" hidden>0</span>
         </button>
         <button type="button" class="rail-btn" data-rail="stories" title="Stories" aria-label="Stories">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>
@@ -680,7 +681,7 @@
   <!-- Contact Info Modal -->
   <div id="contact-info-modal" class="modal-backdrop" hidden>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="cinfo-title">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <div class="modal-sticky-header">
         <h2 id="cinfo-title" class="section-title" style="margin:0;">Contact Info</h2>
         <button id="cinfo-close" type="button" class="btn btn-ghost">Close</button>
       </div>
@@ -723,8 +724,8 @@
 
   <!-- Group Info Modal -->
   <div id="group-info-modal" class="modal-backdrop" hidden>
-    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="ginfo-title" style="max-width:480px;max-height:86dvh;overflow-y:auto;">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="ginfo-title" style="max-width:480px;">
+      <div class="modal-sticky-header">
         <h2 id="ginfo-title" class="section-title" style="margin:0;">Group Info</h2>
         <button id="ginfo-close" type="button" class="btn btn-ghost">Close</button>
       </div>

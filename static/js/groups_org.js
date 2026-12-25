@@ -34,11 +34,20 @@ export function createGroupsOrgController(deps) {
   let mentionTokenRange = null; // { start, end }
   let pendingMentions = new Map(); // lowercase username -> { user_id, username }
 
+  function updatePeopleBadge() {
+    const badge = document.getElementById("people-req-badge");
+    if (!badge) return;
+    const count = (relationships.pending_received?.length || 0) + (messageRequests?.length || 0);
+    badge.textContent = count > 99 ? "99+" : String(count);
+    badge.hidden = count === 0;
+  }
+
   async function refreshRelationships() {
     try {
       const r = await apiFetch("/v1/relationships");
       if (r.ok) relationships = await r.json();
     } catch {}
+    updatePeopleBadge();
     return relationships;
   }
 
@@ -50,7 +59,153 @@ export function createGroupsOrgController(deps) {
         messageRequests = d.items || [];
       }
     } catch {}
+    updatePeopleBadge();
     return messageRequests;
+  }
+
+  function getRelationshipStatusForUser(targetUserId, fallbackStatus = "none") {
+    const tid = Number(targetUserId);
+    if (!tid) return "none";
+    if ((relationships.blocked || []).some((u) => Number(u.user_id ?? u.id) === tid)) return "blocked";
+    if ((relationships.friends || []).some((u) => Number(u.user_id ?? u.id) === tid)) return "friend";
+    if ((relationships.pending_received || []).some((u) => Number(u.user_id ?? u.id) === tid)) return "pending_received";
+    if ((relationships.pending_sent || []).some((u) => Number(u.user_id ?? u.id) === tid)) return "pending_sent";
+    return fallbackStatus || "none";
+  }
+
+  function createFriendActionControls(targetUserId, options = {}) {
+    const { compact = false, initialStatus = "none", onUpdated = null } = options;
+    const tid = Number(targetUserId);
+    const wrap = document.createElement("div");
+    wrap.style.cssText = compact
+      ? "display:flex;gap:6px;align-items:center;flex-wrap:wrap;"
+      : "display:flex;gap:8px;align-items:center;justify-content:center;flex-wrap:wrap;";
+
+    function render(statusOverride = null) {
+      wrap.replaceChildren();
+      const st = statusOverride || getRelationshipStatusForUser(tid, initialStatus);
+      const btnCls = compact ? "btn-mini" : "btn";
+      if (st === "blocked") {
+        const tag = document.createElement("span");
+        tag.className = "muted";
+        tag.style.fontSize = "12px";
+        tag.textContent = "Blocked";
+        wrap.appendChild(tag);
+        return;
+      }
+      if (st === "friend") {
+        if (!compact) {
+          const badge = document.createElement("span");
+          badge.className = "badge";
+          badge.style.cssText = "background:rgba(49,162,76,0.16);color:#31A24C;padding:6px 10px;border-radius:999px;font-weight:600;font-size:12px;";
+          badge.textContent = "✓ Friends";
+          wrap.appendChild(badge);
+        }
+        const rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = compact ? "btn btn-ghost" : "btn";
+        rmBtn.style.fontSize = compact ? "12px" : "";
+        rmBtn.textContent = "Remove Friend";
+        rmBtn.onclick = async (e) => {
+          e.stopPropagation();
+          rmBtn.disabled = true;
+          const ok = await removeRelationship(tid, "friend");
+          if (ok) {
+            toast("Friend removed", "info");
+            render("none");
+            if (onUpdated) await onUpdated("none");
+          } else {
+            rmBtn.disabled = false;
+          }
+        };
+        wrap.appendChild(rmBtn);
+        return;
+      }
+      if (st === "pending_received") {
+        const accBtn = document.createElement("button");
+        accBtn.type = "button";
+        accBtn.className = compact ? "btn-mini" : "btn btn-primary";
+        accBtn.textContent = "Accept Friend";
+        accBtn.onclick = async (e) => {
+          e.stopPropagation();
+          accBtn.disabled = true;
+          const res = await setRelationship(tid, "accept");
+          if (res) {
+            toast("Friend request accepted", "success");
+            render("friend");
+            if (onUpdated) await onUpdated("friend");
+          } else {
+            accBtn.disabled = false;
+          }
+        };
+        const decBtn = document.createElement("button");
+        decBtn.type = "button";
+        decBtn.className = "btn btn-ghost";
+        decBtn.style.fontSize = compact ? "12px" : "";
+        decBtn.textContent = "Decline";
+        decBtn.onclick = async (e) => {
+          e.stopPropagation();
+          decBtn.disabled = true;
+          const res = await setRelationship(tid, "decline");
+          if (res) {
+            toast("Friend request declined", "info");
+            render("none");
+            if (onUpdated) await onUpdated("none");
+          } else {
+            decBtn.disabled = false;
+          }
+        };
+        wrap.append(accBtn, decBtn);
+        return;
+      }
+      if (st === "pending_sent") {
+        const sentBtn = document.createElement("button");
+        sentBtn.type = "button";
+        sentBtn.className = btnCls;
+        sentBtn.disabled = true;
+        sentBtn.textContent = "Request Sent";
+        const canBtn = document.createElement("button");
+        canBtn.type = "button";
+        canBtn.className = "btn btn-ghost";
+        canBtn.style.fontSize = compact ? "12px" : "";
+        canBtn.textContent = "Cancel";
+        canBtn.onclick = async (e) => {
+          e.stopPropagation();
+          canBtn.disabled = true;
+          const res = await setRelationship(tid, "cancel");
+          if (res) {
+            toast("Friend request cancelled", "info");
+            render("none");
+            if (onUpdated) await onUpdated("none");
+          } else {
+            canBtn.disabled = false;
+          }
+        };
+        wrap.append(sentBtn, canBtn);
+        return;
+      }
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.className = compact ? "btn-mini" : "btn btn-primary";
+      addBtn.textContent = "Add Friend";
+      addBtn.onclick = async (e) => {
+        e.stopPropagation();
+        addBtn.disabled = true;
+        const res = await setRelationship(tid, "friend_request");
+        if (res) {
+          const nextSt = res.status || "pending_sent";
+          toast(nextSt === "friend" ? "You are now friends!" : "Friend request sent", "success");
+          render(nextSt);
+          if (onUpdated) await onUpdated(nextSt);
+        } else {
+          addBtn.disabled = false;
+        }
+      };
+      wrap.appendChild(addBtn);
+    }
+
+    render();
+    return wrap;
   }
 
   function invalidateMemberCache(convId = null) {
@@ -547,19 +702,36 @@ export function createGroupsOrgController(deps) {
     } else {
       for (const u of inc) {
         const row = document.createElement("div");
-        row.className = "session-row";
+        row.className = "request-card";
+        const top = document.createElement("div");
+        top.style.cssText = "display:flex;align-items:center;gap:8px;";
+        const av = document.createElement("span");
+        av.className = "avatar-circle sm";
+        applyAvatarEl(av, u);
+        const info = document.createElement("div");
+        info.style.cssText = "flex:1;min-width:0;";
         const nm = document.createElement("strong");
-        nm.textContent = `${u.display_name} (@${u.username})`;
+        nm.textContent = u.display_name || u.username;
+        const sub = document.createElement("div");
+        sub.className = "muted";
+        sub.style.fontSize = "12px";
+        sub.textContent = `@${u.username}`;
+        info.append(nm, sub);
+        top.append(av, info);
+
         const acts = document.createElement("div");
         acts.className = "friend-row-acts";
         const acc = document.createElement("button");
         acc.type = "button"; acc.className = "btn-mini"; acc.textContent = "Confirm";
-        acc.onclick = () => setRelationship(u.user_id, "accept");
+        acc.onclick = async () => {
+          const res = await setRelationship(u.user_id, "accept");
+          if (res) toast(`You and ${u.display_name || u.username} are now friends`, "success");
+        };
         const dec = document.createElement("button");
         dec.type = "button"; dec.className = "btn btn-ghost"; dec.textContent = "Decline";
         dec.onclick = () => setRelationship(u.user_id, "decline");
         acts.append(acc, dec);
-        row.append(nm, acts);
+        row.append(top, acts);
         frCard.appendChild(row);
       }
       for (const u of sent) {
@@ -731,6 +903,9 @@ export function createGroupsOrgController(deps) {
   return {
     refreshRelationships,
     refreshMessageRequests,
+    updatePeopleBadge,
+    getRelationshipStatusForUser,
+    createFriendActionControls,
     getRelationshipsState: () => relationships,
     getMessageRequests: () => messageRequests,
     invalidateMemberCache,
