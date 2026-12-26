@@ -127,8 +127,9 @@ def test_cloud_file_upload_redirect_and_delete_without_local_disk(tmp_path, monk
         assert dl_att.status_code == 307
         assert "download=photo.png" in dl_att.headers["location"]
 
-        # Legacy /files/{fid} also redirects as attachment
-        dl_legacy = c.get(f"/files/{fid}", follow_redirects=False)
+        # Legacy /files/{fid} requires auth + RLS membership, then redirects as attachment
+        assert c.get(f"/files/{fid}", follow_redirects=False).status_code == 401
+        dl_legacy = c.get(f"/files/{fid}", headers=h2, follow_redirects=False)
         assert dl_legacy.status_code == 307
         assert "download=photo.png" in dl_legacy.headers["location"]
 

@@ -14,6 +14,7 @@ import hmac
 import io
 from pathlib import Path
 import hashlib
+import json
 import re
 import secrets
 import socket
@@ -35,6 +36,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from app import backlog_lab, config as _config, db, linkpreview, netstats, nettools
+from app.security_rls import require_conv_member, require_file_access, require_message_access
+from app.security_webhooks import require_verified_webhook
 from app.config import (
     ADMIN_BOOTSTRAP,
     ADMIN_PASSWORD,
@@ -831,9 +834,108 @@ def auth_login(body: UserLoginRequest, request: Request) -> dict[str, Any]:
         _user_login_locks.pop(ip_key, None)
         _user_login_locks.pop(u_key, None)
 
+    if db.is_totp_enabled(int(user["id"])):
+        challenge = db.create_totp_challenge(int(user["id"]), ttl_sec=300)
+        return {
+            "requires_2fa": True,
+            "challenge_token": challenge,
+            "user": {"id": user["id"], "username": user["username"]},
+        }
+
     ua = request.headers.get("user-agent", "")
     token, _ = db.create_session(user["id"], _parse_device_label(ua), ip)
     return {"token": token, "user": user}
+
+
+class TotpCodeRequest(BaseModel):
+    code: str
+
+
+class Login2faRequest(BaseModel):
+    challenge_token: str
+    code: str
+
+
+_totp_guard = threading.Lock()
+_totp_failures: dict[str, list[float]] = {}
+_totp_locks: dict[str, float] = {}
+
+
+@app.post("/api/auth/login/2fa")
+def auth_login_2fa(body: Login2faRequest, request: Request) -> dict[str, Any]:
+    """Complete login for a 2FA-enabled user using a 6-digit TOTP or recovery code."""
+    ip = _client_ip(request)
+    c_key = f"ip:{ip}"
+    now = time.monotonic()
+    with _totp_guard:
+        if _totp_locks.get(c_key, 0.0) > now:
+            raise HTTPException(status_code=429, detail="Too many failed 2FA attempts. Try again shortly.")
+    try:
+        user, method = db.consume_totp_challenge(body.challenge_token, body.code)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PermissionError as exc:
+        with _totp_guard:
+            fails = [t for t in _totp_failures.get(c_key, []) if now - t < 300.0]
+            fails.append(now)
+            _totp_failures[c_key] = fails
+            if len(fails) >= 5:
+                _totp_locks[c_key] = now + 60.0
+                raise HTTPException(status_code=429, detail="Too many failed 2FA attempts. Locked for 60s.") from exc
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    with _totp_guard:
+        _totp_failures.pop(c_key, None)
+        _totp_locks.pop(c_key, None)
+
+    ua = request.headers.get("user-agent", "")
+    token, _ = db.create_session(user["id"], _parse_device_label(ua), ip)
+    return {"token": token, "user": user, "method": method}
+
+
+@app.get("/v1/security/2fa")
+def v1_2fa_status(ctx: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return db.get_totp_status(ctx["user"]["id"])
+
+
+@app.post("/v1/security/2fa/setup")
+def v1_2fa_setup(ctx: dict[str, Any] = Depends(require_user)) -> dict[str, str]:
+    user = ctx["user"]
+    return db.begin_totp_setup(int(user["id"]), str(user["username"]))
+
+
+@app.post("/v1/security/2fa/enable")
+def v1_2fa_enable(body: TotpCodeRequest, ctx: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    try:
+        return db.confirm_totp_setup(int(ctx["user"]["id"]), body.code)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@app.post("/v1/security/2fa/disable")
+def v1_2fa_disable(body: TotpCodeRequest, ctx: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    try:
+        disabled = db.disable_totp(int(ctx["user"]["id"]), body.code)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {"ok": True, "enabled": False, "disabled": disabled}
+
+
+@app.post("/v1/webhooks/cloudinary")
+async def v1_webhook_cloudinary(
+    request: Request,
+    raw_body: bytes = Depends(require_verified_webhook),
+) -> dict[str, Any]:
+    """Receive signed Cloudinary/external webhook callbacks (HMAC-SHA256 + replay check)."""
+    try:
+        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON webhook payload.") from exc
+    event_type = str(payload.get("notification_type") or payload.get("event") or "unknown")[:64]
+    log_app("INFO", f"Verified webhook received: {event_type}")
+    return {"ok": True, "verified": True, "event": event_type}
 
 
 @app.post("/api/auth/logout")
@@ -1107,8 +1209,7 @@ def conversations_messages(
     ctx: dict[str, Any] = Depends(require_user),
 ) -> list[dict[str, Any]]:
     """Cursor-paged messages (newest first) for a conversation."""
-    if not db.is_conversation_member(conv_id, ctx["user"]["id"]):
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    require_conv_member(conv_id, ctx["user"]["id"])
     return db.get_conversation_messages(conv_id, ctx["user"]["id"], before_id=before_id, limit=limit)
 
 
@@ -1121,8 +1222,7 @@ def conversations_media(
     ctx: dict[str, Any] = Depends(require_user),
 ) -> list[dict[str, Any]]:
     """Return shared media, files, or links in a conversation (membership checked)."""
-    if not db.is_conversation_member(conv_id, ctx["user"]["id"]):
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    require_conv_member(conv_id, ctx["user"]["id"])
     return db.get_conversation_media(
         conv_id, ctx["user"]["id"], kind=kind, before_id=before_id, limit=limit
     )
@@ -1136,8 +1236,7 @@ def conversations_mark_read(
 ) -> dict[str, Any]:
     """Mark messages up to up_to_id as read and notify online senders."""
     uid = ctx["user"]["id"]
-    if not db.is_conversation_member(conv_id, uid):
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    require_conv_member(conv_id, uid)
     newly = db.mark_messages_read(conv_id, uid, body.up_to_id)
     hub.notify_read_receipts(conv_id, uid, newly)
     return {"ok": True, "read_count": len(newly)}
@@ -1596,11 +1695,7 @@ def v1_message_edit(
 ) -> dict[str, Any]:
     """Edit a text or E2EE message within edit_window_minutes (15m default) and broadcast."""
     uid = ctx["user"]["id"]
-    orig = db.get_message_by_id(msg_id)
-    if orig is None or not db.is_conversation_member(int(orig["conversation_id"]), uid):
-        raise HTTPException(status_code=404, detail="Message not found")
-    if int(orig["sender_id"]) != uid:
-        raise HTTPException(status_code=403, detail="You can only edit your own messages.")
+    require_message_access(msg_id, uid, require_sender=True)
 
     settings = db.get_runtime_settings()
     if body.envelope is not None:
@@ -1667,9 +1762,7 @@ def v1_message_delete(
         raise HTTPException(status_code=400, detail="scope must be 'me' or 'all'")
     user = ctx["user"]
     uid = int(user["id"])
-    orig = db.get_message_by_id(msg_id)
-    if orig is None or not db.is_conversation_member(int(orig["conversation_id"]), uid):
-        raise HTTPException(status_code=404, detail="Message not found")
+    orig = require_message_access(msg_id, uid)
 
     if scope == "me":
         conv_id = db.hide_message_for_user(msg_id, uid)
@@ -3078,15 +3171,8 @@ def create_file_signed_url(
     ctx: dict[str, Any] = Depends(require_user),
 ) -> dict[str, Any]:
     """Issue a short-lived (60s) signed URL so <img>/<video>/<audio> can fetch protected files."""
-    if not file_id or not file_id.isalnum():
-        raise HTTPException(status_code=404, detail="File not found")
-    row = db.get_file_record(file_id)
-    if row is None or row.get("deleted_at") is not None:
-        raise HTTPException(status_code=404, detail="File not found")
     uid = int(ctx["user"]["id"])
-    conv_id = row.get("conversation_id")
-    if conv_id is not None and not db.is_conversation_member(int(conv_id), uid):
-        raise HTTPException(status_code=404, detail="File not found")
+    require_file_access(file_id, uid)
     token, exp = create_signed_file_token(file_id, uid)
     return {"url": f"/api/files/{file_id}?t={token}", "expires_at": exp}
 
@@ -3140,16 +3226,7 @@ def download_protected_file(
     if uid is None:
         raise HTTPException(status_code=401, detail="Authentication required")
 
-    if not file_id or not file_id.isalnum():
-        raise HTTPException(status_code=404, detail="File not found")
-
-    row = db.get_file_record(file_id)
-    if row is None or row.get("deleted_at") is not None:
-        raise HTTPException(status_code=404, detail="File not found")
-
-    conv_id = row.get("conversation_id")
-    if conv_id is not None and not db.is_conversation_member(int(conv_id), uid):
-        raise HTTPException(status_code=404, detail="File not found")
+    row = require_file_access(file_id, uid)
 
     target = file_manager.resolve_file_target(file_id)
     if target is None:
@@ -3219,8 +3296,25 @@ def download_protected_file(
 
 
 @app.get("/files/{file_id}")
-def download_file(file_id: str) -> Response:
-    """Serve an uploaded file as an attachment from cloud storage or uploads/."""
+def download_file(
+    file_id: str,
+    t: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
+) -> Response:
+    """Serve an uploaded file as an attachment (auth + strict app-layer RLS enforced)."""
+    uid: int | None = None
+    bearer = _extract_bearer(authorization)
+    if bearer:
+        res = db.get_session_by_token(bearer)
+        if res is not None:
+            _sess, user = res
+            uid = int(user["id"])
+    elif t:
+        uid = verify_signed_file_token(file_id, t)
+    if uid is None:
+        raise HTTPException(status_code=401, detail="Authentication required")
+
+    require_file_access(file_id, uid)
     target = file_manager.resolve_file_target(file_id)
     if target is None:
         raise HTTPException(status_code=404, detail="File not found")

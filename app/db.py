@@ -880,6 +880,38 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
         )
         """
     )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS user_totp (
+            user_id {int_type} PRIMARY KEY,
+            secret TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            created_at {int_type} NOT NULL,
+            enabled_at {int_type}
+        )
+        """
+    )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS user_recovery_codes (
+            id {pk_type},
+            user_id {int_type} NOT NULL,
+            code_hash TEXT NOT NULL,
+            used_at {int_type},
+            created_at {int_type} NOT NULL
+        )
+        """
+    )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS totp_challenges (
+            token_hash TEXT PRIMARY KEY,
+            user_id {int_type} NOT NULL,
+            expires_at {int_type} NOT NULL,
+            used_at {int_type}
+        )
+        """
+    )
 
     existing_cols: set[tuple[str, str]] | None = None
     if is_postgres:
@@ -988,6 +1020,8 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
     exec_fn("CREATE INDEX IF NOT EXISTS idx_notes_expires ON user_notes (expires_at)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions (expires_at)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_user_devices_uid ON user_devices (user_id, is_revoked)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_recovery_codes_uid ON user_recovery_codes (user_id, used_at)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_totp_challenges_exp ON totp_challenges (expires_at)")
 
 
 def init_db() -> None:
@@ -7596,3 +7630,202 @@ def unified_search(
         "contacts": contacts_out,
         "conversations": convs_out,
     }
+
+
+# --- Two-Factor Authentication (TOTP via pyotp + Hashed One-Time Recovery Codes) ---
+
+_RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def _normalize_recovery_code(raw: str) -> str:
+    return "".join(ch for ch in str(raw or "").upper() if ch.isalnum())
+
+
+def _generate_recovery_codes(count: int = 8) -> list[str]:
+    codes: list[str] = []
+    for _ in range(count):
+        chars = "".join(secrets.choice(_RECOVERY_ALPHABET) for _ in range(8))
+        codes.append(f"{chars[:4]}-{chars[4:]}")
+    return codes
+
+
+def is_totp_enabled(user_id: int) -> bool:
+    """Return True when TOTP 2FA is actively enabled for user_id."""
+    row = _run_query(
+        "SELECT enabled FROM user_totp WHERE user_id = ?",
+        (int(user_id),),
+        fetch="one",
+    )
+    return bool(row and row.get("enabled"))
+
+
+def get_totp_status(user_id: int) -> dict[str, Any]:
+    """Return 2FA status and remaining unused recovery code count."""
+    uid = int(user_id)
+    row = _run_query(
+        "SELECT enabled, enabled_at FROM user_totp WHERE user_id = ?",
+        (uid,),
+        fetch="one",
+    )
+    enabled = bool(row and row.get("enabled"))
+    rem = 0
+    if enabled:
+        cnt = _run_query(
+            "SELECT COUNT(*) AS n FROM user_recovery_codes WHERE user_id = ? AND used_at IS NULL",
+            (uid,),
+            fetch="one",
+        )
+        rem = int((cnt or {}).get("n") or 0)
+    return {
+        "enabled": enabled,
+        "enabled_at": row.get("enabled_at") if (row and enabled) else None,
+        "recovery_codes_remaining": rem,
+    }
+
+
+def begin_totp_setup(user_id: int, username: str, issuer: str = "NetChat") -> dict[str, str]:
+    """Generate a new pending TOTP secret & otpauth URI for Google Authenticator / Authy."""
+    import pyotp
+
+    uid = int(user_id)
+    secret = pyotp.random_base32()
+    now = int(time.time())
+    _run_query(
+        """
+        INSERT INTO user_totp (user_id, secret, enabled, created_at, enabled_at)
+        VALUES (?, ?, 0, ?, NULL)
+        ON CONFLICT(user_id) DO UPDATE SET
+            secret = excluded.secret,
+            enabled = 0,
+            created_at = excluded.created_at,
+            enabled_at = NULL
+        """,
+        (uid, secret, now),
+    )
+    uri = pyotp.TOTP(secret).provisioning_uri(name=str(username), issuer_name=issuer)
+    return {"secret": secret, "otpauth_uri": uri}
+
+
+def confirm_totp_setup(user_id: int, code: str) -> dict[str, Any]:
+    """Verify initial 6-digit TOTP code, activate 2FA, and return 8 one-time recovery codes."""
+    import pyotp
+
+    uid = int(user_id)
+    row = _run_query("SELECT secret, enabled FROM user_totp WHERE user_id = ?", (uid,), fetch="one")
+    if row is None:
+        raise ValueError("Start 2FA setup first.")
+    clean = str(code or "").strip().replace(" ", "")
+    if not clean.isdigit() or len(clean) != 6:
+        raise ValueError("Enter a valid 6-digit authenticator code.")
+    if not pyotp.TOTP(str(row["secret"])).verify(clean, valid_window=1):
+        raise PermissionError("Invalid authenticator code.")
+
+    now = int(time.time())
+    _run_query(
+        "UPDATE user_totp SET enabled = 1, enabled_at = ? WHERE user_id = ?",
+        (now, uid),
+    )
+    _run_query("DELETE FROM user_recovery_codes WHERE user_id = ?", (uid,))
+    plain_codes = _generate_recovery_codes(8)
+    for rc in plain_codes:
+        norm = _normalize_recovery_code(rc)
+        _run_query(
+            "INSERT INTO user_recovery_codes (user_id, code_hash, used_at, created_at) VALUES (?, ?, NULL, ?)",
+            (uid, _hash_pin_pbkdf2(norm), now),
+        )
+    return {"enabled": True, "enabled_at": now, "recovery_codes": plain_codes}
+
+
+def verify_user_totp_or_recovery(user_id: int, code: str) -> tuple[bool, str | None]:
+    """Verify a 6-digit TOTP code or consume an unused hashed recovery code."""
+    import pyotp
+
+    uid = int(user_id)
+    row = _run_query("SELECT secret, enabled FROM user_totp WHERE user_id = ?", (uid,), fetch="one")
+    if row is None or not row.get("enabled"):
+        return False, None
+
+    raw = str(code or "").strip()
+    digits = raw.replace(" ", "")
+    if digits.isdigit() and len(digits) == 6:
+        if pyotp.TOTP(str(row["secret"])).verify(digits, valid_window=1):
+            return True, "totp"
+
+    norm_rc = _normalize_recovery_code(raw)
+    if len(norm_rc) == 8:
+        rc_rows = _run_query(
+            "SELECT id, code_hash FROM user_recovery_codes WHERE user_id = ? AND used_at IS NULL",
+            (uid,),
+            fetch="all",
+        )
+        now = int(time.time())
+        for rr in rc_rows:
+            if _verify_pin_pbkdf2(norm_rc, str(rr["code_hash"])):
+                updated = _run_query(
+                    "UPDATE user_recovery_codes SET used_at = ? WHERE id = ? AND used_at IS NULL",
+                    (now, int(rr["id"])),
+                    fetch="rowcount",
+                )
+                if updated:
+                    return True, "recovery"
+    return False, None
+
+
+def disable_totp(user_id: int, code: str) -> bool:
+    """Disable 2FA after verifying a valid TOTP or unused recovery code."""
+    uid = int(user_id)
+    if not is_totp_enabled(uid):
+        return False
+    ok, _ = verify_user_totp_or_recovery(uid, code)
+    if not ok:
+        raise PermissionError("Invalid 2FA or recovery code.")
+    _run_query("DELETE FROM user_recovery_codes WHERE user_id = ?", (uid,))
+    _run_query("DELETE FROM user_totp WHERE user_id = ?", (uid,))
+    _run_query("DELETE FROM totp_challenges WHERE user_id = ?", (uid,))
+    return True
+
+
+def create_totp_challenge(user_id: int, ttl_sec: int = 300) -> str:
+    """Create a short-lived single-use 2FA login challenge token (stores SHA-256 hash only)."""
+    now = int(time.time())
+    _run_query("DELETE FROM totp_challenges WHERE expires_at < ?", (now,))
+    token = secrets.token_urlsafe(32)
+    thash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    _run_query(
+        "INSERT INTO totp_challenges (token_hash, user_id, expires_at, used_at) VALUES (?, ?, ?, NULL)",
+        (thash, int(user_id), now + max(60, int(ttl_sec))),
+    )
+    return token
+
+
+def consume_totp_challenge(challenge_token: str, code: str) -> tuple[dict[str, Any], str]:
+    """Verify TOTP/recovery code for a challenge token and consume it atomically on success."""
+    clean_tok = str(challenge_token or "").strip()
+    if not clean_tok:
+        raise ValueError("Missing 2FA challenge token.")
+    thash = hashlib.sha256(clean_tok.encode("utf-8")).hexdigest()
+    now = int(time.time())
+    row = _run_query(
+        "SELECT user_id, expires_at, used_at FROM totp_challenges WHERE token_hash = ?",
+        (thash,),
+        fetch="one",
+    )
+    if row is None or row.get("used_at") is not None or int(row["expires_at"]) < now:
+        raise PermissionError("2FA challenge expired or invalid. Please log in again.")
+
+    uid = int(row["user_id"])
+    ok, method = verify_user_totp_or_recovery(uid, code)
+    if not ok or not method:
+        raise PermissionError("Invalid 2FA or recovery code.")
+
+    consumed = _run_query(
+        "UPDATE totp_challenges SET used_at = ? WHERE token_hash = ? AND used_at IS NULL",
+        (now, thash),
+        fetch="rowcount",
+    )
+    if not consumed:
+        raise PermissionError("2FA challenge already used.")
+    user = get_user_by_id(uid)
+    if user is None or not user.get("is_active"):
+        raise PermissionError("Account is inactive or deleted.")
+    return user, method
