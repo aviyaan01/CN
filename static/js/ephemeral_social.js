@@ -7,6 +7,8 @@
  * Security: Zero unsafe innerHTML with raw user strings. Strict timer cleanup on close.
  */
 
+import { showToast } from "/static/js/ui.js";
+
 const STORY_GRADIENTS = [
   { id: "gradient_blue", label: "Blue" },
   { id: "gradient_messenger", label: "Messenger" },
@@ -552,11 +554,30 @@ export function createEphemeralSocialController(deps) {
         toast(err.detail || "Could not share note", "error");
       }
     });
-    document.getElementById("note-delete-btn")?.addEventListener("click", async () => {
-      await apiFetch("/v1/notes", { method: "DELETE" });
+    document.getElementById("note-delete-btn")?.addEventListener("click", () => {
+      const prevIdx = notes.findIndex((n) => n.is_self);
+      const prevNote = prevIdx >= 0 ? { ...notes[prevIdx] } : null;
       document.getElementById("note-modal").hidden = true;
-      toast("Note deleted", "info");
-      await refreshSocial();
+      if (prevNote) {
+        notes = notes.filter((n) => !n.is_self);
+        onSocialUpdated?.();
+      }
+      showToast("Note cleared", {
+        type: "info",
+        duration: 5000,
+        actionLabel: "Undo",
+        onAction: () => {
+          if (prevNote) {
+            notes.unshift(prevNote);
+            onSocialUpdated?.();
+            showToast("Note restored", { type: "success" });
+          }
+        },
+        onExpire: async () => {
+          await apiFetch("/v1/notes", { method: "DELETE" });
+          await refreshSocial();
+        },
+      });
     });
 
     document.getElementById("note-reply-close")?.addEventListener("click", () => { document.getElementById("note-reply-modal").hidden = true; });

@@ -8,6 +8,7 @@
 
 import { b64ToBytes, bytesToB64, hasWebCrypto } from "/static/js/e2ee.js";
 import { keystore } from "/static/js/keystore.js";
+import { bindClearErrorsOnInput, clearFieldError, clearFormErrors, setFieldError } from "/static/js/ui.js";
 
 const DEVICE_ID_STORAGE_KEY = "netchat_device_id";
 const BACKUP_KDF_ITERATIONS = 150000;
@@ -467,41 +468,79 @@ export function createPrivacySyncController(deps) {
       lockApp();
     });
     document.getElementById("app-lock-bio-btn")?.addEventListener("click", tryBiometricUnlock);
-    document.getElementById("app-lock-form")?.addEventListener("submit", async (e) => {
+    const alUnlockForm = document.getElementById("app-lock-form");
+    bindClearErrorsOnInput(alUnlockForm);
+    alUnlockForm?.addEventListener("submit", async (e) => {
       e.preventDefault();
+      clearFormErrors(alUnlockForm);
       const inp = document.getElementById("app-lock-pin-input");
       const err = document.getElementById("app-lock-err");
+      const pinVal = (inp?.value || "").trim();
+      if (!/^\d{4,12}$/.test(pinVal)) {
+        setFieldError(inp, "Enter your 4-12 digit PIN.");
+        return;
+      }
       const r = await apiFetch("/v1/security/app-lock/verify", {
         method: "POST",
-        body: JSON.stringify({ pin: inp.value.trim() }),
+        body: JSON.stringify({ pin: pinVal }),
       });
       if (r.ok) {
+        clearFormErrors(alUnlockForm);
         unlockAppUi();
       } else {
         const d = await r.json().catch(() => ({}));
-        if (err) { err.textContent = d.detail || "Incorrect PIN."; err.hidden = false; }
+        const msg = d.detail || "Incorrect PIN.";
+        setFieldError(inp, msg);
+        if (err) { err.textContent = msg; err.hidden = true; }
       }
     });
 
-    // App Lock settings form
-    document.getElementById("app-lock-settings-form")?.addEventListener("submit", async (e) => {
+    // App Lock settings form with field-level inline errors
+    const alSettingsForm = document.getElementById("app-lock-settings-form");
+    bindClearErrorsOnInput(alSettingsForm);
+    alSettingsForm?.addEventListener("submit", async (e) => {
       e.preventDefault();
+      clearFormErrors(alSettingsForm);
       const enabled = Boolean(document.getElementById("al-enable-chk")?.checked);
-      const pin = (document.getElementById("al-new-pin")?.value || "").trim() || null;
-      const current_pin = (document.getElementById("al-cur-pin")?.value || "").trim() || null;
+      const newPinEl = document.getElementById("al-new-pin");
+      const curPinEl = document.getElementById("al-cur-pin");
+      const pin = (newPinEl?.value || "").trim() || null;
+      const current_pin = (curPinEl?.value || "").trim() || null;
       const timeout_sec = Number(document.getElementById("al-timeout-select")?.value || 300);
+
+      let hasErr = false;
+      if (enabled && !appLockEnabled && !pin) {
+        setFieldError(newPinEl, "Choose a 4-12 digit PIN to enable App Lock.");
+        hasErr = true;
+      } else if (pin && !/^\d{4,12}$/.test(pin)) {
+        setFieldError(newPinEl, "PIN must be 4-12 digits (numbers only).");
+        hasErr = true;
+      }
+      if (!enabled && appLockEnabled && !current_pin) {
+        setFieldError(curPinEl, "Enter your current PIN to disable App Lock.");
+        hasErr = true;
+      }
+      if (hasErr) return;
+
       const r = await apiFetch("/v1/security/app-lock", {
         method: "POST",
         body: JSON.stringify({ enabled, pin, current_pin, timeout_sec }),
       });
       if (r.ok) {
-        document.getElementById("al-new-pin").value = "";
-        document.getElementById("al-cur-pin").value = "";
-        toast(enabled ? "App Lock saved!" : "App Lock disabled.", "success");
+        clearFormErrors(alSettingsForm);
+        if (newPinEl) newPinEl.value = "";
+        if (curPinEl) curPinEl.value = "";
+        toast(enabled ? "App Lock saved" : "App Lock disabled", "success");
         await refreshAppLockStatus(false);
       } else {
         const d = await r.json().catch(() => ({}));
-        toast(d.detail || "Could not update App Lock", "error");
+        const detail = String(d.detail || "Could not update App Lock");
+        if (/current pin|wrong pin|incorrect/i.test(detail)) {
+          setFieldError(curPinEl, detail);
+        } else {
+          setFieldError(newPinEl, detail);
+        }
+        clearFieldError(enabled ? curPinEl : newPinEl);
       }
     });
 

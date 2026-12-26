@@ -2,7 +2,7 @@ import { createAttachmentsController, crc32Bytes } from "/static/js/attachments.
 import { createE2eeController } from "/static/js/e2ee.js";
 import { createGroupsOrgController } from "/static/js/groups_org.js";
 import { localdb } from "/static/js/localdb.js";
-import { apiUrl, initTheme, toast, toggleTheme, wsUrl } from "/static/js/ui.js";
+import { apiUrl, bindClearErrorsOnInput, clearFieldError, clearFormErrors, initTheme, setFieldError, showToast, toast, toggleTheme, wsUrl } from "/static/js/ui.js";
 
 // Version query string inherited from shell.js?v=<hash> for immutable CDN caching of lazy chunks
 const ASSET_V = (() => {
@@ -491,10 +491,21 @@ function initAuthHandlers() {
   bindPwToggle("login-pw-toggle", "login-password");
   bindPwToggle("reg-pw-toggle", "reg-password");
 
-  document.getElementById("login-form").onsubmit = async (e) => {
+  const loginFormEl = document.getElementById("login-form");
+  bindClearErrorsOnInput(loginFormEl);
+  loginFormEl.onsubmit = async (e) => {
     e.preventDefault();
+    clearFormErrors(loginFormEl);
     const errEl = document.getElementById("login-error");
+    const uEl = document.getElementById("login-username");
+    const pEl = document.getElementById("login-password");
     const btn = document.getElementById("login-submit");
+    const uVal = uEl.value.trim();
+    const pVal = pEl.value;
+    let bad = false;
+    if (!uVal) { setFieldError(uEl, "Enter your username."); bad = true; }
+    if (!pVal) { setFieldError(pEl, "Enter your password."); bad = true; }
+    if (bad) return;
     errEl.hidden = true;
     btn.disabled = true;
     btn.textContent = "Logging in...";
@@ -502,24 +513,22 @@ function initAuthHandlers() {
       const resp = await fetch(apiUrl("/api/auth/login"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          username: document.getElementById("login-username").value.trim(),
-          password: document.getElementById("login-password").value,
-        }),
+        body: JSON.stringify({ username: uVal, password: pVal }),
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        errEl.textContent = data.retry_after
+        const detail = data.retry_after
           ? `Too many failed attempts. Try again in ${data.retry_after}s.`
           : data.detail || "Invalid username or password";
-        errEl.hidden = false;
+        if (/username/i.test(detail) && !/password/i.test(detail)) setFieldError(uEl, detail);
+        else if (/password/i.test(detail) && !/username/i.test(detail)) setFieldError(pEl, detail);
+        else { errEl.textContent = detail; errEl.hidden = false; }
         return;
       }
-      const loginPw = document.getElementById("login-password").value;
       storeToken(data.token, document.getElementById("login-remember").checked);
       currentUser = data.user;
-      document.getElementById("login-password").value = "";
-      enterAppShell(loginPw);
+      pEl.value = "";
+      enterAppShell(pVal);
     } finally {
       btn.disabled = false;
       btn.textContent = "Log in";
@@ -555,10 +564,36 @@ function initAuthHandlers() {
   document.getElementById("reg-password").oninput = validateSignupState;
   document.getElementById("reg-confirm").oninput = validateSignupState;
 
-  document.getElementById("signup-form").onsubmit = async (e) => {
+  const signupFormEl = document.getElementById("signup-form");
+  bindClearErrorsOnInput(signupFormEl);
+  signupFormEl.onsubmit = async (e) => {
     e.preventDefault();
+    clearFormErrors(signupFormEl);
     const errEl = document.getElementById("signup-error");
+    const pwEl = document.getElementById("reg-password");
+    const cfEl = document.getElementById("reg-confirm");
     const btn = document.getElementById("signup-submit");
+    const uVal = regUser.value.trim();
+    const fVal = regFull.value.trim();
+    const dVal = regDisp.value.trim();
+    const pVal = pwEl.value;
+    const cVal = cfEl.value;
+    let bad = false;
+    if (!/^[a-zA-Z0-9_.]{3,20}$/.test(uVal)) {
+      setFieldError(regUser, "Use 3-20 characters: letters, numbers, _ or .");
+      bad = true;
+    }
+    if (!fVal) { setFieldError(regFull, "Full name is required."); bad = true; }
+    if (!dVal) { setFieldError(regDisp, "Display name is required."); bad = true; }
+    if (pVal.length < 8 || pVal.length > 72) {
+      setFieldError(pwEl, "Password must be 8 to 72 characters.");
+      bad = true;
+    }
+    if (cVal !== pVal) {
+      setFieldError(cfEl, "Passwords do not match.");
+      bad = true;
+    }
+    if (bad) return;
     errEl.hidden = true;
     btn.disabled = true;
     btn.textContent = "Creating account...";
@@ -567,22 +602,25 @@ function initAuthHandlers() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          username: regUser.value.trim(),
-          full_name: regFull.value.trim(),
-          display_name: regDisp.value.trim(),
-          password: document.getElementById("reg-password").value,
+          username: uVal,
+          full_name: fVal,
+          display_name: dVal,
+          password: pVal,
         }),
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        errEl.textContent = data.detail || "Registration failed";
-        errEl.hidden = false;
+        const detail = String(data.detail || "Registration failed");
+        if (/username/i.test(detail)) setFieldError(regUser, detail);
+        else if (/password/i.test(detail)) setFieldError(pwEl, detail);
+        else if (/full.?name/i.test(detail)) setFieldError(regFull, detail);
+        else if (/display.?name/i.test(detail)) setFieldError(regDisp, detail);
+        else { errEl.textContent = detail; errEl.hidden = false; }
         return;
       }
-      const regPw = document.getElementById("reg-password").value;
       storeToken(data.token, true);
       currentUser = data.user;
-      enterAppShell(regPw);
+      enterAppShell(pVal);
     } finally {
       btn.disabled = false;
       btn.textContent = "Create account";
@@ -2093,17 +2131,50 @@ async function togglePinOnMessage(msg) {
   const conv = conversations.find((c) => c.id === cid);
   const pins = (conv && Array.isArray(conv.pinned_messages)) ? conv.pinned_messages : [];
   const currentlyPinned = pins.some((p) => Number(p.id) === Number(msg.id)) || Boolean(msg.pinned_at);
-  const method = currentlyPinned ? "DELETE" : "POST";
-  const r = await apiFetch(`/v1/conversations/${cid}/pins/${msg.id}`, { method });
+
+  if (currentlyPinned) {
+    const prevPins = pins.slice();
+    const prevPinnedAt = msg.pinned_at;
+    if (conv) conv.pinned_messages = pins.filter((p) => Number(p.id) !== Number(msg.id));
+    msg.pinned_at = null;
+    if (activeConvId === cid) renderPinnedBar();
+    showToast("Message unpinned", {
+      type: "info",
+      duration: 5000,
+      actionLabel: "Undo",
+      onAction: () => {
+        if (conv) conv.pinned_messages = prevPins;
+        msg.pinned_at = prevPinnedAt || Math.floor(Date.now() / 1000);
+        if (activeConvId === cid) renderPinnedBar();
+        showToast("Pin restored", { type: "success" });
+      },
+      onExpire: async () => {
+        const r = await apiFetch(`/v1/conversations/${cid}/pins/${msg.id}`, { method: "DELETE" });
+        if (r.ok) {
+          const res = await r.json();
+          if (conv) conv.pinned_messages = res.pinned_messages || [];
+          if (activeConvId === cid) renderPinnedBar();
+        } else {
+          if (conv) conv.pinned_messages = prevPins;
+          msg.pinned_at = prevPinnedAt;
+          if (activeConvId === cid) renderPinnedBar();
+          showToast("Could not unpin message", { type: "error" });
+        }
+      },
+    });
+    return;
+  }
+
+  const r = await apiFetch(`/v1/conversations/${cid}/pins/${msg.id}`, { method: "POST" });
   if (r.ok) {
     const res = await r.json();
     if (conv) conv.pinned_messages = res.pinned_messages || [];
     msg.pinned_at = res.pinned ? res.pinned_at : null;
     if (activeConvId === cid) renderPinnedBar();
-    toast(res.pinned ? "Message pinned" : "Message unpinned", "info");
+    showToast("Message pinned", { type: "success" });
   } else {
     const err = await r.json().catch(() => ({}));
-    toast(err.detail || "Could not update pin", "error");
+    showToast(err.detail || "Could not update pin", { type: "error" });
   }
 }
 
@@ -2437,7 +2508,7 @@ async function sendOptimisticMessage(convId, text, existingCmid = null, extraOpt
       }));
     }
   } else {
-    toast("Offline — message queued and will send when connected.", "info");
+    showToast("Offline — message queued and will send when connected.", { type: "warning", duration: 4000 });
   }
 }
 
@@ -2509,8 +2580,14 @@ function connectChatWs() {
       return;
     }
     if (msg.type === "ready") {
+      const wasReconnect = dot.dataset.hadConnected === "1";
       dot.classList.add("online");
+      dot.dataset.hadConnected = "1";
+      const hadQueued = outbox.size > 0;
       flushOutbox();
+      if (wasReconnect || hadQueued) {
+        showToast(hadQueued ? "Synced — sending queued messages" : "Back online — synced", { type: "success", duration: 2400 });
+      }
       attachments?.onWsReady();
       groupsOrg?.refreshRelationships().then(() => {
         if (activeRail === "people") renderPeopleView();
@@ -3703,7 +3780,25 @@ function initShellHandlers() {
     if (act === "pin") {
       await groupsOrg.patchConvPreferences(conv.id, { is_pinned: !conv.pinned });
     } else if (act === "archive") {
-      await groupsOrg.patchConvPreferences(conv.id, { is_archived: !conv.archived });
+      const prevArchived = Boolean(conv.archived);
+      const nextArchived = !prevArchived;
+      conv.archived = nextArchived;
+      conv.is_archived = nextArchived;
+      renderChatList();
+      showToast(nextArchived ? "Chat archived" : "Chat unarchived", {
+        type: "info",
+        duration: 5000,
+        actionLabel: "Undo",
+        onAction: () => {
+          conv.archived = prevArchived;
+          conv.is_archived = prevArchived;
+          renderChatList();
+          showToast(prevArchived ? "Archive restored" : "Unarchive undone", { type: "success" });
+        },
+        onExpire: async () => {
+          await groupsOrg.patchConvPreferences(conv.id, { is_archived: nextArchived });
+        },
+      });
     } else if (act === "mute15m") {
       await groupsOrg.patchConvPreferences(conv.id, { muted_until: "15m" });
     } else if (act === "mute1h") {
@@ -3720,6 +3815,33 @@ function initShellHandlers() {
     } else if (act === "read") {
       if (conv.last_message) await markConversationRead(conv.id, conv.last_message.id);
       await groupsOrg.patchConvPreferences(conv.id, { is_unread_marked: false });
+    } else if (act === "clearDraft") {
+      const key = DRAFT_PREFIX + conv.id;
+      let prevDraft = "";
+      try { prevDraft = localStorage.getItem(key) || ""; } catch {}
+      if (!prevDraft.trim()) {
+        showToast("No saved draft for this chat", { type: "info", duration: 2200 });
+        return;
+      }
+      try { localStorage.removeItem(key); } catch {}
+      if (activeConvId === conv.id) {
+        const inp = document.getElementById("conv-input");
+        if (inp) { inp.value = ""; autoResizeTextarea(inp); syncComposerActionButtons(); }
+      }
+      showToast("Draft cleared", {
+        type: "info",
+        duration: 5000,
+        actionLabel: "Undo",
+        onAction: () => {
+          try { localStorage.setItem(key, prevDraft); } catch {}
+          if (activeConvId === conv.id) {
+            const inp = document.getElementById("conv-input");
+            if (inp) { inp.value = prevDraft; autoResizeTextarea(inp); syncComposerActionButtons(); }
+          }
+          showToast("Draft restored", { type: "success" });
+        },
+      });
+      return;
     } else if (act === "deleteThread") {
       await groupsOrg.deleteThreadForMe(conv.id);
     }
@@ -3849,7 +3971,7 @@ function initShellHandlers() {
   document.getElementById("my-qr-close").onclick = () => { document.getElementById("my-invite-modal").hidden = true; };
   document.getElementById("my-qr-copy").onclick = () => {
     navigator.clipboard?.writeText(document.getElementById("my-invite-link").value);
-    toast("Invite link copied", "info");
+    showToast("Link copied to clipboard", { type: "success", duration: 2400 });
   };
   document.getElementById("my-qr-share").onclick = () => {
     navigator.share?.({ title: "Join me on NetChat", url: document.getElementById("my-invite-link").value });
@@ -4097,19 +4219,38 @@ function initShellHandlers() {
   }
   const pinnedUnpin = document.getElementById("conv-pinned-unpin");
   if (pinnedUnpin) {
-    pinnedUnpin.onclick = async () => {
+    pinnedUnpin.onclick = () => {
       const c = conversations.find((x) => x.id === activeConvId);
       const pins = (c && c.pinned_messages) || [];
       const p = pins[pinnedCycleIdx % Math.max(1, pins.length)];
       if (!p || !c) return;
-      const r = await apiFetch(`/v1/conversations/${c.id}/pins/${p.id}`, { method: "DELETE" });
-      if (r.ok) {
-        const res = await r.json();
-        c.pinned_messages = res.pinned_messages || [];
-        pinnedCycleIdx = 0;
-        renderPinnedBar();
-        toast("Message unpinned", "info");
-      }
+      const prevPins = pins.slice();
+      c.pinned_messages = pins.filter((x) => Number(x.id) !== Number(p.id));
+      pinnedCycleIdx = 0;
+      renderPinnedBar();
+      showToast("Message unpinned", {
+        type: "info",
+        duration: 5000,
+        actionLabel: "Undo",
+        onAction: () => {
+          c.pinned_messages = prevPins;
+          renderPinnedBar();
+          showToast("Pin restored", { type: "success" });
+        },
+        onExpire: async () => {
+          const r = await apiFetch(`/v1/conversations/${c.id}/pins/${p.id}`, { method: "DELETE" });
+          if (r.ok) {
+            const res = await r.json();
+            c.pinned_messages = res.pinned_messages || [];
+            pinnedCycleIdx = 0;
+            renderPinnedBar();
+          } else {
+            c.pinned_messages = prevPins;
+            renderPinnedBar();
+            showToast("Could not unpin message", { type: "error" });
+          }
+        },
+      });
     };
   }
   const fwdClose = document.getElementById("forward-close");
@@ -4174,7 +4315,7 @@ function initShellHandlers() {
     else if (act === "pin") togglePinOnMessage(msg);
     else if (act === "copy") {
       navigator.clipboard?.writeText(msg.text || "");
-      toast("Message copied", "info");
+      showToast("Message copied", { type: "success", duration: 2200 });
     } else if (act === "journey") {
       openPacketJourney(msg);
     } else if (act === "info") openMessageInfo(msg);
@@ -4202,14 +4343,39 @@ function initShellHandlers() {
   document.getElementById("del-cancel-btn").onclick = () => {
     document.getElementById("delete-msg-modal").hidden = true;
   };
-  document.getElementById("del-for-me-btn").onclick = async () => {
+  document.getElementById("del-for-me-btn").onclick = () => {
     document.getElementById("delete-msg-modal").hidden = true;
-    if (!deleteTargetMsg) return;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: "message:delete", message_id: deleteTargetMsg.id, scope: "me" }));
-    } else {
-      await apiFetch(`/v1/messages/${deleteTargetMsg.id}?scope=me`, { method: "DELETE" });
+    const target = deleteTargetMsg;
+    if (!target) return;
+    const cid = target.conversation_id;
+    const list = convMessages.get(cid) || [];
+    const idx = list.findIndex((m) => Number(m.id) === Number(target.id));
+    if (idx >= 0) {
+      list.splice(idx, 1);
+      convMessages.set(cid, list);
+      if (activeConvId === cid) renderMessages(cid);
     }
+    showToast("Message removed for you", {
+      type: "info",
+      duration: 5000,
+      actionLabel: "Undo",
+      onAction: () => {
+        const cur = convMessages.get(cid) || [];
+        if (!cur.some((m) => Number(m.id) === Number(target.id))) {
+          cur.splice(Math.min(Math.max(0, idx), cur.length), 0, target);
+          convMessages.set(cid, cur);
+          if (activeConvId === cid) renderMessages(cid);
+        }
+        showToast("Message restored", { type: "success" });
+      },
+      onExpire: async () => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "message:delete", message_id: target.id, scope: "me" }));
+        } else {
+          await apiFetch(`/v1/messages/${target.id}?scope=me`, { method: "DELETE" });
+        }
+      },
+    });
   };
   document.getElementById("del-for-all-btn").onclick = async () => {
     document.getElementById("delete-msg-modal").hidden = true;
@@ -4398,18 +4564,47 @@ function initShellHandlers() {
     const r = await apiFetch("/api/me/invite/regenerate", { method: "POST" });
     if (r.ok) { const d = await r.json(); document.getElementById("prof-invite").value = d.invite_code; currentUser.invite_code = d.invite_code; toast("Invite code regenerated", "success"); }
   };
-  document.getElementById("profile-form").onsubmit = async (e) => {
+  const profFormEl = document.getElementById("profile-form");
+  bindClearErrorsOnInput(profFormEl);
+  profFormEl.onsubmit = async (e) => {
     e.preventDefault();
+    clearFormErrors(profFormEl);
+    const dispEl = document.getElementById("prof-display");
+    const fullEl = document.getElementById("prof-full");
+    const aboutEl = document.getElementById("prof-about");
+    const dispVal = dispEl.value.trim();
+    const fullVal = fullEl.value.trim();
+    const aboutVal = aboutEl.value.trim();
+    let bad = false;
+    if (!dispVal) { setFieldError(dispEl, "Display name is required."); bad = true; }
+    else if (dispVal.length > 30) { setFieldError(dispEl, "Display name must be 30 characters or fewer."); bad = true; }
+    if (!fullVal) { setFieldError(fullEl, "Full name is required."); bad = true; }
+    else if (fullVal.length > 60) { setFieldError(fullEl, "Full name must be 60 characters or fewer."); bad = true; }
+    if (aboutVal.length > 160) { setFieldError(aboutEl, "About must be 160 characters or fewer."); bad = true; }
+    if (bad) return;
+
     const payload = {
-      display_name: document.getElementById("prof-display").value.trim(),
-      full_name: document.getElementById("prof-full").value.trim(),
-      about: document.getElementById("prof-about").value.trim(),
+      display_name: dispVal,
+      full_name: fullVal,
+      about: aboutVal,
       avatar_color: selectedAvatarColor,
     };
     if (pendingAvatarData !== undefined) payload.avatar_data = pendingAvatarData;
     const r = await apiFetch("/api/me", { method: "PATCH", body: JSON.stringify(payload) });
-    if (r.ok) { currentUser = await r.json(); pendingAvatarData = undefined; applyAvatarEl(document.getElementById("rail-avatar"), currentUser); applyAvatarEl(document.getElementById("list-avatar"), currentUser); toast("Profile updated", "success"); }
-    else { const err = await r.json().catch(() => ({})); toast(err.detail || "Failed", "error"); }
+    if (r.ok) {
+      currentUser = await r.json();
+      pendingAvatarData = undefined;
+      applyAvatarEl(document.getElementById("rail-avatar"), currentUser);
+      applyAvatarEl(document.getElementById("list-avatar"), currentUser);
+      showToast("Profile updated", { type: "success" });
+    } else {
+      const err = await r.json().catch(() => ({}));
+      const detail = String(err.detail || "Could not update profile.");
+      if (/display/i.test(detail)) setFieldError(dispEl, detail);
+      else if (/full/i.test(detail)) setFieldError(fullEl, detail);
+      else if (/about/i.test(detail)) setFieldError(aboutEl, detail);
+      else showToast(detail, { type: "error" });
+    }
   };
 
   document.getElementById("set-sound-toggle").onchange = (e) => {
@@ -4603,16 +4798,27 @@ function openCreateGroupWizard() {
   document.getElementById("cg-member-search").oninput = renderChipsAndMembers;
   document.getElementById("cg-next-1").onclick = () => setStep(2);
   document.getElementById("cg-back-2").onclick = () => setStep(1);
+  const cgNameEl = document.getElementById("cg-name");
+  const cgDescEl = document.getElementById("cg-desc");
+  clearFieldError(cgNameEl);
+  clearFieldError(cgDescEl);
+  cgNameEl.oninput = () => clearFieldError(cgNameEl);
+  cgDescEl.oninput = () => clearFieldError(cgDescEl);
   document.getElementById("cg-next-2").onclick = () => {
-    const nm = document.getElementById("cg-name").value.trim();
-    if (!nm) { toast("Enter a group name", "error"); return; }
+    clearFieldError(cgNameEl);
+    clearFieldError(cgDescEl);
+    const nm = cgNameEl.value.trim();
+    const ds = cgDescEl.value.trim();
+    if (!nm) { setFieldError(cgNameEl, "Group name is required (1-40 characters)."); cgNameEl.focus(); return; }
+    if (nm.length > 40) { setFieldError(cgNameEl, "Group name must be 40 characters or fewer."); cgNameEl.focus(); return; }
+    if (ds.length > 200) { setFieldError(cgDescEl, "Description must be 200 characters or fewer."); cgDescEl.focus(); return; }
     const rev = document.getElementById("cg-review");
     rev.replaceChildren();
     const h = document.createElement("strong");
     h.textContent = nm;
     const d = document.createElement("div");
     d.className = "muted";
-    d.textContent = document.getElementById("cg-desc").value.trim() || "No description";
+    d.textContent = ds || "No description";
     const mc = document.createElement("div");
     mc.style.marginTop = "6px";
     mc.textContent = `Members: ${selectedIds.size + 1} (including you)`;
@@ -4624,8 +4830,8 @@ function openCreateGroupWizard() {
     const r = await apiFetch("/api/groups", {
       method: "POST",
       body: JSON.stringify({
-        name: document.getElementById("cg-name").value.trim(),
-        description: document.getElementById("cg-desc").value.trim(),
+        name: cgNameEl.value.trim(),
+        description: cgDescEl.value.trim(),
         member_ids: Array.from(selectedIds),
         avatar_color: chosenColor,
       }),
@@ -4633,14 +4839,18 @@ function openCreateGroupWizard() {
     if (r.ok) {
       const res = await r.json();
       modal.hidden = true;
+      showToast("Group created", { type: "success" });
       if (res.skipped && res.skipped.length) {
-        toast(`Skipped ${res.skipped.length} user(s) due to privacy/blocks.`, "warning");
+        showToast(`Skipped ${res.skipped.length} user(s) due to privacy/blocks.`, { type: "warning", duration: 4500 });
       }
       await refreshConversations();
       openConversation(res.group.id);
     } else {
       const err = await r.json().catch(() => ({}));
-      toast(err.detail || "Could not create group", "error");
+      const detail = String(err.detail || "Could not create group");
+      setStep(2);
+      setFieldError(cgNameEl, detail);
+      showToast(detail, { type: "error" });
     }
   };
 
@@ -4751,7 +4961,7 @@ async function openGroupInfoModal(groupId) {
   const invUrl = `${window.location.origin}/#/join/${g.invite_code}`;
   const invInp = document.createElement("input"); invInp.type = "text"; invInp.readOnly = true; invInp.value = invUrl;
   const invCopy = document.createElement("button"); invCopy.type = "button"; invCopy.className = "btn"; invCopy.textContent = "Copy";
-  invCopy.onclick = () => { navigator.clipboard?.writeText(invUrl); toast("Group invite copied", "info"); };
+  invCopy.onclick = () => { navigator.clipboard?.writeText(invUrl); showToast("Group invite link copied", { type: "success", duration: 2400 }); };
   const invQr = document.createElement("button"); invQr.type = "button"; invQr.className = "btn"; invQr.textContent = "QR";
   invQr.onclick = () => {
     document.getElementById("my-invite-link").value = invUrl;
