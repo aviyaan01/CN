@@ -50,6 +50,7 @@ class Client:
     admin_role: str | None = None
     user_id: int | None = None
     session_id: int | None = None
+    device_id: int | None = None
     aes_key: bytes | None = None
     encryption_on: bool = False
     protocol: str = "v1"
@@ -2152,6 +2153,26 @@ class ChatHub:
             return
         newly = db.mark_messages_read(conv_id, client.user_id, max_id)
         self.notify_read_receipts(conv_id, client.user_id, newly)
+        # Sync read state across ALL of the reader's own active devices so unread badges clear immediately
+        self.send_to_user_protocol(
+            client.user_id,
+            {
+                "type": "receipt",
+                "conversation_id": conv_id,
+                "last_read_message_id": max_id,
+                "status": "read",
+                "user_id": client.user_id,
+                "self_sync": True,
+            },
+            {
+                "type": "message:read",
+                "conversation_id": conv_id,
+                "last_read_message_id": max_id,
+                "message_id": max_id,
+                "user_id": client.user_id,
+                "self_sync": True,
+            },
+        )
 
     def _handle_typing(self, client: Client, msg: dict[str, Any]) -> None:
         """Broadcast throttled (1/2s) typing indicator to other conversation members."""
@@ -2870,6 +2891,20 @@ class ChatHub:
         if mtype == "ephemeral:screenshot":
             self.emit_screenshot_alert(conv_id, uid)
             return
+
+    def disconnect_device(self, user_id: int, device_id: int) -> int:
+        """Send device:revoked and disconnect all active sockets bound to (user_id, device_id)."""
+        with self._lock:
+            targets = [
+                c
+                for c in self._user_clients.get(user_id, [])
+                if c.device_id is not None and int(c.device_id) == int(device_id)
+            ]
+        for c in targets:
+            self._send_safe(c, {"type": "device:revoked", "device_id": int(device_id)})
+            self.remove_client(c, reason="device revoked")
+            c.close()
+        return len(targets)
 
     def disconnect_all(self, reason: str = "Disconnected by admin") -> int:
         """Disconnect every currently connected chat client."""

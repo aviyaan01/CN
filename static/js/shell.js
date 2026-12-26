@@ -4,6 +4,7 @@ import { createCallingController } from "/static/js/calling.js";
 import { createEphemeralSocialController } from "/static/js/ephemeral_social.js";
 import { createGroupsOrgController } from "/static/js/groups_org.js";
 import { localdb } from "/static/js/localdb.js";
+import { createPrivacySyncController } from "/static/js/privacy_sync.js";
 import { createRichMediaController } from "/static/js/rich_media.js";
 import { apiUrl, initTheme, toast, toggleTheme, wsUrl } from "/static/js/ui.js";
 
@@ -107,6 +108,7 @@ let groupsOrg = null;
 let richMedia = null;
 let calling = null;
 let ephemeral = null;
+let privacySync = null;
 let pendingBackupUnlock = null;
 let verifyScanCallback = null;
 let pendingInviteCode = sessionStorage.getItem("netchat_pending_invite") || "";
@@ -2345,7 +2347,8 @@ function connectChatWs() {
 
   ws = new WebSocket(wsUrl("/ws"));
   ws.onopen = () => {
-    ws.send(JSON.stringify({ type: "auth", token: sessionToken, protocol: "v2" }));
+    const devId = privacySync?.getDeviceId?.() || null;
+    ws.send(JSON.stringify({ type: "auth", token: sessionToken, protocol: "v2", ...(devId ? { device_id: devId } : {}) }));
   };
   ws.onclose = () => {
     dot.classList.remove("online");
@@ -2485,6 +2488,14 @@ function connectChatWs() {
       if (status === "read" && msg.user_id) {
         const c = conversations.find((x) => x.id === msg.conversation_id);
         const lastReadMid = Number(msg.last_read_message_id || (msg.message_ids && Math.max(...msg.message_ids)) || 0);
+        if (msg.self_sync && c && lastReadMid > 0) {
+          c.unread_count = 0;
+          c.is_unread_marked = false;
+          c.last_read_message_id = Math.max(Number(c.last_read_message_id || 0), lastReadMid);
+          renderChatList();
+          updateTabUnreadTitle();
+          return;
+        }
         if (c && lastReadMid > 0) {
           c.member_reads = c.member_reads || [];
           const mr = c.member_reads.find((x) => Number(x.user_id) === Number(msg.user_id));
@@ -2610,6 +2621,26 @@ function connectChatWs() {
     }
     if (typeof msg.type === "string" && msg.type.startsWith("call:") && calling) {
       await calling.handleWsEvent(msg);
+      return;
+    }
+    if (msg.type === "device:revoked") {
+      doLogout("This device was revoked.");
+      return;
+    }
+    if (msg.type === "conversation:preferences_updated" && msg.conversation_id) {
+      const target = conversations.find((x) => x.id === msg.conversation_id);
+      if (target) {
+        if (msg.is_pinned !== undefined) target.is_pinned = Boolean(msg.is_pinned);
+        if (msg.pinned !== undefined) target.pinned = Boolean(msg.pinned);
+        if (msg.is_archived !== undefined) target.is_archived = Boolean(msg.is_archived);
+        if (msg.archived !== undefined) target.archived = Boolean(msg.archived);
+        if (msg.muted_until !== undefined) target.muted_until = msg.muted_until;
+        if (msg.is_unread_marked !== undefined) target.is_unread_marked = Boolean(msg.is_unread_marked);
+        renderChatList();
+        if (activeConvId === target.id && infoDrawerOpen) renderInfoDrawer();
+      } else {
+        scheduleRefreshConversations(200);
+      }
       return;
     }
     if (msg.type === "note:updated" || msg.type === "story:new") {
@@ -2746,6 +2777,9 @@ async function openSettingsView(focusTab = "settings") {
       }
     }
   } catch {}
+  privacySync?.refreshBackupStatus();
+  privacySync?.refreshAppLockStatus(false);
+  privacySync?.refreshDevicesPanel();
 }
 
 function renderColorSwatches() {
@@ -2826,6 +2860,7 @@ async function resizeAvatarFile(file) {
 }
 
 function doLogout(msg = "") {
+  privacySync?.onLogout();
   calling?.endActiveCall();
   if (sessionToken) {
     fetch(apiUrl("/api/auth/logout"), {
@@ -2907,7 +2942,12 @@ async function enterAppShell(loginPassword = null) {
   groupsOrg?.refreshMessageRequests().then(() => {
     if (activeRail === "people") renderPeopleView();
   });
-  connectChatWs();
+  privacySync?.refreshAppLockStatus(true);
+  if (privacySync) {
+    privacySync.registerCurrentDevice().then(() => connectChatWs());
+  } else {
+    connectChatWs();
+  }
   if (pendingInviteCode) {
     const code = pendingInviteCode;
     pendingInviteCode = "";
@@ -4199,6 +4239,19 @@ function initShellHandlers() {
     },
   });
   ephemeral.initModals();
+
+  // Privacy, Security, Multi-Device & Unified Search module (Step 8)
+  privacySync = createPrivacySyncController({
+    apiFetch,
+    toast,
+    getCurrentUser: () => currentUser,
+    getE2ee: () => e2ee,
+    applyAvatarEl,
+    openConversation,
+    refreshConversations,
+    onForceLogout: (msg) => doLogout(msg),
+  });
+  privacySync.initUi();
 
   // Attachments & Voice module
   attachments = createAttachmentsController({

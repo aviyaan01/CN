@@ -270,6 +270,35 @@ class EphemeralPatchRequest(BaseModel):
     clear_disappearing: bool = False
 
 
+class E2eeBackupPutRequest(BaseModel):
+    backup_version: int = 1
+    kdf_salt_b64: str
+    kdf_iterations: int
+    iv_b64: str
+    ciphertext_b64: str
+    key_fingerprint: str = ""
+    backup_type: str = "pin"
+
+
+class AppLockConfigRequest(BaseModel):
+    enabled: bool
+    pin: str | None = None
+    current_pin: str | None = None
+    timeout_sec: int = 300
+
+
+class AppLockVerifyRequest(BaseModel):
+    pin: str
+
+
+class DeviceRegisterRequest(BaseModel):
+    platform: str = "web"
+    device_name: str = "Web Browser"
+    push_token: str | None = None
+    identity_pub_key: str | None = None
+    device_id: int | None = None
+
+
 class GroupMembersRequest(BaseModel):
     user_ids: list[int]
 
@@ -1236,6 +1265,17 @@ def v1_conversation_preferences(
         msg = str(exc)
         status = 404 if "not found" in msg.lower() else 400
         raise HTTPException(status_code=status, detail=msg) from exc
+    ev = {
+        "type": "conversation:preferences_updated",
+        "conversation_id": conv_id,
+        "is_pinned": bool(res.get("pinned")),
+        "pinned": bool(res.get("pinned")),
+        "is_archived": bool(res.get("archived")),
+        "archived": bool(res.get("archived")),
+        "muted_until": res.get("muted_until"),
+        "is_unread_marked": bool(res.get("is_unread_marked")),
+    }
+    hub.send_to_user_protocol(uid, ev, ev)
     return res
 
 
@@ -2214,6 +2254,160 @@ def v1_conversation_screenshot_alert(
         raise HTTPException(status_code=404, detail="Conversation not found.")
     msg = hub.emit_screenshot_alert(conv_id, uid)
     return {"ok": True, "alerted": msg is not None, "message": msg}
+
+
+# --- Step 8: E2EE Secret Backup, App Lock, Multi-Device Registry & Unified Search ---
+
+_app_lock_failures: dict[int, list[float]] = {}
+_app_lock_locks: dict[int, float] = {}
+_app_lock_guard = threading.Lock()
+
+
+@app.put("/v1/e2ee/backup")
+def v1_e2ee_backup_put(
+    body: E2eeBackupPutRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Store opaque zero-knowledge E2EE key backup encrypted client-side."""
+    try:
+        return db.upsert_user_key_backup(
+            ctx["user"]["id"],
+            backup_version=body.backup_version,
+            kdf_salt_b64=body.kdf_salt_b64,
+            kdf_iterations=body.kdf_iterations,
+            iv_b64=body.iv_b64,
+            ciphertext_b64=body.ciphertext_b64,
+            key_fingerprint=body.key_fingerprint,
+            backup_type=body.backup_type,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/v1/e2ee/backup")
+def v1_e2ee_backup_get(
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    bk = db.get_user_key_backup_v2(ctx["user"]["id"])
+    if bk is None:
+        raise HTTPException(status_code=404, detail="No encrypted backup found.")
+    return bk
+
+
+@app.delete("/v1/e2ee/backup")
+def v1_e2ee_backup_delete(
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, bool]:
+    deleted = db.delete_user_key_backup_v2(ctx["user"]["id"])
+    return {"ok": True, "deleted": deleted}
+
+
+@app.get("/v1/security/app-lock")
+def v1_app_lock_status(
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    return db.get_app_lock_status(ctx["user"]["id"])
+
+
+@app.post("/v1/security/app-lock")
+def v1_app_lock_set(
+    body: AppLockConfigRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    try:
+        return db.set_app_lock(
+            ctx["user"]["id"],
+            enabled=body.enabled,
+            pin=body.pin,
+            current_pin=body.current_pin,
+            timeout_sec=body.timeout_sec,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/v1/security/app-lock/verify")
+def v1_app_lock_verify(
+    body: AppLockVerifyRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, bool]:
+    uid = ctx["user"]["id"]
+    now = time.monotonic()
+    with _app_lock_guard:
+        lock_until = _app_lock_locks.get(uid, 0.0)
+        if lock_until > now:
+            raise HTTPException(status_code=429, detail="Too many failed PIN attempts. Try again shortly.")
+    if db.verify_app_lock_pin(uid, body.pin):
+        with _app_lock_guard:
+            _app_lock_failures.pop(uid, None)
+            _app_lock_locks.pop(uid, None)
+        return {"ok": True}
+    with _app_lock_guard:
+        fails = [t for t in _app_lock_failures.get(uid, []) if now - t < 300.0]
+        fails.append(now)
+        _app_lock_failures[uid] = fails
+        if len(fails) >= 5:
+            _app_lock_locks[uid] = now + 60.0
+            raise HTTPException(status_code=429, detail="Too many failed PIN attempts. Locked for 60s.")
+    raise HTTPException(status_code=403, detail="Incorrect PIN.")
+
+
+@app.post("/v1/devices/register")
+def v1_devices_register(
+    body: DeviceRegisterRequest,
+    request: Request,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    ua_fallback = (request.headers.get("user-agent") or "Web Browser")[:80]
+    name = (body.device_name or "").strip() or ua_fallback
+    return db.register_user_device(
+        ctx["user"]["id"],
+        platform=body.platform,
+        device_name=name,
+        push_token=body.push_token,
+        identity_pub_key=body.identity_pub_key,
+        existing_device_id=body.device_id,
+    )
+
+
+@app.get("/v1/devices")
+def v1_devices_list(
+    current_device_id: int | None = Query(default=None),
+    ctx: dict[str, Any] = Depends(require_user),
+) -> list[dict[str, Any]]:
+    return db.list_user_devices(ctx["user"]["id"], current_device_id=current_device_id)
+
+
+@app.delete("/v1/devices/{device_id}")
+def v1_devices_revoke(
+    device_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    uid = ctx["user"]["id"]
+    revoked = db.revoke_user_device(uid, device_id)
+    if not revoked:
+        raise HTTPException(status_code=404, detail="Device not found.")
+    disconnected = hub.disconnect_device(uid, device_id)
+    return {"ok": True, "device_id": device_id, "disconnected_sockets": disconnected}
+
+
+@app.get("/v1/search")
+def v1_unified_search(
+    q: str = Query(default="", max_length=120),
+    scope: str = Query(default="all"),
+    conversation_id: int | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=60),
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    return db.unified_search(
+        ctx["user"]["id"],
+        q,
+        scope=scope,
+        conversation_id=conversation_id,
+        limit=limit,
+    )
 
 
 class KeyUploadRequest(BaseModel):
@@ -3899,6 +4093,14 @@ async def ws_chat(websocket: WebSocket) -> None:
                 )
                 candidate.user_id = user["id"]
                 candidate.session_id = sess["id"]
+                raw_did = msg.get("device_id")
+                if isinstance(raw_did, int) and not isinstance(raw_did, bool):
+                    if db.is_device_valid(int(user["id"]), raw_did):
+                        candidate.device_id = raw_did
+                    else:
+                        await websocket.send_text(build("error", text="Device revoked or invalid.").rstrip("\n"))
+                        await websocket.close(code=1008)
+                        return
                 candidate.is_admin = role in {"admin", "moderator"}
                 candidate.admin_role = role if role in {"admin", "moderator"} else None
                 candidate.protocol = "v2" if msg.get("protocol") == "v2" else "v1"

@@ -16,6 +16,7 @@
   <link rel="stylesheet" href="/static/css/rich-media.css" />
   <link rel="stylesheet" href="/static/css/calling.css" />
   <link rel="stylesheet" href="/static/css/ephemeral-social.css" />
+  <link rel="stylesheet" href="/static/css/privacy-sync.css" />
   <link rel="stylesheet" href="/static/css/e2ee.css" />
   <link rel="stylesheet" href="/static/css/groups-org.css" />
 </head>
@@ -148,6 +149,7 @@
           <div id="rail-avatar-menu" class="pop-menu" hidden>
             <button id="menu-profile-btn" type="button" class="pop-menu-item">Profile</button>
             <button id="menu-settings-btn" type="button" class="pop-menu-item">Settings</button>
+            <button id="menu-lock-now-btn" type="button" class="pop-menu-item" hidden>🔒 Lock Now</button>
             <div class="pop-menu-divider"></div>
             <div class="pop-menu-section">NetChat Tools</div>
             <a href="/dashboard" class="pop-menu-item">Dashboard</a>
@@ -194,8 +196,9 @@
         </div>
       </div>
 
-      <div id="list-search-wrap" class="list-search-wrap">
+      <div id="list-search-wrap" class="list-search-wrap" style="position:relative;">
         <input id="chat-list-search" type="search" placeholder="Search Messenger..." aria-label="Search chats" />
+        <div id="unified-search-dropdown" class="unified-search-dropdown" hidden></div>
       </div>
 
       <!-- Horizontal Tray: Your Note + Active Friends + Stories -->
@@ -474,6 +477,37 @@
             <div id="sessions-list" class="stack-xs"></div>
           </div>
 
+          <!-- Linked Devices Card (Step 8) -->
+          <div class="card settings-card">
+            <h3 class="section-title">Linked Devices</h3>
+            <p class="muted" style="font-size:12px;">Devices connected to your account receive real-time message and read-state sync.</p>
+            <div id="linked-devices-list" class="stack-xs" style="margin-top:8px;"></div>
+          </div>
+
+          <!-- App Lock Card (Step 8) -->
+          <div class="card settings-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <h3 class="section-title" style="margin:0;">App Lock</h3>
+              <span id="al-status-label" class="muted" style="font-size:12px;">Disabled</span>
+            </div>
+            <p class="muted" style="font-size:12px;">Protect chats on this device with a salted PIN lock and optional biometric unlock.</p>
+            <form id="app-lock-settings-form" class="stack-sm" style="margin-top:10px;">
+              <label class="checkbox-row"><input id="al-enable-chk" type="checkbox" /><span>Enable App Lock</span></label>
+              <input id="al-cur-pin" type="password" inputmode="numeric" maxlength="12" placeholder="Current PIN (if changing/disabling)" />
+              <input id="al-new-pin" type="password" inputmode="numeric" maxlength="12" placeholder="New PIN (4-12 digits)" />
+              <div class="field-group">
+                <label class="field-label" for="al-timeout-select">Auto-lock timeout</label>
+                <select id="al-timeout-select">
+                  <option value="0">Manual only</option>
+                  <option value="60">After 1 minute idle</option>
+                  <option value="300">After 5 minutes idle</option>
+                  <option value="900">After 15 minutes idle</option>
+                </select>
+              </div>
+              <button type="submit" class="btn btn-primary touch-target">Save App Lock</button>
+            </form>
+          </div>
+
           <!-- Encryption Card (Phase B) -->
           <div class="card settings-card">
             <h3 class="section-title">🔒 End-to-End Encryption</h3>
@@ -487,6 +521,35 @@
               <input id="enc-reset-confirm" type="text" placeholder="Type RESET to generate new keys" />
               <input id="enc-reset-pw" type="password" placeholder="Your password (to back up new key)" />
               <button type="submit" class="btn btn-danger touch-target">Reset encryption keys</button>
+            </form>
+          </div>
+
+          <!-- E2EE Secret Backup & Restore Card (Step 8) -->
+          <div class="card settings-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <h3 class="section-title" style="margin:0;">Secret Backup &amp; Restore</h3>
+              <span id="sec-backup-status" class="muted" style="font-size:12px;">—</span>
+            </div>
+            <p class="muted" style="font-size:12px;">Zero-knowledge backup encrypted in your browser (PBKDF2-SHA-256 150,000+ iterations + AES-GCM-256). The server never sees your PIN, recovery key, or private key.</p>
+            <form id="sec-backup-create-form" class="stack-sm" style="margin-top:10px;">
+              <div class="field-group">
+                <label class="field-label" for="sec-backup-type">Backup Method</label>
+                <select id="sec-backup-type">
+                  <option value="pin">Custom PIN / Passphrase (6+ chars)</option>
+                  <option value="recovery_key">24-Character Recovery Key</option>
+                </select>
+              </div>
+              <input id="sec-backup-secret" type="password" placeholder="Enter 6+ char PIN or paste Recovery Key" autocomplete="off" />
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button id="sec-backup-gen-rk-btn" type="button" class="btn">Generate 24-Char Key</button>
+                <button id="sec-backup-dl-rk-btn" type="button" class="btn btn-ghost" hidden>Download Key</button>
+              </div>
+              <div id="sec-rk-display" class="recovery-key-box" hidden></div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button type="submit" class="btn btn-primary touch-target">Create / Update Backup</button>
+                <button id="sec-backup-restore-btn" type="button" class="btn touch-target">Restore Backup</button>
+                <button id="sec-backup-delete-btn" type="button" class="btn btn-danger touch-target">Delete Backup</button>
+              </div>
             </form>
           </div>
 
@@ -1071,6 +1134,21 @@
           </select>
         </div>
         <button type="submit" class="btn btn-primary touch-target">Save Settings</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- App Lock Full-Screen Overlay (Step 8) -->
+  <div id="app-lock-overlay" class="app-lock-overlay" hidden>
+    <div class="app-lock-card" role="dialog" aria-modal="true" aria-label="App Lock">
+      <div style="font-size:36px;">🔒</div>
+      <h2 class="section-title" style="margin:0;">NetChat is Locked</h2>
+      <p class="muted" style="font-size:13px;margin:0;">Enter your App Lock PIN to unlock your messages.</p>
+      <form id="app-lock-form" class="stack-sm">
+        <input id="app-lock-pin-input" class="app-lock-pin-input" type="password" inputmode="numeric" maxlength="12" placeholder="••••" autocomplete="off" required />
+        <p id="app-lock-err" class="error-text" role="alert" hidden></p>
+        <button type="submit" class="btn btn-primary touch-target">Unlock</button>
+        <button id="app-lock-bio-btn" type="button" class="btn touch-target" hidden>Unlock with Biometrics</button>
       </form>
     </div>
   </div>

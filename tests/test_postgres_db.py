@@ -136,6 +136,8 @@ def test_init_db_postgres_uses_single_connection_and_skips_redundant_alters(monk
                     ("messages", "is_vanish"),
                     ("messages", "expires_at"),
                     ("user_settings", "show_active"),
+                    ("user_settings", "app_lock_hash"),
+                    ("user_settings", "app_lock_timeout_sec"),
                     ("reports", "is_e2ee"),
                     ("reports", "evidence"),
                 ]

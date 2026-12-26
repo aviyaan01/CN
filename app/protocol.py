@@ -68,6 +68,8 @@ KNOWN_TYPES: frozenset[str] = frozenset(
         "note:updated",
         "story:new",
         "conversation:ephemeral_updated",
+        "conversation:preferences_updated",
+        "device:revoked",
         "vanish:clear",
         "vanish:cleared",
         "ephemeral:screenshot",

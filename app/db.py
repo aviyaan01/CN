@@ -774,6 +774,36 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
         )
         """
     )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS user_key_backups (
+            user_id {int_type} PRIMARY KEY,
+            backup_version INTEGER NOT NULL DEFAULT 1,
+            kdf_salt_b64 TEXT NOT NULL,
+            kdf_iterations {int_type} NOT NULL,
+            iv_b64 TEXT NOT NULL,
+            ciphertext_b64 TEXT NOT NULL,
+            key_fingerprint TEXT NOT NULL DEFAULT '',
+            backup_type TEXT NOT NULL DEFAULT 'pin',
+            updated_at {int_type} NOT NULL
+        )
+        """
+    )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS user_devices (
+            id {pk_type},
+            user_id {int_type} NOT NULL,
+            platform TEXT NOT NULL DEFAULT 'web',
+            device_name TEXT NOT NULL DEFAULT 'Web Browser',
+            push_token TEXT,
+            identity_pub_key TEXT,
+            is_revoked INTEGER NOT NULL DEFAULT 0,
+            last_active_at {int_type} NOT NULL,
+            created_at {int_type} NOT NULL
+        )
+        """
+    )
 
     existing_cols: set[tuple[str, str]] | None = None
     if is_postgres:
@@ -831,6 +861,8 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
     _migrate_col("files", "duration_ms", int_type)
     _migrate_col("files", "waveform_json", "TEXT")
     _migrate_col("user_settings", "show_active", "INTEGER NOT NULL DEFAULT 1")
+    _migrate_col("user_settings", "app_lock_hash", "TEXT")
+    _migrate_col("user_settings", "app_lock_timeout_sec", "INTEGER NOT NULL DEFAULT 0")
     _migrate_col("reports", "is_e2ee", "INTEGER NOT NULL DEFAULT 0")
     _migrate_col("reports", "evidence", "TEXT")
 
@@ -859,6 +891,7 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
     exec_fn("CREATE INDEX IF NOT EXISTS idx_notes_expires ON user_notes (expires_at)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_messages_expires ON messages (expires_at)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_messages_vanish ON messages (conversation_id, is_vanish)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_user_devices_uid ON user_devices (user_id, is_revoked)")
 
 
 def init_db() -> None:
@@ -7028,4 +7061,442 @@ def purge_expired_ephemeral(now_ts: int | None = None) -> dict[str, int]:
         "messages_purged": len(msg_ids),
         "stories_purged": len(s_ids),
         "notes_purged": int(n_del or 0),
+    }
+
+
+# --- Step 8: E2EE Encrypted Secret Backup, App Lock, Multi-Device & Unified Search ---
+
+
+def upsert_user_key_backup(
+    user_id: int,
+    *,
+    backup_version: int = 1,
+    kdf_salt_b64: str,
+    kdf_iterations: int,
+    iv_b64: str,
+    ciphertext_b64: str,
+    key_fingerprint: str = "",
+    backup_type: str = "pin",
+) -> dict[str, Any]:
+    """Store opaque client-encrypted E2EE backup blob (server never sees plaintext keys/passphrase)."""
+    if int(kdf_iterations) < 100000 or int(kdf_iterations) > 2000000:
+        raise ValueError("kdf_iterations must be between 100000 and 2000000.")
+    btype = "recovery_key" if str(backup_type).strip().lower() == "recovery_key" else "pin"
+    if not kdf_salt_b64 or len(kdf_salt_b64) > 256:
+        raise ValueError("Invalid kdf_salt_b64.")
+    if not iv_b64 or len(iv_b64) > 128:
+        raise ValueError("Invalid iv_b64.")
+    if not ciphertext_b64 or len(ciphertext_b64) > 65536:
+        raise ValueError("Invalid ciphertext_b64.")
+    import base64 as _b64
+    import binascii as _binascii
+    for _field, _val in (
+        ("kdf_salt_b64", kdf_salt_b64),
+        ("iv_b64", iv_b64),
+        ("ciphertext_b64", ciphertext_b64),
+    ):
+        try:
+            _b64.b64decode(_val, validate=True)
+        except (_binascii.Error, ValueError) as exc:
+            raise ValueError(f"Invalid base64 in {_field}.") from exc
+    now = int(time.time())
+    fp = str(key_fingerprint or "")[:128]
+    _run_query(
+        """
+        INSERT INTO user_key_backups (
+            user_id, backup_version, kdf_salt_b64, kdf_iterations,
+            iv_b64, ciphertext_b64, key_fingerprint, backup_type, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            backup_version = EXCLUDED.backup_version,
+            kdf_salt_b64 = EXCLUDED.kdf_salt_b64,
+            kdf_iterations = EXCLUDED.kdf_iterations,
+            iv_b64 = EXCLUDED.iv_b64,
+            ciphertext_b64 = EXCLUDED.ciphertext_b64,
+            key_fingerprint = EXCLUDED.key_fingerprint,
+            backup_type = EXCLUDED.backup_type,
+            updated_at = EXCLUDED.updated_at
+        """,
+        (user_id, int(backup_version), kdf_salt_b64, int(kdf_iterations), iv_b64, ciphertext_b64, fp, btype, now),
+    )
+    return {
+        "user_id": user_id,
+        "backup_version": int(backup_version),
+        "kdf_iterations": int(kdf_iterations),
+        "key_fingerprint": fp,
+        "backup_type": btype,
+        "updated_at": now,
+    }
+
+
+def get_user_key_backup_v2(user_id: int) -> dict[str, Any] | None:
+    row = _run_query("SELECT * FROM user_key_backups WHERE user_id = ?", (user_id,), fetch="one")
+    if row is None:
+        return None
+    return {
+        "user_id": int(row["user_id"]),
+        "backup_version": int(row["backup_version"]),
+        "kdf_salt_b64": row["kdf_salt_b64"],
+        "kdf_iterations": int(row["kdf_iterations"]),
+        "iv_b64": row["iv_b64"],
+        "ciphertext_b64": row["ciphertext_b64"],
+        "key_fingerprint": row["key_fingerprint"] or "",
+        "backup_type": row["backup_type"] or "pin",
+        "updated_at": int(row["updated_at"]),
+    }
+
+
+def delete_user_key_backup_v2(user_id: int) -> bool:
+    cnt = _run_query("DELETE FROM user_key_backups WHERE user_id = ?", (user_id,), fetch="rowcount")
+    return bool(cnt and cnt > 0)
+
+
+_APP_LOCK_ITERS = 120000
+ALLOWED_APP_LOCK_TIMEOUTS: frozenset[int] = frozenset({0, 60, 300, 900})
+
+
+def _hash_pin_pbkdf2(pin: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt, _APP_LOCK_ITERS)
+    import base64 as _b64
+    return f"pbkdf2_sha256${_APP_LOCK_ITERS}${_b64.b64encode(salt).decode('ascii')}${_b64.b64encode(dk).decode('ascii')}"
+
+
+def _verify_pin_pbkdf2(pin: str, stored: str | None) -> bool:
+    if not stored or not stored.startswith("pbkdf2_sha256$"):
+        return False
+    parts = stored.split("$")
+    if len(parts) != 4:
+        return False
+    import base64 as _b64
+    try:
+        iters = int(parts[1])
+        salt = _b64.b64decode(parts[2])
+        expected = _b64.b64decode(parts[3])
+    except Exception:
+        return False
+    dk = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt, iters)
+    return hmac.compare_digest(dk, expected)
+
+
+def get_app_lock_status(user_id: int) -> dict[str, Any]:
+    row = _run_query(
+        "SELECT app_lock_hash, app_lock_timeout_sec FROM user_settings WHERE user_id = ?",
+        (user_id,),
+        fetch="one",
+    )
+    if row is None:
+        return {"enabled": False, "timeout_sec": 0}
+    return {
+        "enabled": bool(row.get("app_lock_hash")),
+        "timeout_sec": int(row.get("app_lock_timeout_sec") or 0),
+    }
+
+
+def set_app_lock(
+    user_id: int,
+    *,
+    enabled: bool,
+    pin: str | None = None,
+    current_pin: str | None = None,
+    timeout_sec: int = 300,
+) -> dict[str, Any]:
+    tsec = int(timeout_sec)
+    if tsec not in ALLOWED_APP_LOCK_TIMEOUTS:
+        raise ValueError("timeout_sec must be 0, 60, 300, or 900.")
+    row = _run_query(
+        "SELECT app_lock_hash FROM user_settings WHERE user_id = ?",
+        (user_id,),
+        fetch="one",
+    )
+    existing_hash = row.get("app_lock_hash") if row else None
+    if existing_hash:
+        if not current_pin or not _verify_pin_pbkdf2(str(current_pin), existing_hash):
+            raise PermissionError("Current PIN is incorrect.")
+
+    if not enabled:
+        new_hash = None
+    else:
+        clean_pin = str(pin or "").strip()
+        if clean_pin:
+            if len(clean_pin) < 4 or len(clean_pin) > 16:
+                raise ValueError("PIN must be between 4 and 16 characters.")
+            new_hash = _hash_pin_pbkdf2(clean_pin)
+        elif existing_hash:
+            new_hash = existing_hash
+        else:
+            raise ValueError("PIN is required to enable App Lock.")
+
+    _run_query(
+        """
+        INSERT INTO user_settings (user_id, last_seen_visibility, read_receipts, discoverable, who_can_message, show_active, app_lock_hash, app_lock_timeout_sec)
+        VALUES (?, 'everyone', 1, 1, 'everyone', 1, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            app_lock_hash = EXCLUDED.app_lock_hash,
+            app_lock_timeout_sec = EXCLUDED.app_lock_timeout_sec
+        """,
+        (user_id, new_hash, tsec),
+    )
+    return {"enabled": bool(new_hash), "timeout_sec": tsec}
+
+
+def verify_app_lock_pin(user_id: int, pin: str) -> bool:
+    row = _run_query(
+        "SELECT app_lock_hash FROM user_settings WHERE user_id = ?",
+        (user_id,),
+        fetch="one",
+    )
+    if row is None or not row.get("app_lock_hash"):
+        return True
+    return _verify_pin_pbkdf2(str(pin or "").strip(), row["app_lock_hash"])
+
+
+def register_user_device(
+    user_id: int,
+    *,
+    platform: str = "web",
+    device_name: str = "Web Browser",
+    push_token: str | None = None,
+    identity_pub_key: str | None = None,
+    existing_device_id: int | None = None,
+) -> dict[str, Any]:
+    plat = str(platform or "web").strip().lower()
+    if plat not in {"web", "ios", "android", "desktop"}:
+        plat = "web"
+    dname = str(device_name or "Web Browser").strip()[:100]
+    ptok = str(push_token).strip()[:512] if push_token else None
+    pubk = str(identity_pub_key).strip()[:1024] if identity_pub_key else None
+    now = int(time.time())
+
+    if existing_device_id is not None:
+        cur = _run_query(
+            "SELECT * FROM user_devices WHERE id = ? AND user_id = ? AND is_revoked = 0",
+            (int(existing_device_id), user_id),
+            fetch="one",
+        )
+        if cur is not None:
+            _run_query(
+                "UPDATE user_devices SET platform = ?, device_name = ?, push_token = COALESCE(?, push_token), identity_pub_key = COALESCE(?, identity_pub_key), last_active_at = ? WHERE id = ?",
+                (plat, dname, ptok, pubk, now, int(existing_device_id)),
+            )
+            return {
+                "id": int(existing_device_id),
+                "device_id": int(existing_device_id),
+                "user_id": user_id,
+                "platform": plat,
+                "device_name": dname,
+                "is_revoked": False,
+                "last_active_at": now,
+                "created_at": int(cur["created_at"]),
+            }
+
+    if _use_postgres():
+        r = _run_query(
+            """
+            INSERT INTO user_devices (user_id, platform, device_name, push_token, identity_pub_key, is_revoked, last_active_at, created_at)
+            VALUES (?, ?, ?, ?, ?, 0, ?, ?) RETURNING id
+            """,
+            (user_id, plat, dname, ptok, pubk, now, now),
+            fetch="one",
+        )
+        did = int(r["id"])
+    else:
+        did = int(
+            _run_query(
+                """
+                INSERT INTO user_devices (user_id, platform, device_name, push_token, identity_pub_key, is_revoked, last_active_at, created_at)
+                VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+                """,
+                (user_id, plat, dname, ptok, pubk, now, now),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+    return {
+        "id": did,
+        "device_id": did,
+        "user_id": user_id,
+        "platform": plat,
+        "device_name": dname,
+        "is_revoked": False,
+        "last_active_at": now,
+        "created_at": now,
+    }
+
+
+def list_user_devices(user_id: int, current_device_id: int | None = None) -> list[dict[str, Any]]:
+    rows = _run_query(
+        """
+        SELECT id, user_id, platform, device_name, is_revoked, last_active_at, created_at
+        FROM user_devices
+        WHERE user_id = ? AND is_revoked = 0
+        ORDER BY last_active_at DESC, id DESC
+        """,
+        (user_id,),
+        fetch="all",
+    )
+    return [
+        {
+            "id": int(r["id"]),
+            "device_id": int(r["id"]),
+            "user_id": int(r["user_id"]),
+            "platform": r["platform"],
+            "device_name": r["device_name"],
+            "is_revoked": bool(r["is_revoked"]),
+            "is_current": (current_device_id is not None and int(r["id"]) == int(current_device_id)),
+            "last_active_at": int(r["last_active_at"]),
+            "created_at": int(r["created_at"]),
+        }
+        for r in rows
+    ]
+
+
+def is_device_valid(user_id: int, device_id: int) -> bool:
+    row = _run_query(
+        "SELECT id FROM user_devices WHERE id = ? AND user_id = ? AND is_revoked = 0",
+        (int(device_id), user_id),
+        fetch="one",
+    )
+    return row is not None
+
+
+def revoke_user_device(user_id: int, device_id: int) -> bool:
+    cnt = _run_query(
+        "UPDATE user_devices SET is_revoked = 1 WHERE id = ? AND user_id = ? AND is_revoked = 0",
+        (int(device_id), user_id),
+        fetch="rowcount",
+    )
+    return bool(cnt and cnt > 0)
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def unified_search(
+    user_id: int,
+    query: str,
+    *,
+    scope: str = "all",
+    conversation_id: int | None = None,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Parameterized wildcard-escaped search across messages, contacts, and conversations."""
+    q = str(query or "").strip()
+    if not q:
+        return {"query": "", "messages": [], "contacts": [], "conversations": []}
+    lim = max(1, min(60, int(limit)))
+    sc = str(scope or "all").strip().lower()
+    if sc not in {"all", "messages", "contacts", "conversations"}:
+        sc = "all"
+    like_pat = f"%{_escape_like(q)}%"
+    now = int(time.time())
+
+    msgs_out: list[dict[str, Any]] = []
+    if sc in {"all", "messages"}:
+        params: list[Any] = [user_id, user_id]
+        conv_filter = ""
+        if conversation_id is not None:
+            conv_filter = "AND m.conversation_id = ?"
+            params.append(int(conversation_id))
+        params.extend([now, like_pat, lim])
+        rows = _run_query(
+            f"""
+            SELECT m.id, m.conversation_id, m.sender_id, m.kind, m.text, m.ts,
+                   c.type AS conv_type, c.name AS conv_name,
+                   u.username AS sender_username, u.display_name AS sender_display_name
+            FROM messages m
+            JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = ?
+            JOIN conversations c ON c.id = m.conversation_id
+            LEFT JOIN users u ON u.id = m.sender_id
+            LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
+            WHERE m.deleted_at IS NULL
+              AND m.deleted_for_all_at IS NULL
+              AND COALESCE(m.e2ee, 0) = 0
+              AND m.id > COALESCE(cm.deleted_before_id, 0)
+              AND mh.message_id IS NULL
+              {conv_filter}
+              AND (m.expires_at IS NULL OR m.expires_at > ?)
+              AND LOWER(COALESCE(m.text, '')) LIKE LOWER(?) ESCAPE '\\'
+            ORDER BY m.ts DESC, m.id DESC
+            LIMIT ?
+            """,
+            tuple(params),
+            fetch="all",
+        )
+        for r in rows:
+            msgs_out.append(
+                {
+                    "id": int(r["id"]),
+                    "conversation_id": int(r["conversation_id"]),
+                    "conv_type": r["conv_type"],
+                    "conv_name": r["conv_name"] or "Direct message",
+                    "sender_id": int(r["sender_id"]),
+                    "sender_name": r["sender_display_name"] or r["sender_username"] or "user",
+                    "text": str(r["text"] or "")[:240],
+                    "ts": int(r["ts"]),
+                }
+            )
+
+    contacts_out: list[dict[str, Any]] = []
+    if sc in {"all", "contacts"}:
+        c_rows = _run_query(
+            """
+            SELECT u.id, u.username, u.display_name, u.avatar_color, u.avatar_data
+            FROM users u
+            LEFT JOIN user_settings s ON s.user_id = u.id
+            WHERE u.is_active = 1
+              AND u.id != ?
+              AND COALESCE(s.discoverable, 1) = 1
+              AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.blocker_id = u.id AND b.blocked_id = ?)
+              AND (LOWER(u.username) LIKE LOWER(?) ESCAPE '\\' OR LOWER(u.display_name) LIKE LOWER(?) ESCAPE '\\')
+            ORDER BY u.username_lower ASC
+            LIMIT ?
+            """,
+            (user_id, user_id, like_pat, like_pat, lim),
+            fetch="all",
+        )
+        for r in c_rows:
+            contacts_out.append(
+                {
+                    "id": int(r["id"]),
+                    "username": r["username"],
+                    "display_name": r["display_name"] or r["username"],
+                    "avatar_color": int(r["avatar_color"] or 0),
+                    "avatar_data": r["avatar_data"],
+                }
+            )
+
+    convs_out: list[dict[str, Any]] = []
+    if sc in {"all", "conversations"}:
+        g_rows = _run_query(
+            """
+            SELECT c.id, c.type, c.name, c.avatar_color, c.avatar_url
+            FROM conversations c
+            JOIN conversation_members cm ON cm.conversation_id = c.id AND cm.user_id = ?
+            WHERE c.type = 'group'
+              AND LOWER(COALESCE(c.name, '')) LIKE LOWER(?) ESCAPE '\\'
+            ORDER BY c.id DESC
+            LIMIT ?
+            """,
+            (user_id, like_pat, lim),
+            fetch="all",
+        )
+        for r in g_rows:
+            convs_out.append(
+                {
+                    "id": int(r["id"]),
+                    "type": r["type"],
+                    "title": r["name"] or "Group",
+                    "avatar_color": int(r["avatar_color"] or 0),
+                    "avatar_data": r.get("avatar_url"),
+                }
+            )
+
+    return {
+        "query": q,
+        "messages": msgs_out,
+        "contacts": contacts_out,
+        "conversations": convs_out,
     }
