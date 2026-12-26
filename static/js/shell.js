@@ -1,12 +1,35 @@
 import { createAttachmentsController, crc32Bytes } from "/static/js/attachments.js";
 import { createE2eeController } from "/static/js/e2ee.js";
-import { createCallingController } from "/static/js/calling.js";
-import { createEphemeralSocialController } from "/static/js/ephemeral_social.js";
 import { createGroupsOrgController } from "/static/js/groups_org.js";
 import { localdb } from "/static/js/localdb.js";
-import { createPrivacySyncController } from "/static/js/privacy_sync.js";
-import { createRichMediaController } from "/static/js/rich_media.js";
 import { apiUrl, initTheme, toast, toggleTheme, wsUrl } from "/static/js/ui.js";
+
+// Version query string inherited from shell.js?v=<hash> for immutable CDN caching of lazy chunks
+const ASSET_V = (() => {
+  try { return new URL(import.meta.url).search || ""; } catch { return ""; }
+})();
+const _vendorLoads = new Map();
+function loadVendorScript(src, isReady) {
+  if (isReady()) return Promise.resolve(true);
+  if (_vendorLoads.has(src)) return _vendorLoads.get(src);
+  const p = new Promise((resolve) => {
+    const s = document.createElement("script");
+    s.src = `${src}${ASSET_V}`;
+    s.async = true;
+    s.onload = () => resolve(Boolean(isReady()));
+    s.onerror = () => resolve(false);
+    document.head.appendChild(s);
+  });
+  _vendorLoads.set(src, p);
+  return p;
+}
+function scheduleIdle(fn) {
+  if (typeof window.requestIdleCallback === "function") {
+    window.requestIdleCallback(() => fn(), { timeout: 1500 });
+  } else {
+    setTimeout(fn, 600);
+  }
+}
 
 const SESSION_KEY = "netchat_user_token";
 const SOUND_KEY = "netchat_sound_on";
@@ -109,6 +132,106 @@ let richMedia = null;
 let calling = null;
 let ephemeral = null;
 let privacySync = null;
+let _richMediaPromise = null;
+let _callingPromise = null;
+let _ephemeralPromise = null;
+let _privacySyncPromise = null;
+
+function ensureRichMedia() {
+  if (richMedia) return Promise.resolve(richMedia);
+  if (_richMediaPromise) return _richMediaPromise;
+  _richMediaPromise = import(`/static/js/rich_media.js${ASSET_V}`).then((mod) => {
+    richMedia = mod.createRichMediaController({
+      apiFetch,
+      toast,
+      getActiveConvId: () => activeConvId,
+      getCurrentUser: () => currentUser,
+      sendRichMessage,
+      applyAvatarEl,
+      updatePollInState,
+    });
+    richMedia.initModals();
+    return richMedia;
+  }).catch(() => {
+    _richMediaPromise = null;
+    return null;
+  });
+  return _richMediaPromise;
+}
+
+function ensureCalling() {
+  if (calling) return Promise.resolve(calling);
+  if (_callingPromise) return _callingPromise;
+  _callingPromise = import(`/static/js/calling.js${ASSET_V}`).then((mod) => {
+    calling = mod.createCallingController({
+      apiFetch,
+      toast,
+      getWs: () => ws,
+      getCurrentUser: () => currentUser,
+      getContacts: () => contactsList,
+      applyAvatarEl,
+      onCallsUpdated: () => {
+        if (activeRail === "calls") renderCallsView();
+      },
+    });
+    calling.initUi();
+    return calling;
+  }).catch(() => {
+    _callingPromise = null;
+    return null;
+  });
+  return _callingPromise;
+}
+
+function ensureEphemeral() {
+  if (ephemeral) return Promise.resolve(ephemeral);
+  if (_ephemeralPromise) return _ephemeralPromise;
+  _ephemeralPromise = import(`/static/js/ephemeral_social.js${ASSET_V}`).then((mod) => {
+    ephemeral = mod.createEphemeralSocialController({
+      apiFetch,
+      toast,
+      getWs: () => ws,
+      getCurrentUser: () => currentUser,
+      getActiveConvId: () => activeConvId,
+      getConversations: () => conversations,
+      applyAvatarEl,
+      refreshConversations,
+      onSocialUpdated: () => {
+        renderStoriesNotesTray();
+        if (activeRail === "stories") renderStoriesView();
+      },
+    });
+    ephemeral.initModals();
+    return ephemeral;
+  }).catch(() => {
+    _ephemeralPromise = null;
+    return null;
+  });
+  return _ephemeralPromise;
+}
+
+function ensurePrivacySync() {
+  if (privacySync) return Promise.resolve(privacySync);
+  if (_privacySyncPromise) return _privacySyncPromise;
+  _privacySyncPromise = import(`/static/js/privacy_sync.js${ASSET_V}`).then((mod) => {
+    privacySync = mod.createPrivacySyncController({
+      apiFetch,
+      toast,
+      getCurrentUser: () => currentUser,
+      getE2ee: () => e2ee,
+      applyAvatarEl,
+      openConversation,
+      refreshConversations,
+      onForceLogout: (msg) => doLogout(msg),
+    });
+    privacySync.initUi();
+    return privacySync;
+  }).catch(() => {
+    _privacySyncPromise = null;
+    return null;
+  });
+  return _privacySyncPromise;
+}
 let pendingBackupUnlock = null;
 let verifyScanCallback = null;
 let pendingInviteCode = sessionStorage.getItem("netchat_pending_invite") || "";
@@ -1312,30 +1435,38 @@ function renderMessages(convId, preserveScroll = false) {
         row.appendChild(qBox);
       }
 
-      if (photoGridGroup && richMedia) {
-        richMedia.renderPhotoGridBubble(row, photoGridGroup, convId, attachments);
+      if (photoGridGroup) {
+        if (richMedia) richMedia.renderPhotoGridBubble(row, photoGridGroup, convId, attachments);
+        else ensureRichMedia().then((rm) => { if (rm && activeConvId === convId) renderMessages(convId); });
       } else if (m.kind === "file" || m._upload) {
         attachments?.renderAttachmentBubble(row, m, convId);
-      } else if (m.kind === "sticker" && richMedia) {
-        richMedia.renderStickerBubble(row, m);
-      } else if (m.kind === "gif" && richMedia) {
-        richMedia.renderGifBubble(row, m);
-      } else if (m.kind === "poll" && richMedia) {
-        richMedia.renderPollCard(row, m);
-      } else if (m.kind === "location" && richMedia) {
-        richMedia.renderLocationCard(row, m);
-      } else if (m.kind === "call" && calling) {
-        calling.renderCallCard(row, m);
+      } else if (m.kind === "sticker") {
+        if (richMedia) richMedia.renderStickerBubble(row, m);
+        else ensureRichMedia().then((rm) => { if (rm && activeConvId === convId) renderMessages(convId); });
+      } else if (m.kind === "gif") {
+        if (richMedia) richMedia.renderGifBubble(row, m);
+        else ensureRichMedia().then((rm) => { if (rm && activeConvId === convId) renderMessages(convId); });
+      } else if (m.kind === "poll") {
+        if (richMedia) richMedia.renderPollCard(row, m);
+        else ensureRichMedia().then((rm) => { if (rm && activeConvId === convId) renderMessages(convId); });
+      } else if (m.kind === "location") {
+        if (richMedia) richMedia.renderLocationCard(row, m);
+        else ensureRichMedia().then((rm) => { if (rm && activeConvId === convId) renderMessages(convId); });
+      } else if (m.kind === "call") {
+        if (calling) calling.renderCallCard(row, m);
+        else ensureCalling().then((cal) => { if (cal && activeConvId === convId) renderMessages(convId); });
       } else {
         const body = document.createElement("div");
-        if (ephemeral && m.metadata && (m.metadata.story_reply || m.metadata.note_reply)) {
-          ephemeral.renderSocialReplyChip(row, m);
+        if (m.metadata && (m.metadata.story_reply || m.metadata.note_reply)) {
+          if (ephemeral) ephemeral.renderSocialReplyChip(row, m);
+          else ensureEphemeral().then((ep) => { if (ep && activeConvId === convId) renderMessages(convId); });
         }
         if (groupsOrg) groupsOrg.renderTextWithMentions(body, m.text, m.mentions, currentUser);
         else body.textContent = m.text;
         row.appendChild(body);
-        if (!m.e2ee && richMedia && m.text) {
-          richMedia.maybeAttachLinkPreview(row, m.text);
+        if (!m.e2ee && m.text && /https?:\/\//i.test(m.text)) {
+          if (richMedia) richMedia.maybeAttachLinkPreview(row, m.text);
+          else ensureRichMedia().then((rm) => { if (rm && activeConvId === convId) renderMessages(convId); });
         }
       }
     }
@@ -1633,7 +1764,10 @@ function renderInfoDrawer() {
   vanishBadge.style.fontSize = "11px";
   vanishBadge.textContent = c.vanish_mode ? "Vanish ON" : (c.disappearing_sec ? ephemeral?.fmtDispLabel(c.disappearing_sec) || "On" : "Off");
   vanishBtn.appendChild(vanishBadge);
-  vanishBtn.onclick = () => ephemeral?.openEphemeralModal(c);
+  vanishBtn.onclick = async () => {
+    const ep = await ensureEphemeral();
+    ep?.openEphemeralModal(c);
+  };
   privSec.appendChild(vanishBtn);
 
   if (c.type === "dm" && c.other_user) {
@@ -2347,7 +2481,8 @@ function connectChatWs() {
 
   ws = new WebSocket(wsUrl("/ws"));
   ws.onopen = () => {
-    const devId = privacySync?.getDeviceId?.() || null;
+    const rawDev = privacySync?.getDeviceId?.() ?? localStorage.getItem("netchat_device_id");
+    const devId = rawDev && /^\d+$/.test(String(rawDev)) ? Number(rawDev) : null;
     ws.send(JSON.stringify({ type: "auth", token: sessionToken, protocol: "v2", ...(devId ? { device_id: devId } : {}) }));
   };
   ws.onclose = () => {
@@ -2619,8 +2754,9 @@ function connectChatWs() {
       updatePollInState(msg.poll);
       return;
     }
-    if (typeof msg.type === "string" && msg.type.startsWith("call:") && calling) {
-      await calling.handleWsEvent(msg);
+    if (typeof msg.type === "string" && msg.type.startsWith("call:")) {
+      const cal = calling || (await ensureCalling());
+      if (cal) await cal.handleWsEvent(msg);
       return;
     }
     if (msg.type === "device:revoked") {
@@ -2644,7 +2780,8 @@ function connectChatWs() {
       return;
     }
     if (msg.type === "note:updated" || msg.type === "story:new") {
-      ephemeral?.refreshSocial();
+      if (ephemeral) ephemeral.refreshSocial();
+      else ensureEphemeral().then((ep) => ep?.refreshSocial());
       return;
     }
     if (msg.type === "conversation:ephemeral_updated") {
@@ -2653,7 +2790,7 @@ function connectChatWs() {
         target.vanish_mode = Boolean(msg.vanish_mode);
         target.disappearing_sec = msg.disappearing_sec ?? null;
         if (activeConvId === target.id) {
-          ephemeral?.applyVanishUi(target);
+          ensureEphemeral().then((ep) => ep?.applyVanishUi(target));
           if (infoDrawerOpen) renderInfoDrawer();
         }
       }
@@ -2777,9 +2914,11 @@ async function openSettingsView(focusTab = "settings") {
       }
     }
   } catch {}
-  privacySync?.refreshBackupStatus();
-  privacySync?.refreshAppLockStatus(false);
-  privacySync?.refreshDevicesPanel();
+  ensurePrivacySync().then((ps) => {
+    ps?.refreshBackupStatus();
+    ps?.refreshAppLockStatus(false);
+    ps?.refreshDevicesPanel();
+  });
 }
 
 function renderColorSwatches() {
@@ -2935,19 +3074,20 @@ async function enterAppShell(loginPassword = null) {
   });
   refreshConversations();
   refreshContacts();
-  ephemeral?.refreshSocial();
   groupsOrg?.refreshRelationships().then(() => {
     if (activeRail === "people") renderPeopleView();
   });
   groupsOrg?.refreshMessageRequests().then(() => {
     if (activeRail === "people") renderPeopleView();
   });
-  privacySync?.refreshAppLockStatus(true);
-  if (privacySync) {
-    privacySync.registerCurrentDevice().then(() => connectChatWs());
-  } else {
-    connectChatWs();
-  }
+  connectChatWs();
+  scheduleIdle(() => {
+    ensureEphemeral().then((ep) => ep?.refreshSocial());
+    ensurePrivacySync().then((ps) => {
+      ps?.refreshAppLockStatus(true);
+      ps?.registerCurrentDevice();
+    });
+  });
   if (pendingInviteCode) {
     const code = pendingInviteCode;
     pendingInviteCode = "";
@@ -3067,13 +3207,14 @@ function drawQrToCanvas(text) {
   }
 }
 
-function openMyInviteModal() {
+async function openMyInviteModal() {
   if (!currentUser) return;
   const link = `${window.location.origin}/#/invite/${currentUser.invite_code}`;
   document.getElementById("my-invite-link").value = link;
-  drawQrToCanvas(link);
   document.getElementById("my-qr-share").hidden = !navigator.share;
   document.getElementById("my-invite-modal").hidden = false;
+  await loadVendorScript("/static/vendor/qrcode.min.js", () => typeof window.qrcode === "function");
+  drawQrToCanvas(link);
 }
 
 function stopScanCamera() {
@@ -3097,6 +3238,9 @@ async function startScanCamera() {
     video.srcObject = scanStream;
     statusEl.textContent = "Point camera at a NetChat QR code...";
     const detector = "BarcodeDetector" in window ? new window.BarcodeDetector({ formats: ["qr_code"] }) : null;
+    if (!detector) {
+      await loadVendorScript("/static/vendor/jsQR.min.js", () => typeof window.jsQR === "function");
+    }
     const tick = async () => {
       if (!scanStream) return;
       if (video.readyState === video.HAVE_ENOUGH_DATA) {
@@ -3388,7 +3532,8 @@ function openContactInfoModal(conv) {
         toast(verChk.checked ? "Contact marked as verified" : "Verification cleared", "info");
         if (activeConvId === conv.id) updateConvHeader();
       };
-      if (typeof window.qrcode === "function") {
+      loadVendorScript("/static/vendor/qrcode.min.js", () => typeof window.qrcode === "function").then((ok) => {
+        if (!ok || typeof window.qrcode !== "function") return;
         const qr = window.qrcode(0, "M");
         qr.addData(`netchat-safety:${sn.safetyNumber}`);
         qr.make();
@@ -3403,7 +3548,7 @@ function openContactInfoModal(conv) {
             if (qr.isDark(r, c)) qctx.fillRect(8 + c * cell, 8 + r * cell, Math.ceil(cell), Math.ceil(cell));
           }
         }
-      }
+      });
       scanBtn.onclick = () => {
         verifyScanCallback = async (scanned) => {
           const clean = String(scanned || "").replace(/^netchat-safety:/, "").trim();
@@ -3457,8 +3602,12 @@ function switchNavTab(tabName) {
     showDetailPane(activeConvId !== null ? "conv" : "empty");
   }
 
-  if (tabName === "calls") renderCallsView();
-  else if (tabName === "people") {
+  if (tabName === "calls") {
+    ensureCalling().then((cal) => {
+      if (cal && activeRail === "calls") renderCallsView();
+    });
+    renderCallsView();
+  } else if (tabName === "people") {
     renderPeopleView();
     Promise.all([
       groupsOrg?.refreshRelationships(),
@@ -3467,8 +3616,12 @@ function switchNavTab(tabName) {
     ]).then(() => {
       if (activeRail === "people") renderPeopleView();
     });
-  } else if (tabName === "stories") renderStoriesView();
-  else {
+  } else if (tabName === "stories") {
+    ensureEphemeral().then((ep) => {
+      if (ep && activeRail === "stories") renderStoriesView();
+    });
+    renderStoriesView();
+  } else {
     renderStoriesNotesTray();
     renderChatList();
   }
@@ -3767,18 +3920,20 @@ function initShellHandlers() {
   }
   const audioCallBtn = document.getElementById("conv-audio-call-btn");
   if (audioCallBtn) {
-    audioCallBtn.onclick = () => {
+    audioCallBtn.onclick = async () => {
       const c = conversations.find((x) => x.id === activeConvId);
       if (!c) { toast("Open a conversation first.", "info"); return; }
-      calling?.startCall(c.id, "audio", convDisplayName(c));
+      const cal = await ensureCalling();
+      cal?.startCall(c.id, "audio", convDisplayName(c));
     };
   }
   const videoCallBtn = document.getElementById("conv-video-call-btn");
   if (videoCallBtn) {
-    videoCallBtn.onclick = () => {
+    videoCallBtn.onclick = async () => {
       const c = conversations.find((x) => x.id === activeConvId);
       if (!c) { toast("Open a conversation first.", "info"); return; }
-      calling?.startCall(c.id, "video", convDisplayName(c));
+      const cal = await ensureCalling();
+      cal?.startCall(c.id, "video", convDisplayName(c));
     };
   }
   document.getElementById("cg-close").onclick = () => { document.getElementById("create-group-modal").hidden = true; };
@@ -4096,28 +4251,34 @@ function initShellHandlers() {
     bodySlot.replaceChildren();
     if (tab === "emoji") {
       bodySlot.appendChild(emojiGrid);
-    } else if (tab === "stickers" && richMedia) {
+    } else if (tab === "stickers") {
       const wrap = document.createElement("div");
       wrap.style.cssText = "max-height:240px;overflow-y:auto;width:280px;";
-      richMedia.renderStickerPicker(wrap, (st) => {
-        sendRichMessage("sticker", `Sticker: ${st.label}`, { sticker_id: st.id, pack: st.pack, label: st.label });
-        emojiPopup.hidden = true;
-      });
       bodySlot.appendChild(wrap);
-    } else if (tab === "gifs" && richMedia) {
+      ensureRichMedia().then((rm) => {
+        if (!rm) return;
+        rm.renderStickerPicker(wrap, (st) => {
+          sendRichMessage("sticker", `Sticker: ${st.label}`, { sticker_id: st.id, pack: st.pack, label: st.label });
+          emojiPopup.hidden = true;
+        });
+      });
+    } else if (tab === "gifs") {
       const wrap = document.createElement("div");
       wrap.style.cssText = "width:280px;";
-      richMedia.renderGifPicker(wrap, (gif) => {
-        sendRichMessage("gif", `GIF: ${gif.title}`, {
-          gif_id: gif.id,
-          url: gif.url,
-          preview_url: gif.preview_url || gif.url,
-          title: gif.title,
-          provider: gif.provider || "builtin",
-        });
-        emojiPopup.hidden = true;
-      });
       bodySlot.appendChild(wrap);
+      ensureRichMedia().then((rm) => {
+        if (!rm) return;
+        rm.renderGifPicker(wrap, (gif) => {
+          sendRichMessage("gif", `GIF: ${gif.title}`, {
+            gif_id: gif.id,
+            url: gif.url,
+            preview_url: gif.preview_url || gif.url,
+            title: gif.title,
+            provider: gif.provider || "builtin",
+          });
+          emojiPopup.hidden = true;
+        });
+      });
     }
   };
   for (const [k, lbl] of [["emoji", "Emoji"], ["stickers", "Stickers"], ["gifs", "GIFs"]]) {
@@ -4197,61 +4358,10 @@ function initShellHandlers() {
     document.getElementById("packet-journey-modal").hidden = true;
   };
 
-  // Rich Media & Expressive Tools module (Step 5)
-  richMedia = createRichMediaController({
-    apiFetch,
-    toast,
-    getActiveConvId: () => activeConvId,
-    getCurrentUser: () => currentUser,
-    sendRichMessage,
-    applyAvatarEl,
-    updatePollInState,
-  });
-  richMedia.initModals();
-
-  // WebRTC Voice & Video Calling module (Step 6)
-  calling = createCallingController({
-    apiFetch,
-    toast,
-    getWs: () => ws,
-    getCurrentUser: () => currentUser,
-    getContacts: () => contactsList,
-    applyAvatarEl,
-    onCallsUpdated: () => {
-      if (activeRail === "calls") renderCallsView();
-    },
-  });
-  calling.initUi();
-
-  // Ephemeral & Social module (Step 7: Stories, Notes, Vanish Mode, Disappearing)
-  ephemeral = createEphemeralSocialController({
-    apiFetch,
-    toast,
-    getWs: () => ws,
-    getCurrentUser: () => currentUser,
-    getActiveConvId: () => activeConvId,
-    getConversations: () => conversations,
-    applyAvatarEl,
-    refreshConversations,
-    onSocialUpdated: () => {
-      renderStoriesNotesTray();
-      if (activeRail === "stories") renderStoriesView();
-    },
-  });
-  ephemeral.initModals();
-
-  // Privacy, Security, Multi-Device & Unified Search module (Step 8)
-  privacySync = createPrivacySyncController({
-    apiFetch,
-    toast,
-    getCurrentUser: () => currentUser,
-    getE2ee: () => e2ee,
-    applyAvatarEl,
-    openConversation,
-    refreshConversations,
-    onForceLogout: (msg) => doLogout(msg),
-  });
-  privacySync.initUi();
+  // Lazy-load trigger for unified search dropdown when user focuses the search input
+  document.getElementById("chat-list-search")?.addEventListener("focus", () => {
+    ensurePrivacySync();
+  }, { once: true });
 
   // Attachments & Voice module
   attachments = createAttachmentsController({
@@ -4267,6 +4377,7 @@ function initShellHandlers() {
     getReplyTarget: () => replyToMsg,
     clearReplyTarget,
     getRichMedia: () => richMedia,
+    ensureRichMedia,
   });
   attachments.init();
 

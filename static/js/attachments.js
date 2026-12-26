@@ -6,7 +6,7 @@
  * All user strings are rendered with textContent (never innerHTML).
  */
 
-import { compressImageIfNeeded } from "/static/js/rich_media.js";
+import { compressImageIfNeeded } from "/static/js/image_compress.js";
 
 const ALLOWED_EXTS = new Set([
   ".png", ".jpg", ".jpeg", ".webp", ".gif",
@@ -712,8 +712,8 @@ export function createAttachmentsController(ctx) {
         editBtn.className = "btn btn-ghost";
         editBtn.textContent = "Edit";
         editBtn.title = "Crop, draw or add text";
-        editBtn.onclick = () => {
-          const rm = ctx.getRichMedia?.();
+        editBtn.onclick = async () => {
+          const rm = ctx.getRichMedia?.() || (await ctx.ensureRichMedia?.());
           if (!rm) return;
           rm.openImageEditor(item.file, (editedFile) => {
             if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
@@ -1273,7 +1273,7 @@ export function createAttachmentsController(ctx) {
         b.classList.toggle("active", b.dataset.mtab === kind);
       });
       if (kind === "albums") {
-        const rm = ctx.getRichMedia?.();
+        const rm = ctx.getRichMedia?.() || (await ctx.ensureRichMedia?.());
         if (rm) {
           rm.renderAlbumsTab(content, convId, { getSignedFileUrl, openLightbox });
         } else {
@@ -1409,16 +1409,18 @@ export function createAttachmentsController(ctx) {
       };
       const pollBtn = attachMenu.querySelector('[data-att="poll"]');
       if (pollBtn) {
-        pollBtn.onclick = () => {
+        pollBtn.onclick = async () => {
           attachMenu.hidden = true;
-          ctx.getRichMedia?.()?.openCreatePollModal();
+          const rm = ctx.getRichMedia?.() || (await ctx.ensureRichMedia?.());
+          rm?.openCreatePollModal();
         };
       }
       const locBtn = attachMenu.querySelector('[data-att="location"]');
       if (locBtn) {
-        locBtn.onclick = () => {
+        locBtn.onclick = async () => {
           attachMenu.hidden = true;
-          ctx.getRichMedia?.()?.openLocationModal();
+          const rm = ctx.getRichMedia?.() || (await ctx.ensureRichMedia?.());
+          rm?.openLocationModal();
         };
       }
       document.addEventListener("click", (e) => {
