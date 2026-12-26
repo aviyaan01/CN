@@ -1,0 +1,267 @@
+/* Step 6: WebRTC 1:1 & Group Audio/Video Calling UI */
+
+.call-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: radial-gradient(circle at top, #182235 0%, #090b10 75%);
+  color: #f1f5f9;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 18px 16px 24px;
+}
+.call-overlay[hidden] { display: none; }
+
+/* Draggable Floating Mini-Call PiP Mode */
+.call-overlay.minimized {
+  inset: auto 18px 18px auto;
+  width: 268px;
+  height: 178px;
+  border-radius: 16px;
+  padding: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.55);
+  cursor: move;
+  overflow: hidden;
+}
+.call-overlay.minimized .call-controls-bar { padding: 6px; gap: 6px; }
+.call-overlay.minimized .call-ctrl-btn { width: 34px; height: 34px; font-size: 14px; }
+.call-overlay.minimized .call-ctrl-opt { display: none; }
+.call-overlay.minimized .call-local-pip { display: none; }
+
+.call-top-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  z-index: 2;
+}
+.call-title-group { display: flex; flex-direction: column; min-width: 0; }
+.call-title-text {
+  font-size: 16px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.call-status-text {
+  font-size: 12px;
+  color: #94a3b8;
+  font-family: "JetBrains Mono", monospace;
+}
+
+.call-grid {
+  flex: 1;
+  display: grid;
+  gap: 10px;
+  align-items: center;
+  justify-items: center;
+  margin: 12px 0;
+  min-height: 0;
+  grid-template-columns: 1fr;
+}
+.call-grid.peers-2 { grid-template-columns: repeat(2, 1fr); }
+.call-grid.peers-3, .call-grid.peers-4 { grid-template-columns: repeat(2, 1fr); grid-auto-rows: 1fr; }
+@media (max-width: 640px) {
+  .call-grid.peers-2 { grid-template-columns: 1fr; }
+}
+
+.call-tile {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 180px;
+  max-height: 68dvh;
+  border-radius: 16px;
+  overflow: hidden;
+  background: #111827;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+.call-overlay.minimized .call-tile { min-height: 76px; border-radius: 10px; }
+.call-tile video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  background: #0b0d12;
+}
+.call-tile-avatar-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  z-index: 1;
+}
+.call-avatar-ring {
+  position: relative;
+  border-radius: 50%;
+  padding: 6px;
+}
+.call-avatar-ring.pulsing::before {
+  content: "";
+  position: absolute;
+  inset: -6px;
+  border-radius: 50%;
+  border: 2px solid #0084ff;
+  animation: call-pulse 1.5s infinite ease-out;
+}
+@keyframes call-pulse {
+  0% { transform: scale(0.95); opacity: 0.9; }
+  100% { transform: scale(1.28); opacity: 0; }
+}
+.call-tile-badge-row {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  z-index: 2;
+  pointer-events: none;
+}
+.call-tile-name {
+  background: rgba(0, 0, 0, 0.58);
+  color: #fff;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.call-tile-flags { display: flex; gap: 4px; }
+.call-flag-pill {
+  background: rgba(0, 0, 0, 0.65);
+  color: #fff;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+}
+
+.call-local-pip {
+  position: absolute;
+  right: 22px;
+  bottom: 98px;
+  width: 148px;
+  height: 104px;
+  border-radius: 12px;
+  overflow: hidden;
+  background: #0f172a;
+  border: 2px solid rgba(255, 255, 255, 0.25);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.call-local-pip video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+
+.call-controls-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(12px);
+  margin: 0 auto;
+  z-index: 4;
+}
+.call-ctrl-btn {
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  font-size: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 120ms ease, background 120ms ease;
+}
+.call-ctrl-btn:hover { background: rgba(255, 255, 255, 0.22); }
+.call-ctrl-btn.active { background: #0084ff; border-color: #0084ff; }
+.call-ctrl-btn.danger-off { background: rgba(250, 56, 62, 0.35); border-color: #fa383e; }
+.call-ctrl-btn.end-btn { background: #fa383e; border-color: #fa383e; }
+.call-ctrl-btn.end-btn:hover { background: #dc2626; }
+
+/* Incoming Call Modal */
+.incoming-call-card {
+  max-width: 340px;
+  text-align: center;
+  align-items: center;
+  gap: 12px;
+}
+.incoming-call-actions {
+  display: flex;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.inc-btn {
+  min-width: 68px;
+  padding: 10px 14px;
+  border-radius: 999px;
+  border: none;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  color: #fff;
+}
+.inc-btn.accept-audio { background: #31a24c; }
+.inc-btn.accept-video { background: #0084ff; }
+.inc-btn.decline { background: #fa383e; }
+
+/* In-Chat Call Summary Card */
+.call-log-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  min-width: 210px;
+  max-width: 290px;
+}
+.call-log-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 132, 255, 0.16);
+  font-size: 16px;
+  flex-shrink: 0;
+}
+.call-log-card.missed .call-log-icon,
+.call-log-card.declined .call-log-icon {
+  background: rgba(250, 56, 62, 0.18);
+  color: #fa383e;
+}
+.call-log-info { flex: 1; min-width: 0; }
+.call-log-title { font-size: 13px; font-weight: 700; }
+.call-log-card.missed .call-log-title,
+.call-log-card.declined .call-log-title { color: #fa383e; }
+.call-log-sub { font-size: 11px; opacity: 0.78; }
+
+/* Calls Navigation Tab Rows */
+.call-hist-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+.call-hist-row.missed strong { color: #fa383e; }

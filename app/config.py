@@ -74,6 +74,31 @@ REQUIRE_E2EE_FOR_DM: bool = _get_bool("REQUIRE_E2EE_FOR_DM", True)
 GIPHY_API_KEY: str = os.getenv("GIPHY_API_KEY", "").strip()
 TENOR_API_KEY: str = os.getenv("TENOR_API_KEY", "").strip()
 
+# WebRTC ICE / STUN / TURN configuration (optional ICE_SERVERS_JSON for Coturn/TURN credentials)
+ICE_SERVERS_JSON: str = os.getenv("ICE_SERVERS_JSON", "").strip()
+CALL_RING_TIMEOUT_SECONDS: int = _get_int("CALL_RING_TIMEOUT_SECONDS", 45)
+# Optional future SFU scaling hooks (LiveKit)
+LIVEKIT_URL: str = os.getenv("LIVEKIT_URL", "").strip()
+LIVEKIT_API_KEY: str = os.getenv("LIVEKIT_API_KEY", "").strip()
+
+
+def get_ice_servers() -> list[dict]:
+    """Return parsed ICE_SERVERS_JSON list or sensible public Google STUN defaults."""
+    import json as _json
+
+    raw = os.getenv("ICE_SERVERS_JSON", ICE_SERVERS_JSON).strip()
+    if raw:
+        try:
+            parsed = _json.loads(raw)
+            if isinstance(parsed, list) and parsed:
+                return [x for x in parsed if isinstance(x, dict) and x.get("urls")]
+        except Exception:
+            pass
+    return [
+        {"urls": "stun:stun.l.google.com:19302"},
+        {"urls": "stun:stun1.l.google.com:19302"},
+    ]
+
 # SQLite database path, optional Turso / Postgres URLs, and RSA key config
 DB_PATH: str = os.getenv("DB_PATH", "netchat.db")
 TURSO_DATABASE_URL: str = os.getenv("TURSO_DATABASE_URL", "").strip()

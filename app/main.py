@@ -1914,6 +1914,26 @@ def v1_polls_vote(
     return {"ok": True, "poll": updated}
 
 
+# --- Step 6: WebRTC ICE Config & Call History Endpoints ---
+
+
+@app.get("/v1/rtc/config")
+def v1_rtc_config(
+    _ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Return configured STUN/TURN ICE servers for authenticated WebRTC clients."""
+    return {"iceServers": _config.get_ice_servers()}
+
+
+@app.get("/v1/calls")
+def v1_calls_list(
+    limit: int = Query(default=40, ge=1, le=100),
+    ctx: dict[str, Any] = Depends(require_user),
+) -> list[dict[str, Any]]:
+    """Return the authenticated user's recent call history."""
+    return db.list_user_calls(ctx["user"]["id"], limit=limit)
+
+
 class KeyUploadRequest(BaseModel):
     public_key: str
     device_id: str = "primary"

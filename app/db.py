@@ -724,6 +724,21 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
         )
         """
     )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS calls (
+            id {pk_type},
+            conversation_id {int_type} NOT NULL,
+            initiator_id {int_type} NOT NULL,
+            call_type TEXT NOT NULL DEFAULT 'audio',
+            status TEXT NOT NULL DEFAULT 'ringing',
+            started_at {int_type} NOT NULL,
+            answered_at {int_type},
+            ended_at {int_type},
+            duration_sec {int_type} NOT NULL DEFAULT 0
+        )
+        """
+    )
 
     existing_cols: set[tuple[str, str]] | None = None
     if is_postgres:
@@ -800,6 +815,7 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
     exec_fn("CREATE INDEX IF NOT EXISTS idx_polls_conv ON polls (conversation_id, created_at DESC)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_poll_opts_poll ON poll_options (poll_id, sort_order)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_poll_votes_poll ON poll_votes (poll_id)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_calls_conv_started ON calls (conversation_id, started_at DESC)")
 
 
 def init_db() -> None:
@@ -6339,3 +6355,176 @@ def save_link_preview(raw_url: str, preview: dict[str, Any]) -> None:
             int(time.time()),
         ),
     )
+
+
+# --- Step 6: WebRTC Voice & Video Calls Persistence ---
+
+
+def create_call_record(conversation_id: int, initiator_id: int, call_type: str = "audio") -> dict[str, Any]:
+    """Create a ringing call record and return it."""
+    ctype = "video" if str(call_type or "").strip().lower() == "video" else "audio"
+    now = int(time.time())
+    if _use_postgres():
+        r = _run_query(
+            """
+            INSERT INTO calls (conversation_id, initiator_id, call_type, status, started_at, answered_at, ended_at, duration_sec)
+            VALUES (?, ?, ?, 'ringing', ?, NULL, NULL, 0) RETURNING id
+            """,
+            (conversation_id, initiator_id, ctype, now),
+            fetch="one",
+        )
+        cid = int(r["id"])
+    else:
+        cid = int(
+            _run_query(
+                """
+                INSERT INTO calls (conversation_id, initiator_id, call_type, status, started_at, answered_at, ended_at, duration_sec)
+                VALUES (?, ?, ?, 'ringing', ?, NULL, NULL, 0)
+                """,
+                (conversation_id, initiator_id, ctype, now),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+    return {
+        "id": cid,
+        "conversation_id": int(conversation_id),
+        "initiator_id": int(initiator_id),
+        "call_type": ctype,
+        "status": "ringing",
+        "started_at": now,
+        "answered_at": None,
+        "ended_at": None,
+        "duration_sec": 0,
+    }
+
+
+def get_call_record(call_id: int) -> dict[str, Any] | None:
+    row = _run_query("SELECT * FROM calls WHERE id = ?", (call_id,), fetch="one")
+    if row is None:
+        return None
+    return {
+        "id": int(row["id"]),
+        "conversation_id": int(row["conversation_id"]),
+        "initiator_id": int(row["initiator_id"]),
+        "call_type": row["call_type"],
+        "status": row["status"],
+        "started_at": int(row["started_at"]),
+        "answered_at": int(row["answered_at"]) if row.get("answered_at") is not None else None,
+        "ended_at": int(row["ended_at"]) if row.get("ended_at") is not None else None,
+        "duration_sec": int(row.get("duration_sec") or 0),
+    }
+
+
+def mark_call_ongoing(call_id: int) -> dict[str, Any] | None:
+    cur = get_call_record(call_id)
+    if cur is None or cur["status"] in {"ended", "missed", "declined"}:
+        return cur
+    if cur["status"] == "ongoing" and cur["answered_at"] is not None:
+        return cur
+    now = int(time.time())
+    _run_query(
+        "UPDATE calls SET status = 'ongoing', answered_at = COALESCE(answered_at, ?) WHERE id = ?",
+        (now, call_id),
+    )
+    return get_call_record(call_id)
+
+
+def finalize_call_record(call_id: int, final_status: str) -> dict[str, Any] | None:
+    """Idempotently finalize a call record as 'ended', 'missed', or 'declined'."""
+    cur = get_call_record(call_id)
+    if cur is None:
+        return None
+    if cur["status"] in {"ended", "missed", "declined"}:
+        return cur
+    st = final_status if final_status in {"ended", "missed", "declined"} else "ended"
+    now = int(time.time())
+    dur = max(0, now - int(cur["answered_at"])) if (cur["answered_at"] is not None and st == "ended") else 0
+    _run_query(
+        "UPDATE calls SET status = ?, ended_at = ?, duration_sec = ? WHERE id = ?",
+        (st, now, dur, call_id),
+    )
+    return get_call_record(call_id)
+
+
+def list_user_calls(user_id: int, limit: int = 40) -> list[dict[str, Any]]:
+    """Return recent calls involving conversations the user belongs to (batch hydrated)."""
+    lim = max(1, min(100, int(limit)))
+    rows = _run_query(
+        """
+        SELECT cl.*, c.type AS conv_type, c.name AS conv_name, c.avatar_color AS conv_avatar_color,
+               c.avatar_url AS conv_avatar_url
+        FROM calls cl
+        JOIN conversations c ON c.id = cl.conversation_id
+        JOIN conversation_members cm ON cm.conversation_id = cl.conversation_id AND cm.user_id = ?
+        ORDER BY cl.started_at DESC, cl.id DESC
+        LIMIT ?
+        """,
+        (user_id, lim),
+        fetch="all",
+    )
+    if not rows:
+        return []
+    conv_ids = sorted({int(r["conversation_id"]) for r in rows})
+    c_ph = _sql_placeholders(len(conv_ids))
+    mem_rows = _run_query(
+        f"SELECT conversation_id, user_id FROM conversation_members WHERE conversation_id IN ({c_ph})",
+        tuple(conv_ids),
+        fetch="all",
+    )
+    members_by_conv: dict[int, list[int]] = {}
+    all_uids: set[int] = {user_id}
+    for mr in mem_rows:
+        members_by_conv.setdefault(int(mr["conversation_id"]), []).append(int(mr["user_id"]))
+        all_uids.add(int(mr["user_id"]))
+    for r in rows:
+        all_uids.add(int(r["initiator_id"]))
+
+    users_map = _batch_users_map(sorted(all_uids))
+    nick_map = get_contact_nickname_map(user_id)
+
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        cid = int(r["conversation_id"])
+        init_id = int(r["initiator_id"])
+        is_dm = r["conv_type"] == "dm"
+        other_user = None
+        title = r["conv_name"] or "Group"
+        if is_dm:
+            other_id = next((m for m in members_by_conv.get(cid, []) if m != user_id), None)
+            if other_id is not None and other_id in users_map:
+                ou = users_map[other_id]
+                lbl = nick_map.get(other_id) or ou["display_name"] or f"@{ou['username']}"
+                title = lbl
+                other_user = {
+                    "id": other_id,
+                    "username": ou["username"],
+                    "display_name": ou["display_name"],
+                    "display_label": lbl,
+                    "avatar_color": int(ou["avatar_color"] or 0),
+                    "avatar_data": ou["avatar_data"],
+                }
+        init_u = users_map.get(init_id)
+        direction = "outgoing" if init_id == user_id else "incoming"
+        out.append(
+            {
+                "id": int(r["id"]),
+                "call_id": int(r["id"]),
+                "conversation_id": cid,
+                "conv_type": r["conv_type"],
+                "title": title,
+                "avatar_color": int(other_user["avatar_color"] if other_user else (r["conv_avatar_color"] or 0)),
+                "avatar_data": other_user["avatar_data"] if other_user else r.get("conv_avatar_url"),
+                "other_user": other_user,
+                "initiator_id": init_id,
+                "initiator_name": (init_u["display_name"] or init_u["username"]) if init_u else "user",
+                "direction": direction,
+                "call_type": r["call_type"],
+                "status": r["status"],
+                "started_at": int(r["started_at"]),
+                "answered_at": int(r["answered_at"]) if r.get("answered_at") is not None else None,
+                "ended_at": int(r["ended_at"]) if r.get("ended_at") is not None else None,
+                "duration_sec": int(r.get("duration_sec") or 0),
+            }
+        )
+    return out

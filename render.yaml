@@ -34,3 +34,5 @@ services:
         sync: false
       - key: FRONTEND_ORIGINS
         sync: false
+      - key: ICE_SERVERS_JSON
+        sync: false

@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="/static/css/shell.css" />
   <link rel="stylesheet" href="/static/css/attachments.css" />
   <link rel="stylesheet" href="/static/css/rich-media.css" />
+  <link rel="stylesheet" href="/static/css/calling.css" />
   <link rel="stylesheet" href="/static/css/e2ee.css" />
   <link rel="stylesheet" href="/static/css/groups-org.css" />
 </head>
@@ -916,6 +917,50 @@
         <button id="pj-close" type="button" class="btn btn-ghost">Close</button>
       </div>
       <div id="pj-body" style="margin-top:8px;"></div>
+    </div>
+  </div>
+
+  <!-- Incoming Call Modal -->
+  <div id="incoming-call-modal" class="modal-backdrop" hidden>
+    <div class="modal-card incoming-call-card" role="dialog" aria-modal="true" aria-labelledby="inc-caller-name">
+      <div class="call-avatar-ring pulsing">
+        <span id="inc-caller-avatar" class="avatar-circle lg"></span>
+      </div>
+      <h2 id="inc-caller-name" class="section-title" style="margin:0;">Incoming Call</h2>
+      <div id="inc-call-sub" class="muted" style="font-size:13px;">Incoming audio call...</div>
+      <div class="incoming-call-actions">
+        <button id="inc-decline-btn" type="button" class="inc-btn decline">Decline</button>
+        <button id="inc-accept-audio-btn" type="button" class="inc-btn accept-audio">Audio</button>
+        <button id="inc-accept-video-btn" type="button" class="inc-btn accept-video">Video</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Active Call Overlay / Draggable Floating Mini-Call PiP -->
+  <div id="call-overlay" class="call-overlay" hidden>
+    <div class="call-top-bar">
+      <div class="call-title-group">
+        <span id="call-title-text" class="call-title-text">Call</span>
+        <span id="call-status-text" class="call-status-text">Connecting...</span>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button id="call-ctrl-pip" type="button" class="btn btn-ghost" title="Picture-in-Picture" aria-label="Picture in Picture">⧉</button>
+        <button id="call-ctrl-min" type="button" class="btn btn-ghost" title="Minimize / Expand" aria-label="Minimize call">⤡</button>
+      </div>
+    </div>
+    <div id="call-remote-grid" class="call-grid peers-1"></div>
+    <div id="call-local-pip" class="call-local-pip" hidden>
+      <video id="call-local-video" autoplay muted playsinline></video>
+    </div>
+    <div class="call-controls-bar">
+      <button id="call-ctrl-mic" type="button" class="call-ctrl-btn" title="Mute / Unmute" aria-label="Toggle microphone">🎤</button>
+      <button id="call-ctrl-video" type="button" class="call-ctrl-btn" title="Switch Audio / Video" aria-label="Toggle video">🚫</button>
+      <button id="call-ctrl-flip" type="button" class="call-ctrl-btn call-ctrl-opt" title="Flip Camera" aria-label="Flip camera">🔄</button>
+      <button id="call-ctrl-screen" type="button" class="call-ctrl-btn call-ctrl-opt" title="Share Screen" aria-label="Share screen">🖥️</button>
+      <button id="call-ctrl-blur" type="button" class="call-ctrl-btn call-ctrl-opt" title="Background Blur" aria-label="Toggle background blur">✨</button>
+      <button id="call-ctrl-ns" type="button" class="call-ctrl-btn call-ctrl-opt active" title="Noise Suppression" aria-label="Toggle noise suppression">🎧</button>
+      <button id="call-ctrl-speaker" type="button" class="call-ctrl-btn call-ctrl-opt" title="Audio Output" aria-label="Switch speaker">🔊</button>
+      <button id="call-ctrl-end" type="button" class="call-ctrl-btn end-btn" title="End Call" aria-label="End call">📵</button>
     </div>
   </div>
 

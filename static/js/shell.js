@@ -1,5 +1,6 @@
 import { createAttachmentsController, crc32Bytes } from "/static/js/attachments.js";
 import { createE2eeController } from "/static/js/e2ee.js";
+import { createCallingController } from "/static/js/calling.js";
 import { createGroupsOrgController } from "/static/js/groups_org.js";
 import { localdb } from "/static/js/localdb.js";
 import { createRichMediaController } from "/static/js/rich_media.js";
@@ -103,6 +104,7 @@ let attachments = null;
 let e2ee = null;
 let groupsOrg = null;
 let richMedia = null;
+let calling = null;
 let pendingBackupUnlock = null;
 let verifyScanCallback = null;
 let pendingInviteCode = sessionStorage.getItem("netchat_pending_invite") || "";
@@ -731,6 +733,10 @@ function renderChatList() {
 function renderCallsView() {
   const wrap = document.getElementById("calls-sub-view");
   if (!wrap) return;
+  if (calling) {
+    calling.renderCallsTab(wrap, listQuery);
+    return;
+  }
   wrap.replaceChildren();
 
   const histCard = document.createElement("div");
@@ -1304,6 +1310,8 @@ function renderMessages(convId, preserveScroll = false) {
         richMedia.renderPollCard(row, m);
       } else if (m.kind === "location" && richMedia) {
         richMedia.renderLocationCard(row, m);
+      } else if (m.kind === "call" && calling) {
+        calling.renderCallCard(row, m);
       } else {
         const body = document.createElement("div");
         if (groupsOrg) groupsOrg.renderTextWithMentions(body, m.text, m.mentions, currentUser);
@@ -2581,6 +2589,10 @@ function connectChatWs() {
       updatePollInState(msg.poll);
       return;
     }
+    if (typeof msg.type === "string" && msg.type.startsWith("call:") && calling) {
+      await calling.handleWsEvent(msg);
+      return;
+    }
     if (msg.type === "contact_updated" || msg.type === "block_updated" || msg.type === "relationship:updated") {
       refreshContacts();
       groupsOrg?.refreshRelationships().then(() => {
@@ -2771,6 +2783,7 @@ async function resizeAvatarFile(file) {
 }
 
 function doLogout(msg = "") {
+  calling?.endActiveCall();
   if (sessionToken) {
     fetch(apiUrl("/api/auth/logout"), {
       method: "POST",
@@ -3670,11 +3683,19 @@ function initShellHandlers() {
   }
   const audioCallBtn = document.getElementById("conv-audio-call-btn");
   if (audioCallBtn) {
-    audioCallBtn.onclick = () => toast("Voice calling is scheduled in Step 4.", "info");
+    audioCallBtn.onclick = () => {
+      const c = conversations.find((x) => x.id === activeConvId);
+      if (!c) { toast("Open a conversation first.", "info"); return; }
+      calling?.startCall(c.id, "audio", convDisplayName(c));
+    };
   }
   const videoCallBtn = document.getElementById("conv-video-call-btn");
   if (videoCallBtn) {
-    videoCallBtn.onclick = () => toast("Video calling is scheduled in Step 4.", "info");
+    videoCallBtn.onclick = () => {
+      const c = conversations.find((x) => x.id === activeConvId);
+      if (!c) { toast("Open a conversation first.", "info"); return; }
+      calling?.startCall(c.id, "video", convDisplayName(c));
+    };
   }
   document.getElementById("cg-close").onclick = () => { document.getElementById("create-group-modal").hidden = true; };
   document.getElementById("ginfo-close").onclick = () => { document.getElementById("group-info-modal").hidden = true; };
@@ -4103,6 +4124,20 @@ function initShellHandlers() {
     updatePollInState,
   });
   richMedia.initModals();
+
+  // WebRTC Voice & Video Calling module (Step 6)
+  calling = createCallingController({
+    apiFetch,
+    toast,
+    getWs: () => ws,
+    getCurrentUser: () => currentUser,
+    getContacts: () => contactsList,
+    applyAvatarEl,
+    onCallsUpdated: () => {
+      if (activeRail === "calls") renderCallsView();
+    },
+  });
+  calling.initUi();
 
   // Attachments & Voice module
   attachments = createAttachmentsController({

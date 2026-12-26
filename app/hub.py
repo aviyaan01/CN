@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from app.config import (
     ADMIN_PASSWORD,
+    CALL_RING_TIMEOUT_SECONDS,
     HEARTBEAT_INTERVAL,
     HEARTBEAT_TIMEOUT,
     MAX_MESSAGE_LENGTH,
@@ -67,6 +68,7 @@ class ChatHub:
         self._rooms: dict[str, set[str]] = {DEFAULT_ROOM: set()}
         self._pending_pings: dict[tuple[int, int], float] = {}
         self._typing_last: dict[tuple[int, int], float] = {}
+        self._active_calls: dict[int, dict[str, Any]] = {}
         self._ping_seq = 0
         self._heartbeat_started = False
         self._admin_subs_lock = threading.Lock()
@@ -327,6 +329,7 @@ class ChatHub:
             with self._lock:
                 still_online = client.user_id in self._user_clients
             if not still_online:
+                self._handle_call_user_disconnected(client.user_id)
                 db.touch_user_last_seen(client.user_id)
                 self._broadcast_presence(client.user_id, False, int(time.time()))
 
@@ -506,6 +509,18 @@ class ChatHub:
 
         if msg_type == "message:pin":
             self._handle_message_pin(client, message_dict)
+            return
+
+        if msg_type in {
+            "call:invite",
+            "call:accept",
+            "call:reject",
+            "call:end",
+            "call:sdp",
+            "call:ice",
+            "call:media_state",
+        }:
+            self._handle_call_event(client, message_dict)
             return
 
         if msg_type == "key":
@@ -1326,6 +1341,8 @@ class ChatHub:
                     self._send_safe(stale, {"type": "error", "text": "Heartbeat timeout"})
                     self.remove_client(stale, reason="heartbeat timeout")
                     stale.close()
+
+                self._reap_ringing_calls()
 
         threading.Thread(target=_loop, daemon=True, name="heartbeat").start()
 
@@ -2379,6 +2396,401 @@ class ChatHub:
         ev = {"type": "message:pinned", **res}
         for m_uid in db.get_conversation_member_ids(conv_id):
             self.send_to_user_protocol(m_uid, ev, ev)
+
+    # --- Step 6: WebRTC 1:1 & Group Call Signaling Engine ---
+
+    @staticmethod
+    def _format_call_summary(call_type: str, status: str, duration_sec: int) -> str:
+        ct_lbl = "Video call" if call_type == "video" else "Audio call"
+        if status == "missed":
+            return f"Missed {ct_lbl.lower()}"
+        if status == "declined":
+            return f"Declined {ct_lbl.lower()}"
+        dur = max(0, int(duration_sec or 0))
+        if dur >= 3600:
+            h, rem = divmod(dur, 3600)
+            m, s = divmod(rem, 60)
+            return f"{ct_lbl} · {h}h {m}m"
+        if dur >= 60:
+            m, s = divmod(dur, 60)
+            return f"{ct_lbl} · {m}m {s:02d}s"
+        return f"{ct_lbl} · {dur}s"
+
+    @staticmethod
+    def _build_peer_cards(user_ids: list[int]) -> dict[str, dict[str, Any]]:
+        users_map = db._batch_users_map(user_ids)
+        out: dict[str, dict[str, Any]] = {}
+        for uid in user_ids:
+            u = users_map.get(uid)
+            if u is None:
+                continue
+            out[str(uid)] = {
+                "id": int(u["id"]),
+                "username": u["username"],
+                "display_name": u["display_name"] or u["username"],
+                "avatar_color": int(u["avatar_color"] or 0),
+                "avatar_data": u["avatar_data"],
+            }
+        return out
+
+    def _finalize_call_and_emit(
+        self,
+        call_snapshot: dict[str, Any],
+        final_status: str,
+        ended_by: int | None = None,
+    ) -> None:
+        call_id = int(call_snapshot["id"])
+        conv_id = int(call_snapshot["conversation_id"])
+        init_id = int(call_snapshot["initiator_id"])
+        call_type = str(call_snapshot["call_type"])
+        invited = set(call_snapshot["invited"])
+
+        rec = db.finalize_call_record(call_id, final_status)
+        dur = int(rec["duration_sec"]) if rec else 0
+        st = str(rec["status"]) if rec else final_status
+        ended_ev = {
+            "type": "call:ended",
+            "call_id": call_id,
+            "conversation_id": conv_id,
+            "call_type": call_type,
+            "status": st,
+            "duration_sec": dur,
+            "ended_by": ended_by,
+            "ended_at": int(rec["ended_at"]) if (rec and rec.get("ended_at") is not None) else int(time.time()),
+        }
+        for m_uid in invited:
+            self.send_to_user_protocol(m_uid, ended_ev, ended_ev)
+
+        summary_txt = self._format_call_summary(call_type, st, dur)
+        meta = {
+            "call_id": call_id,
+            "call_type": call_type,
+            "status": st,
+            "duration_sec": dur,
+            "initiator_id": init_id,
+        }
+        try:
+            saved_msg, is_dup = db.save_conv_message(
+                conv_id,
+                init_id,
+                f"call-{call_id}",
+                summary_txt,
+                kind="call",
+                metadata=meta,
+            )
+            if not is_dup:
+                v1_p = self._format_msg_new(saved_msg)
+                v2_p = self._as_v2_msg_new(v1_p)
+                for m_uid in invited:
+                    delivered = self.send_to_user_protocol(m_uid, v1_p, v2_p)
+                    if m_uid != init_id and delivered:
+                        db.mark_message_delivered(int(saved_msg["id"]), m_uid)
+        except Exception as exc:
+            log_app("WARN", f"Failed to persist call log message for call {call_id}: {exc}")
+
+    def _reap_ringing_calls(self) -> None:
+        """Auto-timeout unanswered ringing calls as 'missed'."""
+        now = time.time()
+        expired: list[dict[str, Any]] = []
+        with self._lock:
+            for cid in list(self._active_calls.keys()):
+                call = self._active_calls[cid]
+                if call["status"] == "ringing" and (now - call["started_at"]) >= CALL_RING_TIMEOUT_SECONDS:
+                    expired.append(self._active_calls.pop(cid))
+        for snap in expired:
+            self._finalize_call_and_emit(snap, "missed", ended_by=None)
+
+    def _handle_call_user_disconnected(self, user_id: int) -> None:
+        """Cleanly remove a disconnected user from active/ringing calls so no zombie calls remain."""
+        to_finalize: list[tuple[dict[str, Any], str]] = []
+        to_notify_left: list[dict[str, Any]] = []
+        with self._lock:
+            for cid in list(self._active_calls.keys()):
+                call = self._active_calls[cid]
+                if user_id not in call["participants"]:
+                    continue
+                call["participants"].discard(user_id)
+                call["media_states"].pop(user_id, None)
+                if call["status"] == "ringing" and user_id == call["initiator_id"]:
+                    snap = self._active_calls.pop(cid)
+                    to_finalize.append((snap, "missed"))
+                elif call["status"] == "ongoing" and len(call["participants"]) < 2:
+                    snap = self._active_calls.pop(cid)
+                    to_finalize.append((snap, "ended"))
+                elif call["status"] == "ongoing":
+                    to_notify_left.append(
+                        {
+                            "call_id": cid,
+                            "conversation_id": call["conversation_id"],
+                            "user_id": user_id,
+                            "participants": sorted(call["participants"]),
+                        }
+                    )
+        for snap, status in to_finalize:
+            self._finalize_call_and_emit(snap, status, ended_by=user_id)
+        for left_ev in to_notify_left:
+            payload = {"type": "call:participant_left", **left_ev}
+            for peer_id in left_ev["participants"]:
+                self.send_to_user_protocol(peer_id, payload, payload)
+
+    def _handle_call_event(self, client: Client, msg: dict[str, Any]) -> None:
+        if client.user_id is None:
+            self._send_safe(client, {"type": "error", "text": "Authentication required."})
+            return
+        uid = client.user_id
+        mtype = msg.get("type")
+
+        if mtype == "call:invite":
+            conv_id = msg.get("conversation_id")
+            if not isinstance(conv_id, int):
+                self._send_safe(client, {"type": "error", "text": "Invalid conversation_id."})
+                return
+            if not db.is_conversation_member(conv_id, uid):
+                self._send_safe(client, {"type": "error", "text": "Conversation not found."})
+                return
+            conv_info = db.get_conversation_for_user(conv_id, uid)
+            conv_type = conv_info["type"] if conv_info else "group"
+            member_ids = db.get_conversation_member_ids(conv_id)
+            if conv_type == "dm":
+                other_id = next((m for m in member_ids if m != uid), None)
+                if other_id is not None and db._is_blocked_between(uid, other_id):
+                    self._send_safe(client, {"type": "error", "text": "Cannot call a blocked user."})
+                    return
+
+            call_type = "video" if str(msg.get("call_type") or "").strip().lower() == "video" else "audio"
+            rec = db.create_call_record(conv_id, uid, call_type)
+            call_id = int(rec["id"])
+            peer_cards = self._build_peer_cards(member_ids)
+            conv_title = (conv_info.get("name") or "Group") if conv_type == "group" else (
+                peer_cards.get(str(uid), {}).get("display_name") or "Call"
+            )
+            init_media = {"audio_muted": False, "video_enabled": call_type == "video", "screen_sharing": False}
+            with self._lock:
+                self._active_calls[call_id] = {
+                    "id": call_id,
+                    "conversation_id": conv_id,
+                    "conv_type": conv_type,
+                    "initiator_id": uid,
+                    "call_type": call_type,
+                    "status": "ringing",
+                    "started_at": time.time(),
+                    "answered_at": None,
+                    "participants": {uid},
+                    "invited": set(member_ids),
+                    "rejected": set(),
+                    "media_states": {uid: init_media},
+                }
+
+            created_ev = {
+                "type": "call:created",
+                "call_id": call_id,
+                "conversation_id": conv_id,
+                "conv_type": conv_type,
+                "call_type": call_type,
+                "status": "ringing",
+                "initiator_id": uid,
+                "conv_title": conv_title,
+                "participants": [uid],
+                "peer_cards": peer_cards,
+                "media_states": {str(uid): init_media},
+            }
+            self._send_safe(client, created_ev)
+
+            invite_ev = {
+                "type": "call:invite",
+                "call_id": call_id,
+                "conversation_id": conv_id,
+                "conv_type": conv_type,
+                "call_type": call_type,
+                "initiator_id": uid,
+                "caller": peer_cards.get(str(uid)),
+                "conv_title": conv_title,
+                "peer_cards": peer_cards,
+            }
+            for m_uid in member_ids:
+                if m_uid == uid:
+                    continue
+                if conv_type == "dm" and db._is_blocked_between(uid, m_uid):
+                    continue
+                self.send_to_user_protocol(m_uid, invite_ev, invite_ev)
+            return
+
+        call_id = msg.get("call_id")
+        if not isinstance(call_id, int):
+            self._send_safe(client, {"type": "error", "text": "Invalid call_id."})
+            return
+
+        if mtype == "call:accept":
+            accept_type = "video" if str(msg.get("call_type") or "").strip().lower() == "video" else None
+            with self._lock:
+                call = self._active_calls.get(call_id)
+                if call is None or uid not in call["invited"]:
+                    self._send_safe(client, {"type": "error", "text": "Call not active or unauthorized."})
+                    return
+                if call["status"] == "ringing":
+                    call["status"] = "ongoing"
+                    call["answered_at"] = int(time.time())
+                call["participants"].add(uid)
+                call["rejected"].discard(uid)
+                eff_video = (accept_type == "video") if accept_type else (call["call_type"] == "video")
+                call["media_states"][uid] = {
+                    "audio_muted": False,
+                    "video_enabled": eff_video,
+                    "screen_sharing": False,
+                }
+                participants = sorted(call["participants"])
+                invited_list = sorted(call["invited"])
+                media_copy = {str(k): dict(v) for k, v in call["media_states"].items()}
+                conv_id = call["conversation_id"]
+                conv_type = call["conv_type"]
+                call_type = call["call_type"]
+                answered_at = call["answered_at"]
+
+            db.mark_call_ongoing(call_id)
+            peer_cards = self._build_peer_cards(invited_list)
+            ev = {
+                "type": "call:accepted",
+                "call_id": call_id,
+                "conversation_id": conv_id,
+                "conv_type": conv_type,
+                "call_type": call_type,
+                "user_id": uid,
+                "answered_at": answered_at,
+                "participants": participants,
+                "peer_cards": peer_cards,
+                "media_states": media_copy,
+            }
+            for p_uid in participants:
+                self.send_to_user_protocol(p_uid, ev, ev)
+            return
+
+        if mtype == "call:reject":
+            reason = str(msg.get("reason") or "declined")[:60]
+            finalize_snap: dict[str, Any] | None = None
+            notify_init: tuple[int, dict[str, Any]] | None = None
+            with self._lock:
+                call = self._active_calls.get(call_id)
+                if call is None or uid not in call["invited"]:
+                    self._send_safe(client, {"type": "error", "text": "Call not active or unauthorized."})
+                    return
+                if call["conv_type"] == "dm":
+                    finalize_snap = self._active_calls.pop(call_id)
+                else:
+                    call["rejected"].add(uid)
+                    call["participants"].discard(uid)
+                    call["media_states"].pop(uid, None)
+                    others = call["invited"] - {call["initiator_id"]}
+                    if call["status"] == "ringing" and others and others.issubset(call["rejected"]):
+                        finalize_snap = self._active_calls.pop(call_id)
+                    else:
+                        notify_init = (
+                            call["initiator_id"],
+                            {
+                                "type": "call:rejected",
+                                "call_id": call_id,
+                                "conversation_id": call["conversation_id"],
+                                "user_id": uid,
+                                "reason": reason,
+                            },
+                        )
+            if finalize_snap is not None:
+                self._finalize_call_and_emit(finalize_snap, "declined", ended_by=uid)
+            elif notify_init is not None:
+                init_uid, rej_ev = notify_init
+                self.send_to_user_protocol(init_uid, rej_ev, rej_ev)
+            return
+
+        if mtype == "call:end":
+            finalize_pair: tuple[dict[str, Any], str] | None = None
+            left_ev: dict[str, Any] | None = None
+            remaining: list[int] = []
+            with self._lock:
+                call = self._active_calls.get(call_id)
+                if call is None or uid not in call["invited"]:
+                    return
+                call["participants"].discard(uid)
+                call["media_states"].pop(uid, None)
+                if call["status"] == "ringing" and uid == call["initiator_id"]:
+                    finalize_pair = (self._active_calls.pop(call_id), "missed")
+                elif call["status"] == "ringing" and call["conv_type"] == "dm":
+                    finalize_pair = (self._active_calls.pop(call_id), "declined")
+                elif call["status"] == "ongoing" and len(call["participants"]) < 2:
+                    finalize_pair = (self._active_calls.pop(call_id), "ended")
+                elif call["status"] == "ongoing":
+                    remaining = sorted(call["participants"])
+                    left_ev = {
+                        "type": "call:participant_left",
+                        "call_id": call_id,
+                        "conversation_id": call["conversation_id"],
+                        "user_id": uid,
+                        "participants": remaining,
+                    }
+            if finalize_pair is not None:
+                self._finalize_call_and_emit(finalize_pair[0], finalize_pair[1], ended_by=uid)
+            elif left_ev is not None:
+                for p_uid in remaining:
+                    self.send_to_user_protocol(p_uid, left_ev, left_ev)
+            return
+
+        if mtype in {"call:sdp", "call:ice"}:
+            target_uid = msg.get("target_user_id")
+            if not isinstance(target_uid, int) or target_uid == uid:
+                self._send_safe(client, {"type": "error", "text": "Invalid target_user_id."})
+                return
+            with self._lock:
+                call = self._active_calls.get(call_id)
+                if call is None or uid not in call["participants"] or target_uid not in call["participants"]:
+                    self._send_safe(client, {"type": "error", "text": "Cannot relay signaling to non-participant."})
+                    return
+            if mtype == "call:sdp":
+                sdp = msg.get("sdp")
+                if not isinstance(sdp, dict) or not sdp.get("type"):
+                    self._send_safe(client, {"type": "error", "text": "Invalid SDP payload."})
+                    return
+                relay = {
+                    "type": "call:sdp",
+                    "call_id": call_id,
+                    "from_user_id": uid,
+                    "target_user_id": target_uid,
+                    "sdp": sdp,
+                }
+            else:
+                candidate = msg.get("candidate")
+                if not isinstance(candidate, dict):
+                    self._send_safe(client, {"type": "error", "text": "Invalid ICE candidate."})
+                    return
+                relay = {
+                    "type": "call:ice",
+                    "call_id": call_id,
+                    "from_user_id": uid,
+                    "target_user_id": target_uid,
+                    "candidate": candidate,
+                }
+            self.send_to_user_protocol(target_uid, relay, relay)
+            return
+
+        if mtype == "call:media_state":
+            state = {
+                "audio_muted": bool(msg.get("audio_muted", False)),
+                "video_enabled": bool(msg.get("video_enabled", False)),
+                "screen_sharing": bool(msg.get("screen_sharing", False)),
+            }
+            with self._lock:
+                call = self._active_calls.get(call_id)
+                if call is None or uid not in call["participants"]:
+                    self._send_safe(client, {"type": "error", "text": "Not an active participant in this call."})
+                    return
+                call["media_states"][uid] = state
+                targets = [p for p in call["participants"] if p != uid]
+            ev = {
+                "type": "call:media_state",
+                "call_id": call_id,
+                "user_id": uid,
+                **state,
+            }
+            for p_uid in targets:
+                self.send_to_user_protocol(p_uid, ev, ev)
+            return
 
     def disconnect_all(self, reason: str = "Disconnected by admin") -> int:
         """Disconnect every currently connected chat client."""
