@@ -122,6 +122,21 @@ CLOUDINARY_API_SECRET: str = os.getenv("CLOUDINARY_API_SECRET", "").strip()
 # Shared secret for verifying incoming external webhooks (HMAC-SHA256 + timestamp replay protection)
 WEBHOOK_SECRET: str = os.getenv("WEBHOOK_SECRET", "").strip()
 
+# Observability & Sentry error tracking (disabled locally when SENTRY_DSN is empty)
+ENVIRONMENT: str = os.getenv("ENVIRONMENT", "development").strip() or "development"
+SENTRY_DSN: str = os.getenv("SENTRY_DSN", "").strip()
+try:
+    SENTRY_TRACES_SAMPLE_RATE: float = max(0.0, min(1.0, float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.1") or "0.1")))
+except ValueError:
+    SENTRY_TRACES_SAMPLE_RATE = 0.1
+
+# Feature flag defaults (overridable at runtime via admin API / DB settings table)
+FEATURE_CALLS: bool = _get_bool("FEATURE_CALLS", True)
+FEATURE_AI: bool = _get_bool("FEATURE_AI", False)
+FEATURE_GIFS: bool = _get_bool("FEATURE_GIFS", True)
+FEATURE_STORIES: bool = _get_bool("FEATURE_STORIES", True)
+FEATURE_E2EE_BACKUP: bool = _get_bool("FEATURE_E2EE_BACKUP", True)
+
 # Comma-separated frontend origins for CORS & WebSocket checks (empty = same origin only)
 FRONTEND_ORIGINS: list[str] = [
     o.strip().rstrip("/")

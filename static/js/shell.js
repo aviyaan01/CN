@@ -1,6 +1,8 @@
 import { createAttachmentsController, crc32Bytes } from "/static/js/attachments.js";
 import { createE2eeController } from "/static/js/e2ee.js";
+import { initFrontendErrorReporter } from "/static/js/error_reporter.js";
 import { createGroupsOrgController } from "/static/js/groups_org.js";
+initFrontendErrorReporter();
 import { localdb } from "/static/js/localdb.js";
 import { apiUrl, bindClearErrorsOnInput, clearFieldError, clearFormErrors, initTheme, setFieldError, showToast, toast, toggleTheme, wsUrl } from "/static/js/ui.js";
 
@@ -3202,6 +3204,20 @@ async function enterAppShell(loginPassword = null) {
   });
   refreshConversations();
   refreshContacts();
+  fetch(apiUrl("/api/flags")).then((r) => (r.ok ? r.json() : null)).then((d) => {
+    const fl = d && d.flags;
+    if (!fl) return;
+    window.NETCHAT_FLAGS = fl;
+    const hideIfOff = (sel, enabled) => {
+      document.querySelectorAll(sel).forEach((el) => { el.hidden = !enabled; });
+    };
+    hideIfOff('.rail-btn[data-rail="calls"], #conv-audio-call-btn, #conv-video-call-btn', fl.calls !== false);
+    hideIfOff('.rail-btn[data-rail="stories"], #stories-notes-tray', fl.stories !== false);
+    if (fl.e2ee_backup === false) {
+      const card = document.getElementById("sec-backup-create-form")?.closest(".settings-card");
+      if (card) card.hidden = true;
+    }
+  }).catch(() => {});
   groupsOrg?.refreshRelationships().then(() => {
     if (activeRail === "people") renderPeopleView();
   });

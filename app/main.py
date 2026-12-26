@@ -22,6 +22,7 @@ import threading
 import time
 from typing import Any
 from urllib.parse import urlparse
+import uuid
 
 try:  # Optional Brotli compression when package is installed
     import brotli as _brotli
@@ -35,7 +36,8 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import backlog_lab, config as _config, db, linkpreview, netstats, nettools
+from app import backlog_lab, config as _config, db, flags, linkpreview, netstats, nettools, observability
+from app.flags import require_flag
 from app.security_rls import require_conv_member, require_file_access, require_message_access
 from app.security_webhooks import require_verified_webhook
 from app.config import (
@@ -484,7 +486,8 @@ def require_role(*allowed_roles: str):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialize DB pool/schema, RSA keys, heartbeat, and optional TCP server on boot."""
+    """Initialize Sentry (if DSN set), DB pool/schema, RSA keys, heartbeat, and TCP server."""
+    observability.init_sentry()
     init_db()
     load_or_create_server_key()
     cleanup_stale_parts(3600)
@@ -671,6 +674,36 @@ app.add_middleware(
 app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
 
 
+@app.middleware("http")
+async def attach_request_id(request: Request, call_next):
+    """Attach a correlation X-Request-ID header for structured error logs and Sentry."""
+    incoming = (request.headers.get("x-request-id") or "").strip()
+    req_id = incoming[:64] if (incoming and incoming.replace("-", "").replace("_", "").isalnum()) else uuid.uuid4().hex[:16]
+    request.state.request_id = req_id
+    response = await call_next(request)
+    response.headers.setdefault("X-Request-ID", req_id)
+    return response
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Capture unexpected errors with structured JSON log + Sentry without leaking stack traces."""
+    req_id = str(getattr(request.state, "request_id", "") or uuid.uuid4().hex[:16])
+    observability.emit_json_error(
+        request_id=req_id,
+        method=request.method,
+        path=request.url.path,
+        exc=exc,
+        status_code=500,
+    )
+    observability.capture_exception(exc, request_id=req_id)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error", "request_id": req_id},
+        headers={"X-Request-ID": req_id},
+    )
+
+
 def _is_ws_origin_allowed(websocket: WebSocket) -> bool:
     """Enforce FRONTEND_ORIGINS or same-host Origin on WebSocket handshakes."""
     if not FRONTEND_ORIGINS:
@@ -689,9 +722,71 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
-    """Lightweight liveness check for Render and external keep-alive pings."""
+def health(deep: int = Query(default=0)):
+    """Fast DB-free liveness check; pass ?deep=1 for a SELECT 1 readiness check."""
+    if deep:
+        if db.check_db():
+            return {"status": "ok", "db": "ok"}
+        return JSONResponse(status_code=503, content={"status": "degraded", "db": "unreachable"})
     return {"status": "ok"}
+
+
+@app.get("/ready")
+def ready():
+    """Deep readiness probe for Render: verifies live DB connectivity via SELECT 1."""
+    if db.check_db():
+        return {"status": "ok", "db": "ok"}
+    return JSONResponse(status_code=503, content={"status": "degraded", "db": "unreachable"})
+
+
+class FlagToggleRequest(BaseModel):
+    enabled: bool
+
+
+class ClientErrorReport(BaseModel):
+    name: str = "Error"
+    message: str = ""
+    source: str = ""
+    line: int = 0
+
+
+_client_err_hits: dict[str, list[float]] = {}
+_client_err_lock = threading.Lock()
+
+
+@app.get("/api/flags")
+def api_get_flags() -> dict[str, dict[str, bool]]:
+    """Return effective runtime feature flags for UI gating."""
+    return {"flags": flags.get_all_flags()}
+
+
+@app.patch("/api/admin/flags/{flag_name}")
+def api_admin_toggle_flag(
+    flag_name: str,
+    body: FlagToggleRequest,
+    _admin: dict[str, Any] = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    """Toggle a feature flag override at runtime without redeploying."""
+    try:
+        return flags.set_flag_override(flag_name, body.enabled, updated_by=str(_admin.get("role") or "admin"))
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/client-errors")
+def api_ingest_client_error(body: ClientErrorReport, request: Request) -> dict[str, bool]:
+    """Rate-limited endpoint for sanitized frontend error reports."""
+    ip = _client_ip(request)
+    now = time.monotonic()
+    with _client_err_lock:
+        hits = [t for t in _client_err_hits.get(ip, []) if now - t < 60.0]
+        if len(hits) >= 20:
+            raise HTTPException(status_code=429, detail="Too many error reports")
+        hits.append(now)
+        _client_err_hits[ip] = hits
+    req_id = str(getattr(request.state, "request_id", "") or "")
+    observability.emit_client_error(body.model_dump(), request_id=req_id)
+    return {"ok": True}
 
 
 @app.get("/")
@@ -2049,7 +2144,7 @@ def v1_albums_remove_item(
     return {"ok": True, "removed": removed}
 
 
-@app.get("/v1/gifs/search")
+@app.get("/v1/gifs/search", dependencies=[Depends(require_flag("gifs"))])
 def v1_gifs_search(
     q: str = Query(default="", max_length=80),
     limit: int = Query(default=16, ge=1, le=30),
@@ -2225,7 +2320,7 @@ def v1_polls_vote(
 # --- Step 6: WebRTC ICE Config & Call History Endpoints ---
 
 
-@app.get("/v1/rtc/config")
+@app.get("/v1/rtc/config", dependencies=[Depends(require_flag("calls"))])
 def v1_rtc_config(
     _ctx: dict[str, Any] = Depends(require_user),
 ) -> dict[str, Any]:
@@ -2233,7 +2328,7 @@ def v1_rtc_config(
     return {"iceServers": _config.get_ice_servers()}
 
 
-@app.get("/v1/calls")
+@app.get("/v1/calls", dependencies=[Depends(require_flag("calls"))])
 def v1_calls_list(
     limit: int = Query(default=40, ge=1, le=100),
     ctx: dict[str, Any] = Depends(require_user),
@@ -2259,7 +2354,7 @@ def _fmt_disp_label(sec: int | None) -> str:
     return f"{sec}s"
 
 
-@app.post("/v1/stories")
+@app.post("/v1/stories", dependencies=[Depends(require_flag("stories"))])
 def v1_stories_create(
     body: StoryCreateRequest,
     ctx: dict[str, Any] = Depends(require_user),
@@ -2282,14 +2377,14 @@ def v1_stories_create(
     return story
 
 
-@app.get("/v1/stories")
+@app.get("/v1/stories", dependencies=[Depends(require_flag("stories"))])
 def v1_stories_list(
     ctx: dict[str, Any] = Depends(require_user),
 ) -> list[dict[str, Any]]:
     return db.list_active_stories(ctx["user"]["id"])
 
 
-@app.post("/v1/stories/{story_id}/view")
+@app.post("/v1/stories/{story_id}/view", dependencies=[Depends(require_flag("stories"))])
 def v1_stories_view(
     story_id: int,
     ctx: dict[str, Any] = Depends(require_user),
@@ -2300,7 +2395,7 @@ def v1_stories_view(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-@app.get("/v1/stories/{story_id}/viewers")
+@app.get("/v1/stories/{story_id}/viewers", dependencies=[Depends(require_flag("stories"))])
 def v1_stories_viewers(
     story_id: int,
     ctx: dict[str, Any] = Depends(require_user),
@@ -2313,7 +2408,7 @@ def v1_stories_viewers(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-@app.post("/v1/stories/{story_id}/reply")
+@app.post("/v1/stories/{story_id}/reply", dependencies=[Depends(require_flag("stories"))])
 def v1_stories_reply(
     story_id: int,
     body: StoryReplyRequest,
@@ -2359,7 +2454,7 @@ def v1_stories_reply(
     return {"ok": True, "conversation_id": conv_id, "message": v1_p}
 
 
-@app.delete("/v1/stories/{story_id}")
+@app.delete("/v1/stories/{story_id}", dependencies=[Depends(require_flag("stories"))])
 def v1_stories_delete(
     story_id: int,
     ctx: dict[str, Any] = Depends(require_user),
@@ -2509,7 +2604,7 @@ _app_lock_locks: dict[int, float] = {}
 _app_lock_guard = threading.Lock()
 
 
-@app.put("/v1/e2ee/backup")
+@app.put("/v1/e2ee/backup", dependencies=[Depends(require_flag("e2ee_backup"))])
 def v1_e2ee_backup_put(
     body: E2eeBackupPutRequest,
     ctx: dict[str, Any] = Depends(require_user),
@@ -2530,7 +2625,7 @@ def v1_e2ee_backup_put(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.get("/v1/e2ee/backup")
+@app.get("/v1/e2ee/backup", dependencies=[Depends(require_flag("e2ee_backup"))])
 def v1_e2ee_backup_get(
     ctx: dict[str, Any] = Depends(require_user),
 ) -> dict[str, Any]:
@@ -2540,7 +2635,7 @@ def v1_e2ee_backup_get(
     return bk
 
 
-@app.delete("/v1/e2ee/backup")
+@app.delete("/v1/e2ee/backup", dependencies=[Depends(require_flag("e2ee_backup"))])
 def v1_e2ee_backup_delete(
     ctx: dict[str, Any] = Depends(require_user),
 ) -> dict[str, bool]:
