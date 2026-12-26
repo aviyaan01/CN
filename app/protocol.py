@@ -52,6 +52,7 @@ KNOWN_TYPES: frozenset[str] = frozenset(
         "conversation:updated",
         "conversation:member_updated",
         "relationship:updated",
+        "poll:updated",
         "member_added",
         "member_removed",
         "key_changed",

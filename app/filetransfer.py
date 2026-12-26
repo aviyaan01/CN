@@ -307,6 +307,34 @@ def cleanup_stale_parts(max_age_seconds: int = 3600) -> int:
     return removed
 
 
+def _sanitize_waveform(raw_wf: Any) -> str | None:
+    """Validate normalized amplitude bars (~1..64 floats in [0.0, 1.0]) and return compact JSON."""
+    if raw_wf is None:
+        return None
+    import json as _json
+    data = raw_wf
+    if isinstance(raw_wf, str):
+        if len(raw_wf) > 4096:
+            return None
+        try:
+            data = _json.loads(raw_wf)
+        except Exception:
+            return None
+    if not isinstance(data, list) or not data:
+        return None
+    bars: list[float] = []
+    for item in data[:64]:
+        if not isinstance(item, (int, float)) or isinstance(item, bool):
+            continue
+        v = float(item)
+        if not (0.0 <= v <= 10.0):
+            continue
+        bars.append(round(max(0.05, min(1.0, v)), 3))
+    if not bars:
+        return None
+    return _json.dumps(bars, separators=(",", ":"))
+
+
 class FileTransferManager:
     """Manages active chunked uploads and completed file lookups."""
 
@@ -335,6 +363,13 @@ class FileTransferManager:
         caption: Any = "",
         client_msg_id: Any = None,
         reply_to: Any = None,
+        is_hd: Any = False,
+        duration_ms: Any = None,
+        waveform_json: Any = None,
+        album_name: Any = None,
+        batch_id: Any = None,
+        batch_index: Any = None,
+        batch_total: Any = None,
     ) -> None:
         """Validate permissions and metadata, then open a temporary .part file in uploads/."""
         settings = db.get_runtime_settings()
@@ -410,6 +445,20 @@ class FileTransferManager:
             clean_kind = "file"
 
         clean_duration = float(duration) if isinstance(duration, (int, float)) and duration >= 0 else None
+        clean_dur_ms = (
+            int(duration_ms)
+            if isinstance(duration_ms, (int, float)) and not isinstance(duration_ms, bool) and 0 <= duration_ms <= 3_600_000
+            else (int(round(clean_duration * 1000)) if clean_duration is not None else None)
+        )
+        if clean_duration is None and clean_dur_ms is not None:
+            clean_duration = round(clean_dur_ms / 1000.0, 2)
+        clean_wf = _sanitize_waveform(waveform_json)
+        clean_hd = bool(is_hd)
+        clean_album = str(album_name or "").strip()[:60] or None
+        raw_bid = str(batch_id or "").strip()
+        clean_batch_id = re.sub(r"[^A-Za-z0-9_-]", "", raw_bid)[:64] or None
+        clean_batch_idx = int(batch_index) if isinstance(batch_index, int) and 0 <= batch_index < 20 else None
+        clean_batch_tot = int(batch_total) if isinstance(batch_total, int) and 1 <= batch_total <= 20 else None
         clean_width = int(width) if isinstance(width, int) and 0 < width <= 16384 else None
         clean_height = int(height) if isinstance(height, int) and 0 < height <= 16384 else None
         clean_thumb = _sanitize_thumb(thumb)
@@ -451,6 +500,13 @@ class FileTransferManager:
                 "conversation_id": conv_id,
                 "requested_kind": clean_kind,
                 "duration": clean_duration,
+                "duration_ms": clean_dur_ms,
+                "waveform_json": clean_wf,
+                "is_hd": clean_hd,
+                "album_name": clean_album,
+                "batch_id": clean_batch_id,
+                "batch_index": clean_batch_idx,
+                "batch_total": clean_batch_tot,
                 "width": clean_width,
                 "height": clean_height,
                 "thumb": clean_thumb,
@@ -617,6 +673,13 @@ class FileTransferManager:
             "kind": final_kind,
             "sha256": computed_sha,
             "duration": state["duration"],
+            "duration_ms": state["duration_ms"],
+            "waveform_json": state["waveform_json"],
+            "is_hd": state["is_hd"],
+            "album_name": state["album_name"],
+            "batch_id": state["batch_id"],
+            "batch_index": state["batch_index"],
+            "batch_total": state["batch_total"],
             "width": state["width"],
             "height": state["height"],
             "thumb": state["thumb"] if final_kind == "image" else None,
@@ -646,6 +709,10 @@ class FileTransferManager:
                 width=state["width"],
                 height=state["height"],
                 thumb=meta["thumb"],
+                is_hd=state["is_hd"],
+                duration_ms=state["duration_ms"],
+                waveform_json=state["waveform_json"],
+                album_name=state["album_name"],
             )
         except Exception:
             pass

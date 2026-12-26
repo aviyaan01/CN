@@ -26,7 +26,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import backlog_lab, config as _config, db, netstats, nettools
+from app import backlog_lab, config as _config, db, linkpreview, netstats, nettools
 from app.config import (
     ADMIN_BOOTSTRAP,
     ADMIN_PASSWORD,
@@ -227,6 +227,25 @@ class MessageForwardRequest(BaseModel):
     client_msg_ids: dict[int, str] | None = None
     envelopes: dict[int, dict[str, Any]] | None = None
     plaintext: str | None = None
+
+
+class LinkPreviewRequest(BaseModel):
+    url: str
+
+
+class AlbumCreateRequest(BaseModel):
+    album_name: str
+    attachment_ids: list[str] = []
+
+
+class PollCreateRequest(BaseModel):
+    question: str
+    options: list[str]
+    allow_multiple: bool = False
+
+
+class PollVoteRequest(BaseModel):
+    option_ids: list[int]
 
 
 class GroupMembersRequest(BaseModel):
@@ -1603,6 +1622,298 @@ def v1_message_forward(
     return {"ok": True, "items": delivered_items}
 
 
+# --- Step 5: Link Previews (SSRF-safe), Shared Albums, Polls, GIF Search ---
+
+
+_FALLBACK_GIFS: list[dict[str, Any]] = [
+    {"id": "fb-party", "title": "Party Celebration", "tags": ["party", "yay", "celebrate", "congrats", "happy"], "bg": "linear-gradient(135deg,#f59e0b,#ec4899)", "emoji": "🎉", "label": "WOOHOO!"},
+    {"id": "fb-heart", "title": "Sending Love", "tags": ["love", "heart", "hug", "cute", "miss"], "bg": "linear-gradient(135deg,#f43f5e,#fb7185)", "emoji": "💖", "label": "LOVE IT"},
+    {"id": "fb-lol", "title": "Laughing Out Loud", "tags": ["lol", "laugh", "funny", "haha", "rofl"], "bg": "linear-gradient(135deg,#eab308,#f97316)", "emoji": "🤣", "label": "LOL!"},
+    {"id": "fb-mindblown", "title": "Mind Blown", "tags": ["wow", "mind", "shock", "omg", "epic"], "bg": "linear-gradient(135deg,#6366f1,#a855f7)", "emoji": "🤯", "label": "WHOA"},
+    {"id": "fb-thumbs", "title": "Awesome Thumbs Up", "tags": ["ok", "yes", "nice", "good", "thumbs", "agree"], "bg": "linear-gradient(135deg,#0084ff,#22d3ee)", "emoji": "👍", "label": "NICE!"},
+    {"id": "fb-coffee", "title": "Coding Coffee", "tags": ["code", "dev", "coffee", "work", "morning"], "bg": "linear-gradient(135deg,#0f172a,#334155)", "emoji": "☕", "label": "SHIP IT"},
+    {"id": "fb-clap", "title": "Bravo Applause", "tags": ["clap", "bravo", "win", "gg", "team"], "bg": "linear-gradient(135deg,#10b981,#14b8a6)", "emoji": "👏", "label": "BRAVO!"},
+    {"id": "fb-fire", "title": "On Fire", "tags": ["fire", "lit", "hot", "amazing", "cool"], "bg": "linear-gradient(135deg,#ef4444,#f97316)", "emoji": "🔥", "label": "LIT!"},
+]
+
+
+def _make_svg_gif_data_url(emoji: str, label: str, colors: tuple[str, str]) -> str:
+    """Build a crisp animated SVG data URI for curated fallback GIF cards (no external network needed)."""
+    import urllib.parse as _up
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 160">'
+        f'<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
+        f'<stop offset="0%" stop-color="{colors[0]}"/><stop offset="100%" stop-color="{colors[1]}"/>'
+        f'</linearGradient></defs>'
+        f'<rect width="240" height="160" rx="16" fill="url(#g)"/>'
+        f'<text x="120" y="86" font-size="60" text-anchor="middle">'
+        f'{emoji}'
+        f'<animateTransform attributeName="transform" type="scale" additive="sum" '
+        f'values="1;1.12;1" dur="1.4s" repeatCount="indefinite" />'
+        f'</text>'
+        f'<text x="120" y="132" font-family="system-ui,sans-serif" font-weight="800" '
+        f'font-size="20" fill="#ffffff" text-anchor="middle" letter-spacing="2">{label}</text>'
+        f'</svg>'
+    )
+    return "data:image/svg+xml;charset=utf-8," + _up.quote(svg)
+
+
+_FALLBACK_COLORS: dict[str, tuple[str, str]] = {
+    "fb-party": ("#f59e0b", "#ec4899"),
+    "fb-heart": ("#f43f5e", "#fb7185"),
+    "fb-lol": ("#eab308", "#f97316"),
+    "fb-mindblown": ("#6366f1", "#a855f7"),
+    "fb-thumbs": ("#0084ff", "#22d3ee"),
+    "fb-coffee": ("#0f172a", "#334155"),
+    "fb-clap": ("#10b981", "#14b8a6"),
+    "fb-fire": ("#ef4444", "#f97316"),
+}
+
+
+@app.post("/v1/links/preview")
+def v1_links_preview(
+    body: LinkPreviewRequest,
+    _ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Fetch sanitized OpenGraph metadata for an http/https URL (strict SSRF protection)."""
+    raw_url = (body.url or "").strip()
+    try:
+        linkpreview.validate_public_url(raw_url)
+    except linkpreview.UnsafeUrlError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    cached = db.get_cached_link_preview(raw_url)
+    if cached is not None:
+        return cached
+
+    try:
+        preview = linkpreview.fetch_link_preview(raw_url)
+    except linkpreview.UnsafeUrlError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not fetch link preview: {exc}") from exc
+
+    try:
+        db.save_link_preview(raw_url, preview)
+    except Exception:
+        pass
+    return preview
+
+
+@app.get("/v1/conversations/{conv_id}/albums")
+def v1_albums_list(
+    conv_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> list[dict[str, Any]]:
+    """List shared media albums for a conversation."""
+    try:
+        return db.list_conversation_albums(conv_id, ctx["user"]["id"])
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/v1/conversations/{conv_id}/albums")
+def v1_albums_create_or_add(
+    conv_id: int,
+    body: AlbumCreateRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Create a shared album or assign media attachment IDs into it."""
+    try:
+        return db.create_or_add_album_items(conv_id, ctx["user"]["id"], body.album_name, body.attachment_ids)
+    except ValueError as exc:
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "not found" in msg.lower() else 400, detail=msg) from exc
+
+
+@app.delete("/v1/conversations/{conv_id}/albums/{album_name}/items/{attachment_id}")
+def v1_albums_remove_item(
+    conv_id: int,
+    album_name: str,
+    attachment_id: str,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, bool]:
+    """Remove an attachment from a shared album."""
+    try:
+        removed = db.remove_album_item(conv_id, ctx["user"]["id"], album_name, attachment_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "removed": removed}
+
+
+@app.get("/v1/gifs/search")
+def v1_gifs_search(
+    q: str = Query(default="", max_length=80),
+    limit: int = Query(default=16, ge=1, le=30),
+    _ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Search GIFs via GIPHY or Tenor when configured, or return curated fallback pack."""
+    import httpx as _httpx
+
+    query = q.strip()
+    giphy_key = (_config.GIPHY_API_KEY or "").strip()
+    tenor_key = (_config.TENOR_API_KEY or "").strip()
+
+    if giphy_key:
+        try:
+            endpoint = "https://api.giphy.com/v1/gifs/search" if query else "https://api.giphy.com/v1/gifs/trending"
+            params: dict[str, Any] = {"api_key": giphy_key, "limit": limit, "rating": "pg-13"}
+            if query:
+                params["q"] = query
+            r = _httpx.get(endpoint, params=params, timeout=5.0)
+            if r.status_code == 200:
+                items = []
+                for g in (r.json().get("data") or []):
+                    imgs = g.get("images") or {}
+                    full_u = ((imgs.get("fixed_height") or imgs.get("original") or {}).get("url") or "").strip()
+                    prev_u = ((imgs.get("fixed_height_small") or imgs.get("fixed_height") or {}).get("url") or full_u).strip()
+                    if full_u.startswith("https://"):
+                        items.append({
+                            "id": str(g.get("id") or ""),
+                            "title": str(g.get("title") or "GIF")[:100],
+                            "url": full_u,
+                            "preview_url": prev_u if prev_u.startswith("https://") else full_u,
+                            "provider": "giphy",
+                        })
+                return {"items": items, "source": "giphy", "note": ""}
+        except Exception:
+            pass
+
+    if tenor_key:
+        try:
+            endpoint = "https://tenor.googleapis.com/v2/search" if query else "https://tenor.googleapis.com/v2/featured"
+            params = {"key": tenor_key, "limit": limit, "media_filter": "gif,tinygif"}
+            if query:
+                params["q"] = query
+            r = _httpx.get(endpoint, params=params, timeout=5.0)
+            if r.status_code == 200:
+                items = []
+                for g in (r.json().get("results") or []):
+                    mf = g.get("media_formats") or {}
+                    full_u = ((mf.get("gif") or {}).get("url") or "").strip()
+                    prev_u = ((mf.get("tinygif") or mf.get("gif") or {}).get("url") or full_u).strip()
+                    if full_u.startswith("https://"):
+                        items.append({
+                            "id": str(g.get("id") or ""),
+                            "title": str(g.get("content_description") or "GIF")[:100],
+                            "url": full_u,
+                            "preview_url": prev_u if prev_u.startswith("https://") else full_u,
+                            "provider": "tenor",
+                        })
+                return {"items": items, "source": "tenor", "note": ""}
+        except Exception:
+            pass
+
+    ql = query.lower()
+    matched = [
+        it for it in _FALLBACK_GIFS
+        if not ql or ql in it["title"].lower() or ql in it["label"].lower() or any(ql in t for t in it["tags"])
+    ]
+    out_items = [
+        {
+            "id": it["id"],
+            "title": it["title"],
+            "url": f"/api/gifs/builtin/{it['id']}.svg",
+            "preview_url": f"/api/gifs/builtin/{it['id']}.svg",
+            "data_url": _make_svg_gif_data_url(it["emoji"], it["label"], _FALLBACK_COLORS[it["id"]]),
+            "emoji": it["emoji"],
+            "label": it["label"],
+            "bg": it["bg"],
+            "provider": "builtin",
+        }
+        for it in matched[:limit]
+    ]
+    return {
+        "items": out_items,
+        "source": "fallback",
+        "note": "Showing built-in animated GIF pack (configure GIPHY_API_KEY or TENOR_API_KEY for live web search).",
+    }
+
+
+@app.post("/v1/conversations/{conv_id}/polls")
+def v1_polls_create(
+    conv_id: int,
+    body: PollCreateRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Create a poll message inside a conversation and broadcast over WS."""
+    uid = ctx["user"]["id"]
+    try:
+        poll_state, saved_msg = db.create_poll(
+            conv_id,
+            uid,
+            body.question,
+            body.options,
+            allow_multiple=body.allow_multiple,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "not found" in msg.lower() else 400, detail=msg) from exc
+
+    v1_p = hub._format_msg_new(saved_msg)
+    v1_p["poll"] = poll_state
+    v2_p = hub._as_v2_msg_new(v1_p)
+    for m_uid in db.get_conversation_member_ids(conv_id):
+        delivered = hub.send_to_user_protocol(m_uid, v1_p, v2_p)
+        if m_uid != uid and delivered:
+            db.mark_message_delivered(int(saved_msg["id"]), m_uid)
+    return {"ok": True, "poll": poll_state, "message": v1_p}
+
+
+@app.get("/api/gifs/builtin/{gif_id}.svg")
+def serve_builtin_gif_svg(gif_id: str) -> Response:
+    """Serve curated animated SVG GIF fallback assets cleanly."""
+    clean_id = gif_id.removesuffix(".svg")
+    match = next((it for it in _FALLBACK_GIFS if it["id"] == clean_id), None)
+    if match is None:
+        raise HTTPException(status_code=404, detail="GIF not found")
+    c0, c1 = _FALLBACK_COLORS[clean_id]
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 160">'
+        f'<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
+        f'<stop offset="0%" stop-color="{c0}"/><stop offset="100%" stop-color="{c1}"/>'
+        f'</linearGradient></defs>'
+        f'<rect width="240" height="160" rx="16" fill="url(#g)"/>'
+        f'<text x="120" y="86" font-size="60" text-anchor="middle">{match["emoji"]}'
+        f'<animateTransform attributeName="transform" type="scale" additive="sum" '
+        f'values="1;1.12;1" dur="1.4s" repeatCount="indefinite" /></text>'
+        f'<text x="120" y="132" font-family="system-ui,sans-serif" font-weight="800" '
+        f'font-size="20" fill="#ffffff" text-anchor="middle" letter-spacing="2">{match["label"]}</text>'
+        f'</svg>'
+    )
+    return Response(content=svg, media_type="image/svg+xml", headers={"X-Content-Type-Options": "nosniff"})
+
+
+@app.post("/v1/polls/{poll_id}/vote")
+def v1_polls_vote(
+    poll_id: int,
+    body: PollVoteRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """Vote or update vote on a poll and broadcast poll:updated over WS."""
+    uid = ctx["user"]["id"]
+    try:
+        updated = db.vote_poll(poll_id, uid, body.option_ids)
+    except ValueError as exc:
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "not found" in msg.lower() else 400, detail=msg) from exc
+
+    conv_id = updated["conversation_id"]
+    for m_uid in db.get_conversation_member_ids(conv_id):
+        my_opts = [
+            int(opt["id"])
+            for opt in updated["options"]
+            if any(int(v["user_id"]) == m_uid for v in opt.get("voters", []))
+        ]
+        ev = {
+            "type": "poll:updated",
+            "conversation_id": conv_id,
+            "poll": {**updated, "my_option_ids": my_opts},
+        }
+        hub.send_to_user_protocol(m_uid, ev, ev)
+    return {"ok": True, "poll": updated}
+
+
 class KeyUploadRequest(BaseModel):
     public_key: str
     device_id: str = "primary"
@@ -2105,7 +2416,8 @@ def get_public_limits() -> dict[str, Any]:
     """Return runtime upload and message limits for client-side pre-validation."""
     settings = db.get_runtime_settings()
     return {
-        "max_file_size_mb": int(settings.get("max_file_size_mb", 10)),
+        "max_file_size_mb": int(settings.get("max_file_size_mb", _config.MAX_FILE_SIZE_MB)),
+        "max_upload_mb": int(_config.MAX_UPLOAD_MB),
         "max_message_length": int(settings.get("max_message_length", 500)),
         "chunk_size": 8192,
     }

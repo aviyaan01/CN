@@ -2,6 +2,7 @@ import { createAttachmentsController, crc32Bytes } from "/static/js/attachments.
 import { createE2eeController } from "/static/js/e2ee.js";
 import { createGroupsOrgController } from "/static/js/groups_org.js";
 import { localdb } from "/static/js/localdb.js";
+import { createRichMediaController } from "/static/js/rich_media.js";
 import { apiUrl, initTheme, toast, toggleTheme, wsUrl } from "/static/js/ui.js";
 
 const SESSION_KEY = "netchat_user_token";
@@ -101,6 +102,7 @@ let scanRaf = null;
 let attachments = null;
 let e2ee = null;
 let groupsOrg = null;
+let richMedia = null;
 let pendingBackupUnlock = null;
 let verifyScanCallback = null;
 let pendingInviteCode = sessionStorage.getItem("netchat_pending_invite") || "";
@@ -1070,6 +1072,34 @@ function renderMessages(convId, preserveScroll = false) {
 
   for (let idx = 0; idx < list.length; idx++) {
     const m = list[idx];
+    let photoGridGroup = null;
+    if (
+      !m.deleted &&
+      m.kind === "file" &&
+      m.attachment &&
+      m.attachment.batch_id &&
+      (m.attachment.kind === "image" || m.attachment.kind === "video")
+    ) {
+      const bid = m.attachment.batch_id;
+      const grp = [m];
+      while (idx + 1 < list.length) {
+        const nxt = list[idx + 1];
+        if (
+          !nxt.deleted &&
+          nxt.kind === "file" &&
+          nxt.sender_id === m.sender_id &&
+          nxt.attachment &&
+          nxt.attachment.batch_id === bid &&
+          (nxt.attachment.kind === "image" || nxt.attachment.kind === "video")
+        ) {
+          grp.push(nxt);
+          idx += 1;
+        } else {
+          break;
+        }
+      }
+      if (grp.length > 1) photoGridGroup = grp;
+    }
     const day = fmtDayLabel(m.ts);
     if (day !== lastDay) {
       lastDay = day;
@@ -1134,7 +1164,7 @@ function renderMessages(convId, preserveScroll = false) {
     }
 
     const row = document.createElement("div");
-    row.className = `msg-bubble-row ${own ? "own" : ""} grp-${grpPos}`;
+    row.className = `msg-bubble-row ${own ? "own" : ""} grp-${grpPos}${m.kind === "sticker" && !m.deleted ? " kind-sticker" : ""}`;
     if (m.id) row.dataset.msgId = String(m.id);
 
     if (m.blocked_sender && !m._revealed) {
@@ -1262,13 +1292,26 @@ function renderMessages(convId, preserveScroll = false) {
         row.appendChild(qBox);
       }
 
-      if (m.kind === "file" || m._upload) {
+      if (photoGridGroup && richMedia) {
+        richMedia.renderPhotoGridBubble(row, photoGridGroup, convId, attachments);
+      } else if (m.kind === "file" || m._upload) {
         attachments?.renderAttachmentBubble(row, m, convId);
+      } else if (m.kind === "sticker" && richMedia) {
+        richMedia.renderStickerBubble(row, m);
+      } else if (m.kind === "gif" && richMedia) {
+        richMedia.renderGifBubble(row, m);
+      } else if (m.kind === "poll" && richMedia) {
+        richMedia.renderPollCard(row, m);
+      } else if (m.kind === "location" && richMedia) {
+        richMedia.renderLocationCard(row, m);
       } else {
         const body = document.createElement("div");
         if (groupsOrg) groupsOrg.renderTextWithMentions(body, m.text, m.mentions, currentUser);
         else body.textContent = m.text;
         row.appendChild(body);
+        if (!m.e2ee && richMedia && m.text) {
+          richMedia.maybeAttachLinkPreview(row, m.text);
+        }
       }
     }
 
@@ -2532,6 +2575,10 @@ function connectChatWs() {
       const target = list.find((m) => m.id === msg.message_id);
       if (target) target.pinned_at = msg.pinned ? (msg.pinned_at || Math.floor(Date.now() / 1000)) : null;
       if (activeConvId === msg.conversation_id) renderPinnedBar();
+      return;
+    }
+    if (msg.type === "poll:updated" && msg.poll) {
+      updatePollInState(msg.poll);
       return;
     }
     if (msg.type === "contact_updated" || msg.type === "block_updated" || msg.type === "relationship:updated") {
@@ -3919,8 +3966,13 @@ function initShellHandlers() {
     document.getElementById("msg-info-modal").hidden = true;
   };
 
-  // Emoji picker
+  // Tabbed Expressive Picker: Emoji | Stickers | GIFs
   const emojiPopup = document.getElementById("conv-emoji-popup");
+  const tabBar = document.createElement("div");
+  tabBar.className = "expressive-tabs";
+  const bodySlot = document.createElement("div");
+  const emojiGrid = document.createElement("div");
+  emojiGrid.style.cssText = "display:flex;flex-wrap:wrap;gap:4px;";
   for (const em of EMOJIS) {
     const b = document.createElement("button");
     b.type = "button";
@@ -3932,9 +3984,52 @@ function initShellHandlers() {
       syncComposerActionButtons();
       convInput.focus();
     };
-    emojiPopup.appendChild(b);
+    emojiGrid.appendChild(b);
   }
-  document.getElementById("conv-emoji-btn").onclick = () => { emojiPopup.hidden = !emojiPopup.hidden; };
+  const setExpTab = (tab) => {
+    tabBar.querySelectorAll("button").forEach((btn) => btn.classList.toggle("active", btn.dataset.etab === tab));
+    bodySlot.replaceChildren();
+    if (tab === "emoji") {
+      bodySlot.appendChild(emojiGrid);
+    } else if (tab === "stickers" && richMedia) {
+      const wrap = document.createElement("div");
+      wrap.style.cssText = "max-height:240px;overflow-y:auto;width:280px;";
+      richMedia.renderStickerPicker(wrap, (st) => {
+        sendRichMessage("sticker", `Sticker: ${st.label}`, { sticker_id: st.id, pack: st.pack, label: st.label });
+        emojiPopup.hidden = true;
+      });
+      bodySlot.appendChild(wrap);
+    } else if (tab === "gifs" && richMedia) {
+      const wrap = document.createElement("div");
+      wrap.style.cssText = "width:280px;";
+      richMedia.renderGifPicker(wrap, (gif) => {
+        sendRichMessage("gif", `GIF: ${gif.title}`, {
+          gif_id: gif.id,
+          url: gif.url,
+          preview_url: gif.preview_url || gif.url,
+          title: gif.title,
+          provider: gif.provider || "builtin",
+        });
+        emojiPopup.hidden = true;
+      });
+      bodySlot.appendChild(wrap);
+    }
+  };
+  for (const [k, lbl] of [["emoji", "Emoji"], ["stickers", "Stickers"], ["gifs", "GIFs"]]) {
+    const tb = document.createElement("button");
+    tb.type = "button";
+    tb.className = `expressive-tab ${k === "emoji" ? "active" : ""}`;
+    tb.dataset.etab = k;
+    tb.textContent = lbl;
+    tb.onclick = () => setExpTab(k);
+    tabBar.appendChild(tb);
+  }
+  emojiPopup.append(tabBar, bodySlot);
+  setExpTab("emoji");
+  document.getElementById("conv-emoji-btn").onclick = () => {
+    emojiPopup.hidden = !emojiPopup.hidden;
+    if (!emojiPopup.hidden) setExpTab("emoji");
+  };
 
   // E2EE controller + UI bindings (Phase B)
   e2ee = createE2eeController({
@@ -3997,6 +4092,18 @@ function initShellHandlers() {
     document.getElementById("packet-journey-modal").hidden = true;
   };
 
+  // Rich Media & Expressive Tools module (Step 5)
+  richMedia = createRichMediaController({
+    apiFetch,
+    toast,
+    getActiveConvId: () => activeConvId,
+    getCurrentUser: () => currentUser,
+    sendRichMessage,
+    applyAvatarEl,
+    updatePollInState,
+  });
+  richMedia.initModals();
+
   // Attachments & Voice module
   attachments = createAttachmentsController({
     apiFetch,
@@ -4010,6 +4117,7 @@ function initShellHandlers() {
     refreshConversations,
     getReplyTarget: () => replyToMsg,
     clearReplyTarget,
+    getRichMedia: () => richMedia,
   });
   attachments.init();
 
@@ -4624,6 +4732,9 @@ function initPolishAndShortcuts() {
       document.getElementById("forward-modal").hidden = true;
       document.getElementById("nicknames-modal").hidden = true;
       document.getElementById("safety-report-modal").hidden = true;
+      document.getElementById("img-editor-modal").hidden = true;
+      document.getElementById("poll-create-modal").hidden = true;
+      document.getElementById("location-modal").hidden = true;
       attachments?.closeLightbox();
       if (!document.getElementById("scan-invite-modal").hidden) {
         stopScanCamera();
@@ -4631,6 +4742,61 @@ function initPolishAndShortcuts() {
       }
     }
   });
+}
+
+function updatePollInState(poll) {
+  if (!poll || !poll.id) return;
+  const cid = Number(poll.conversation_id);
+  const list = convMessages.get(cid) || [];
+  let changed = false;
+  for (const m of list) {
+    if (m.kind === "poll" && m.poll && Number(m.poll.id) === Number(poll.id)) {
+      m.poll = poll;
+      changed = true;
+      if (currentUser) localdb.putMessage(currentUser.id, m);
+    }
+  }
+  if (changed && activeConvId === cid) renderMessages(cid, true);
+}
+
+function sendRichMessage(kind, text, metadata) {
+  if (activeConvId === null || !currentUser) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    toast("Offline — reconnect to send.", "warning");
+    return;
+  }
+  const convId = activeConvId;
+  const cmid = `rich-${kind}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const replyId = replyToMsg ? replyToMsg.id : null;
+  if (replyToMsg) clearReplyTarget();
+  const payload = {
+    type: "message:send",
+    conversation_id: convId,
+    client_msg_id: cmid,
+    kind,
+    content: text,
+    text,
+    metadata,
+  };
+  if (replyId) payload.reply_to_id = replyId;
+  const optMsg = {
+    id: null,
+    conversation_id: convId,
+    sender_id: currentUser.id,
+    sender_username: currentUser.username,
+    sender_display_name: currentUser.display_name,
+    client_msg_id: cmid,
+    kind,
+    text,
+    metadata,
+    ts: Math.floor(Date.now() / 1000),
+    tick: "sending",
+  };
+  const list = convMessages.get(convId) || [];
+  list.push(optMsg);
+  convMessages.set(convId, list);
+  renderMessages(convId);
+  ws.send(JSON.stringify(payload));
 }
 
 async function boot() {

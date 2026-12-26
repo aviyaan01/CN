@@ -714,6 +714,13 @@ class ChatHub:
                 mime=message_dict.get("mime"),
                 kind=message_dict.get("kind", "file"),
                 duration=message_dict.get("duration"),
+                duration_ms=message_dict.get("duration_ms"),
+                waveform_json=message_dict.get("waveform_json"),
+                is_hd=message_dict.get("is_hd", False),
+                album_name=message_dict.get("album_name"),
+                batch_id=message_dict.get("batch_id"),
+                batch_index=message_dict.get("batch_index"),
+                batch_total=message_dict.get("batch_total"),
                 width=message_dict.get("width"),
                 height=message_dict.get("height"),
                 thumb=message_dict.get("thumb"),
@@ -1421,6 +1428,10 @@ class ChatHub:
         sid = int(row["sender_id"])
         nick_map = db.get_conversation_member_nicknames(cid)
         dname = row.get("sender_display_name") or row.get("sender_username") or "system"
+        meta_obj = None if is_del else db._parse_attachment(row.get("metadata_json"))
+        poll_obj = None
+        if not is_del and (row.get("kind") == "poll") and isinstance(meta_obj, dict) and meta_obj.get("poll_id"):
+            poll_obj = db.get_poll_state(int(meta_obj["poll_id"]))
         return {
             "type": "msg_new",
             "id": mid,
@@ -1440,6 +1451,8 @@ class ChatHub:
             "text": txt,
             "content": txt,
             "attachment": None if is_del else db._parse_attachment(row.get("attachment_json")),
+            "metadata": meta_obj,
+            "poll": poll_obj,
             "mentions": [] if is_del else db._parse_json_list(row.get("mentions_json")),
             "deleted": is_del,
             "deleted_for_all_at": row.get("deleted_for_all_at") or row.get("deleted_at"),
@@ -1642,6 +1655,12 @@ class ChatHub:
             if not allowed:
                 caption = ""
 
+        wf_list = None
+        if meta.get("waveform_json"):
+            try:
+                wf_list = json.loads(meta["waveform_json"])
+            except Exception:
+                wf_list = None
         attachment = {
             "file_id": meta["file_id"],
             "name": meta["name"],
@@ -1649,6 +1668,14 @@ class ChatHub:
             "mime": meta["mime"],
             "kind": meta["kind"],
             "duration": meta.get("duration"),
+            "duration_ms": meta.get("duration_ms"),
+            "waveform": wf_list,
+            "waveform_json": meta.get("waveform_json"),
+            "is_hd": bool(meta.get("is_hd")),
+            "album_name": meta.get("album_name"),
+            "batch_id": meta.get("batch_id"),
+            "batch_index": meta.get("batch_index"),
+            "batch_total": meta.get("batch_total"),
             "width": meta.get("width"),
             "height": meta.get("height"),
             "thumb": meta.get("thumb"),
@@ -1844,8 +1871,66 @@ class ChatHub:
                 self._send_safe(client, {"type": "error", "text": "Rate limit exceeded, slow down"})
                 return
 
+            req_kind = str(msg.get("kind") or msg.get("msg_type") or "text").strip().lower()
+            if req_kind not in {"text", "system", "file", "sticker", "gif", "poll", "location"}:
+                req_kind = "text"
+            raw_meta = msg.get("metadata") if isinstance(msg.get("metadata"), dict) else None
+            rich_meta: dict[str, Any] | None = None
+
             text = raw_text.strip()
-            if not text:
+            if req_kind == "sticker":
+                if not raw_meta or not str(raw_meta.get("sticker_id") or "").strip():
+                    self._send_safe(client, {"type": "error", "text": "Invalid sticker payload."})
+                    return
+                rich_meta = {
+                    "sticker_id": str(raw_meta.get("sticker_id"))[:64],
+                    "pack": str(raw_meta.get("pack") or "default")[:40],
+                    "label": str(raw_meta.get("label") or "Sticker")[:60],
+                }
+                if not text:
+                    text = f"Sticker: {rich_meta['label']}"
+            elif req_kind == "gif":
+                g_url = str((raw_meta or {}).get("url") or "").strip()
+                if not (
+                    g_url.startswith("https://")
+                    or g_url.startswith("http://")
+                    or g_url.startswith("/static/")
+                    or g_url.startswith("/api/gifs/builtin/")
+                ):
+                    self._send_safe(client, {"type": "error", "text": "Invalid GIF URL."})
+                    return
+                p_url = str((raw_meta or {}).get("preview_url") or g_url).strip()
+                if not (
+                    p_url.startswith("https://")
+                    or p_url.startswith("http://")
+                    or p_url.startswith("/static/")
+                    or p_url.startswith("/api/gifs/builtin/")
+                ):
+                    p_url = g_url
+                rich_meta = {
+                    "gif_id": str((raw_meta or {}).get("gif_id") or "")[:64],
+                    "url": g_url[:1024],
+                    "preview_url": p_url[:1024],
+                    "title": str((raw_meta or {}).get("title") or "GIF")[:100],
+                    "provider": str((raw_meta or {}).get("provider") or "builtin")[:32],
+                }
+                if not text:
+                    text = f"GIF: {rich_meta['title']}"
+            elif req_kind == "location":
+                try:
+                    lat = float((raw_meta or {}).get("lat"))
+                    lng = float((raw_meta or {}).get("lng"))
+                except (TypeError, ValueError):
+                    self._send_safe(client, {"type": "error", "text": "Valid lat and lng are required."})
+                    return
+                if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+                    self._send_safe(client, {"type": "error", "text": "Location coordinates out of range."})
+                    return
+                lbl = str((raw_meta or {}).get("label") or "Shared location").strip()[:200]
+                rich_meta = {"lat": round(lat, 6), "lng": round(lng, 6), "label": lbl}
+                if not text:
+                    text = f"📍 {lbl}"
+            elif not text:
                 return
             max_len = int(settings["max_message_length"])
             if len(text) > max_len:
@@ -1881,9 +1966,7 @@ class ChatHub:
                 self._send_safe(client, {"type": "error", "text": "Spam rate limit exceeded, slow down."})
                 return
 
-            kind = str(msg.get("kind") or "text")
-            if kind not in {"text", "system", "file"}:
-                kind = "text"
+            kind = req_kind
             reply_to = (
                 msg.get("reply_to")
                 if isinstance(msg.get("reply_to"), int)
@@ -1910,6 +1993,7 @@ class ChatHub:
                     reply_to_id=reply_to,
                     forwarded_from_id=fwd_from,
                     mentions=mentions,
+                    metadata=rich_meta,
                 )
             except ValueError as exc:
                 self._send_safe(client, {"type": "error", "text": str(exc)})

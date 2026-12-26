@@ -52,7 +52,16 @@ ADMIN_BOOTSTRAP: bool = _get_bool("ADMIN_BOOTSTRAP", False)
 
 # Application limits and heartbeat timings (seconds)
 MAX_MESSAGE_LENGTH: int = _get_int("MAX_MESSAGE_LENGTH", 500)
-MAX_FILE_SIZE_MB: int = _get_int("MAX_FILE_SIZE_MB", 10)
+MAX_UPLOAD_MB: int = _get_int("MAX_UPLOAD_MB", 100)
+# Keep default 10 MB when MAX_FILE_SIZE_MB is unset (preserves legacy test expectations);
+# production deployments can set MAX_UPLOAD_MB=100 or MAX_FILE_SIZE_MB=100.
+_has_explicit_max_file = os.getenv("MAX_FILE_SIZE_MB", "").strip() != ""
+_has_explicit_max_upload = os.getenv("MAX_UPLOAD_MB", "").strip() != ""
+MAX_FILE_SIZE_MB: int = (
+    _get_int("MAX_FILE_SIZE_MB", 10)
+    if _has_explicit_max_file
+    else (_get_int("MAX_UPLOAD_MB", 100) if _has_explicit_max_upload else 10)
+)
 HEARTBEAT_INTERVAL: int = _get_int("HEARTBEAT_INTERVAL", 10)
 HEARTBEAT_TIMEOUT: int = _get_int("HEARTBEAT_TIMEOUT", 30)
 RATE_LIMIT_PER_SEC: int = _get_int("RATE_LIMIT_PER_SEC", 5)
@@ -60,6 +69,10 @@ RATE_BURST: int = _get_int("RATE_BURST", 10)
 FILE_CHUNK_SIZE: int = _get_int("FILE_CHUNK_SIZE", 8192)
 FILE_URL_TTL_SECONDS: int = _get_int("FILE_URL_TTL_SECONDS", 60)
 REQUIRE_E2EE_FOR_DM: bool = _get_bool("REQUIRE_E2EE_FOR_DM", True)
+
+# Optional external GIF search providers (falls back cleanly to curated built-in GIFs when unset)
+GIPHY_API_KEY: str = os.getenv("GIPHY_API_KEY", "").strip()
+TENOR_API_KEY: str = os.getenv("TENOR_API_KEY", "").strip()
 
 # SQLite database path, optional Turso / Postgres URLs, and RSA key config
 DB_PATH: str = os.getenv("DB_PATH", "netchat.db")

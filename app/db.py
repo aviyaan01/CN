@@ -32,6 +32,7 @@ from app.config import (
     HEARTBEAT_TIMEOUT,
     MAX_FILE_SIZE_MB,
     MAX_MESSAGE_LENGTH,
+    MAX_UPLOAD_MB,
     RATE_BURST,
     RATE_LIMIT_PER_SEC,
     REQUIRE_E2EE_FOR_DM,
@@ -630,6 +631,99 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
         )
         """
     )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS message_attachments (
+            id {pk_type},
+            conversation_id {int_type} NOT NULL,
+            message_id {int_type},
+            file_id TEXT NOT NULL UNIQUE,
+            uploader_id {int_type},
+            media_type TEXT NOT NULL DEFAULT 'file',
+            is_hd INTEGER NOT NULL DEFAULT 0,
+            duration_ms {int_type},
+            waveform_json TEXT,
+            album_name TEXT,
+            width INTEGER,
+            height INTEGER,
+            thumb TEXT,
+            name TEXT NOT NULL DEFAULT '',
+            mime TEXT NOT NULL DEFAULT 'application/octet-stream',
+            size {int_type} NOT NULL DEFAULT 0,
+            created_at {int_type} NOT NULL
+        )
+        """
+    )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS shared_albums (
+            id {pk_type},
+            conversation_id {int_type} NOT NULL,
+            album_name TEXT NOT NULL,
+            created_by {int_type} NOT NULL,
+            created_at {int_type} NOT NULL,
+            UNIQUE (conversation_id, album_name)
+        )
+        """
+    )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS shared_album_items (
+            album_id {int_type} NOT NULL,
+            attachment_id TEXT NOT NULL,
+            added_by {int_type} NOT NULL,
+            added_at {int_type} NOT NULL,
+            PRIMARY KEY (album_id, attachment_id)
+        )
+        """
+    )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS polls (
+            id {pk_type},
+            conversation_id {int_type} NOT NULL,
+            message_id {int_type},
+            creator_id {int_type} NOT NULL,
+            question TEXT NOT NULL,
+            allow_multiple INTEGER NOT NULL DEFAULT 0,
+            created_at {int_type} NOT NULL
+        )
+        """
+    )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS poll_options (
+            id {pk_type},
+            poll_id {int_type} NOT NULL,
+            label TEXT NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS poll_votes (
+            poll_id {int_type} NOT NULL,
+            option_id {int_type} NOT NULL,
+            user_id {int_type} NOT NULL,
+            created_at {int_type} NOT NULL,
+            PRIMARY KEY (poll_id, option_id, user_id)
+        )
+        """
+    )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS link_previews (
+            url_hash TEXT PRIMARY KEY,
+            url TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            image_url TEXT,
+            domain TEXT NOT NULL DEFAULT '',
+            fetched_at {int_type} NOT NULL
+        )
+        """
+    )
 
     existing_cols: set[tuple[str, str]] | None = None
     if is_postgres:
@@ -678,6 +772,10 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
     _migrate_col("messages", "pinned_by", int_type)
     _migrate_col("messages", "deleted_for_all_at", int_type)
     _migrate_col("messages", "mentions_json", "TEXT")
+    _migrate_col("messages", "metadata_json", "TEXT")
+    _migrate_col("files", "is_hd", "INTEGER NOT NULL DEFAULT 0")
+    _migrate_col("files", "duration_ms", int_type)
+    _migrate_col("files", "waveform_json", "TEXT")
     _migrate_col("user_settings", "show_active", "INTEGER NOT NULL DEFAULT 1")
     _migrate_col("reports", "is_e2ee", "INTEGER NOT NULL DEFAULT 0")
     _migrate_col("reports", "evidence", "TEXT")
@@ -697,6 +795,11 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
     exec_fn("CREATE INDEX IF NOT EXISTS idx_user_keys_uid ON user_keys (user_id, revoked_at)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_files_conv ON files (conversation_id, created_at DESC)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_files_msg ON files (message_id)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_msg_att_conv ON message_attachments (conversation_id, created_at DESC)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_shared_albums_conv ON shared_albums (conversation_id, created_at DESC)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_polls_conv ON polls (conversation_id, created_at DESC)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_poll_opts_poll ON poll_options (poll_id, sort_order)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_poll_votes_poll ON poll_votes (poll_id)")
 
 
 def init_db() -> None:
@@ -1427,7 +1530,7 @@ _SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
     "rate_limit_per_sec": {"type": "int", "min": 1, "max": 50, "default": RATE_LIMIT_PER_SEC},
     "rate_burst": {"type": "int", "min": 1, "max": 100, "default": RATE_BURST},
     "max_message_length": {"type": "int", "min": 50, "max": 2000, "default": MAX_MESSAGE_LENGTH},
-    "max_file_size_mb": {"type": "int", "min": 1, "max": 50, "default": MAX_FILE_SIZE_MB},
+    "max_file_size_mb": {"type": "int", "min": 1, "max": max(100, int(MAX_UPLOAD_MB)), "default": MAX_FILE_SIZE_MB},
     "maintenance_mode": {"type": "bool", "default": False},
     "global_read_only": {"type": "bool", "default": False},
     "require_encryption": {"type": "bool", "default": False},
@@ -1621,17 +1724,24 @@ def record_file(
     width: int | None = None,
     height: int | None = None,
     thumb: str | None = None,
+    is_hd: bool = False,
+    duration_ms: int | None = None,
+    waveform_json: str | None = None,
+    album_name: str | None = None,
 ) -> dict[str, Any]:
     """Persist metadata for a completed file upload."""
     now = int(time.time())
+    hd_int = 1 if is_hd else 0
+    dur_ms_val = int(duration_ms) if duration_ms is not None else (int(round(duration * 1000)) if duration is not None else None)
     _run_query(
         """
         INSERT INTO files (
             id, name, size, uploader, room, ts, path,
             conversation_id, message_id, uploader_id, mime, sha256,
-            kind, duration, width, height, thumb, created_at, deleted_at
+            kind, duration, width, height, thumb, is_hd, duration_ms, waveform_json,
+            created_at, deleted_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
         ON CONFLICT(id) DO UPDATE SET
             name = EXCLUDED.name,
             size = EXCLUDED.size,
@@ -1649,6 +1759,9 @@ def record_file(
             width = EXCLUDED.width,
             height = EXCLUDED.height,
             thumb = EXCLUDED.thumb,
+            is_hd = EXCLUDED.is_hd,
+            duration_ms = EXCLUDED.duration_ms,
+            waveform_json = EXCLUDED.waveform_json,
             created_at = EXCLUDED.created_at,
             deleted_at = NULL
         """,
@@ -1670,9 +1783,55 @@ def record_file(
             width,
             height,
             thumb,
+            hd_int,
+            dur_ms_val,
+            waveform_json,
             now,
         ),
     )
+    if conversation_id is not None:
+        media_type = "audio" if kind in {"audio", "voice"} else (kind if kind in {"image", "video", "file"} else "file")
+        _run_query(
+            """
+            INSERT INTO message_attachments (
+                conversation_id, message_id, file_id, uploader_id, media_type,
+                is_hd, duration_ms, waveform_json, album_name, width, height, thumb,
+                name, mime, size, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(file_id) DO UPDATE SET
+                message_id = COALESCE(EXCLUDED.message_id, message_attachments.message_id),
+                media_type = EXCLUDED.media_type,
+                is_hd = EXCLUDED.is_hd,
+                duration_ms = EXCLUDED.duration_ms,
+                waveform_json = EXCLUDED.waveform_json,
+                album_name = COALESCE(EXCLUDED.album_name, message_attachments.album_name),
+                width = EXCLUDED.width,
+                height = EXCLUDED.height,
+                thumb = EXCLUDED.thumb,
+                name = EXCLUDED.name,
+                mime = EXCLUDED.mime,
+                size = EXCLUDED.size
+            """,
+            (
+                conversation_id,
+                message_id,
+                file_id,
+                uploader_id,
+                media_type,
+                hd_int,
+                dur_ms_val,
+                waveform_json,
+                album_name,
+                width,
+                height,
+                thumb,
+                name,
+                mime,
+                size,
+                now,
+            ),
+        )
     return {
         "id": file_id,
         "name": name,
@@ -1689,6 +1848,9 @@ def record_file(
         "sha256": sha256,
         "kind": kind,
         "duration": duration,
+        "duration_ms": dur_ms_val,
+        "waveform_json": waveform_json,
+        "is_hd": bool(is_hd),
         "width": width,
         "height": height,
         "thumb": thumb,
@@ -1697,8 +1859,9 @@ def record_file(
 
 
 def link_file_to_message(file_id: str, message_id: int) -> None:
-    """Associate a recorded file row with its created message_id."""
+    """Associate a recorded file row and message_attachments row with its created message_id."""
     _run_query("UPDATE files SET message_id = ? WHERE id = ?", (message_id, file_id))
+    _run_query("UPDATE message_attachments SET message_id = ? WHERE file_id = ?", (message_id, file_id))
 
 
 def list_files() -> list[dict[str, Any]]:
@@ -2642,6 +2805,7 @@ def save_conv_message(
     key_id: str | None = None,
     forwarded_from_id: int | None = None,
     mentions: list[dict[str, Any]] | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Save message idempotently by (sender_id, client_msg_id). Returns (msg_dict, is_duplicate)."""
     existing = _run_query(
@@ -2671,6 +2835,7 @@ def save_conv_message(
     att_json = json.dumps(attachment, ensure_ascii=False) if attachment is not None else None
     env_json = json.dumps(envelope, ensure_ascii=False) if envelope is not None else None
     ment_json = json.dumps(mentions, ensure_ascii=False) if mentions else None
+    meta_json = json.dumps(metadata, ensure_ascii=False) if metadata is not None else None
     stored_text = None if e2ee else (text if text is not None else "")
     e2ee_flag = 1 if e2ee else 0
     if _use_postgres():
@@ -2678,9 +2843,9 @@ def save_conv_message(
             """
             INSERT INTO messages (
                 conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts,
-                attachment_json, e2ee, envelope, key_id, forwarded_from_id, mentions_json
+                attachment_json, e2ee, envelope, key_id, forwarded_from_id, mentions_json, metadata_json
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
             """,
             (
                 conversation_id,
@@ -2696,6 +2861,7 @@ def save_conv_message(
                 key_id,
                 forwarded_from_id,
                 ment_json,
+                meta_json,
             ),
             fetch="one",
         )
@@ -2706,9 +2872,9 @@ def save_conv_message(
                 """
                 INSERT INTO messages (
                     conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts,
-                    attachment_json, e2ee, envelope, key_id, forwarded_from_id, mentions_json
+                    attachment_json, e2ee, envelope, key_id, forwarded_from_id, mentions_json, metadata_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     conversation_id,
@@ -2724,6 +2890,7 @@ def save_conv_message(
                     key_id,
                     forwarded_from_id,
                     ment_json,
+                    meta_json,
                 ),
                 fetch="lastrowid",
             )
@@ -3614,6 +3781,17 @@ def get_conversation_messages(
             }
         )
 
+    # Batch-fetch live polls for any kind='poll' messages in this page
+    poll_ids_needed: list[int] = []
+    meta_by_msg: dict[int, dict[str, Any] | None] = {}
+    for r in rows:
+        mid_k = int(r["id"])
+        meta_obj = _parse_attachment(r.get("metadata_json")) if r["deleted_at"] is None else None
+        meta_by_msg[mid_k] = meta_obj
+        if r.get("kind") == "poll" and isinstance(meta_obj, dict) and meta_obj.get("poll_id"):
+            poll_ids_needed.append(int(meta_obj["poll_id"]))
+    polls_by_id = get_polls_batch(poll_ids_needed, viewer_id=user_id) if poll_ids_needed else {}
+
     out = []
     for r in rows:
         mid = int(r["id"])
@@ -3632,6 +3810,12 @@ def get_conversation_messages(
         dname = r["sender_display_name"] or uname
         is_e2ee_row = bool(r.get("e2ee"))
         rid = int(r["reply_to_id"]) if r.get("reply_to_id") else None
+        meta_obj = meta_by_msg.get(mid)
+        poll_obj = (
+            polls_by_id.get(int(meta_obj["poll_id"]))
+            if (not is_del and r.get("kind") == "poll" and isinstance(meta_obj, dict) and meta_obj.get("poll_id"))
+            else None
+        )
         out.append(
             {
                 "id": mid,
@@ -3650,6 +3834,8 @@ def get_conversation_messages(
                 "text": "This message was deleted" if is_del else (None if is_e2ee_row else (r["text"] or "")),
                 "content": "This message was deleted" if is_del else (None if is_e2ee_row else (r["text"] or "")),
                 "attachment": None if is_del else _parse_attachment(r.get("attachment_json")),
+                "metadata": meta_obj,
+                "poll": poll_obj,
                 "mentions": [] if is_del else _parse_json_list(r.get("mentions_json")),
                 "deleted": is_del,
                 "deleted_for_all_at": r.get("deleted_for_all_at") or r.get("deleted_at"),
@@ -5728,3 +5914,428 @@ def get_user_dm_conversations(user_id: int) -> list[tuple[int, int]]:
         fetch="all",
     )
     return [(int(r["conv_id"]), int(r["peer_id"])) for r in rows]
+
+
+# --- Step 5: Shared Albums, Polls & Link Preview Cache ---
+
+
+def _clean_album_name(name: str) -> str:
+    clean = re.sub(r"\s+", " ", "".join(ch for ch in str(name or "") if ord(ch) >= 32 and ord(ch) != 127)).strip()
+    if not clean or len(clean) > 60:
+        raise ValueError("Album name must be between 1 and 60 characters.")
+    return clean
+
+
+def list_conversation_albums(conversation_id: int, user_id: int) -> list[dict[str, Any]]:
+    """Return shared albums and their active attachments for a conversation."""
+    if not is_conversation_member(conversation_id, user_id):
+        raise ValueError("Conversation not found.")
+    albums = _run_query(
+        """
+        SELECT id, conversation_id, album_name, created_by, created_at
+        FROM shared_albums
+        WHERE conversation_id = ?
+        ORDER BY created_at DESC, id DESC
+        """,
+        (conversation_id,),
+        fetch="all",
+    )
+    if not albums:
+        return []
+    album_ids = [int(a["id"]) for a in albums]
+    a_ph = _sql_placeholders(len(album_ids))
+    items_rows = _run_query(
+        f"""
+        SELECT ai.album_id, ai.attachment_id, ai.added_by, ai.added_at,
+               ma.id AS att_row_id, ma.file_id, ma.media_type, ma.is_hd,
+               ma.width, ma.height, ma.thumb, ma.name, ma.mime, ma.size
+        FROM shared_album_items ai
+        LEFT JOIN message_attachments ma ON ma.file_id = ai.attachment_id
+        WHERE ai.album_id IN ({a_ph})
+        ORDER BY ai.added_at DESC
+        """,
+        tuple(album_ids),
+        fetch="all",
+    )
+    by_album: dict[int, list[dict[str, Any]]] = {aid: [] for aid in album_ids}
+    for ir in items_rows:
+        aid = int(ir["album_id"])
+        by_album.setdefault(aid, []).append(
+            {
+                "attachment_id": str(ir["attachment_id"]),
+                "file_id": ir.get("file_id") or str(ir["attachment_id"]),
+                "media_type": ir.get("media_type") or "image",
+                "is_hd": bool(ir.get("is_hd")),
+                "width": ir.get("width"),
+                "height": ir.get("height"),
+                "thumb": ir.get("thumb"),
+                "name": ir.get("name") or "",
+                "mime": ir.get("mime") or "application/octet-stream",
+                "size": int(ir.get("size") or 0),
+                "added_by": int(ir["added_by"]),
+                "added_at": int(ir["added_at"]),
+            }
+        )
+    return [
+        {
+            "id": int(a["id"]),
+            "conversation_id": int(a["conversation_id"]),
+            "album_name": a["album_name"],
+            "created_by": int(a["created_by"]),
+            "created_at": int(a["created_at"]),
+            "item_count": len(by_album.get(int(a["id"]), [])),
+            "items": by_album.get(int(a["id"]), []),
+        }
+        for a in albums
+    ]
+
+
+def create_or_add_album_items(
+    conversation_id: int,
+    user_id: int,
+    album_name: str,
+    attachment_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Create a shared album (if missing) and optionally add media attachment IDs."""
+    if not is_conversation_member(conversation_id, user_id):
+        raise ValueError("Conversation not found.")
+    clean_name = _clean_album_name(album_name)
+    now = int(time.time())
+    _run_query(
+        """
+        INSERT INTO shared_albums (conversation_id, album_name, created_by, created_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(conversation_id, album_name) DO NOTHING
+        """,
+        (conversation_id, clean_name, user_id, now),
+    )
+    album_row = _run_query(
+        "SELECT id, conversation_id, album_name, created_by, created_at FROM shared_albums WHERE conversation_id = ? AND album_name = ?",
+        (conversation_id, clean_name),
+        fetch="one",
+    )
+    assert album_row is not None
+    album_id = int(album_row["id"])
+    added: list[str] = []
+    for raw_aid in (attachment_ids or []):
+        aid_str = str(raw_aid or "").strip()
+        if not aid_str:
+            continue
+        # Accept either file_id or integer message_attachments.id
+        att_row = _run_query(
+            "SELECT file_id FROM message_attachments WHERE conversation_id = ? AND file_id = ?",
+            (conversation_id, aid_str),
+            fetch="one",
+        )
+        if att_row is None and aid_str.isdigit():
+            att_row = _run_query(
+                "SELECT file_id FROM message_attachments WHERE conversation_id = ? AND id = ?",
+                (conversation_id, int(aid_str)),
+                fetch="one",
+            )
+        if att_row is None:
+            # Also check files table for backward compatibility
+            f_row = _run_query(
+                "SELECT id FROM files WHERE conversation_id = ? AND id = ? AND deleted_at IS NULL",
+                (conversation_id, aid_str),
+                fetch="one",
+            )
+            if f_row is None:
+                continue
+            resolved_fid = str(f_row["id"])
+        else:
+            resolved_fid = str(att_row["file_id"])
+
+        _run_query(
+            """
+            INSERT INTO shared_album_items (album_id, attachment_id, added_by, added_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(album_id, attachment_id) DO NOTHING
+            """,
+            (album_id, resolved_fid, user_id, now),
+        )
+        _run_query(
+            "UPDATE message_attachments SET album_name = ? WHERE conversation_id = ? AND file_id = ?",
+            (clean_name, conversation_id, resolved_fid),
+        )
+        added.append(resolved_fid)
+
+    albums = list_conversation_albums(conversation_id, user_id)
+    found = next((a for a in albums if a["id"] == album_id), None)
+    assert found is not None
+    return {**found, "added": added}
+
+
+def remove_album_item(conversation_id: int, user_id: int, album_name: str, attachment_id: str) -> bool:
+    """Remove an attachment item from a shared album in a conversation."""
+    if not is_conversation_member(conversation_id, user_id):
+        raise ValueError("Conversation not found.")
+    album_row = _run_query(
+        "SELECT id FROM shared_albums WHERE conversation_id = ? AND album_name = ?",
+        (conversation_id, str(album_name or "").strip()),
+        fetch="one",
+    )
+    if album_row is None:
+        raise ValueError("Album not found.")
+    aid_str = str(attachment_id or "").strip()
+    album_id = int(album_row["id"])
+    cnt = _run_query(
+        "DELETE FROM shared_album_items WHERE album_id = ? AND attachment_id = ?",
+        (album_id, aid_str),
+        fetch="rowcount",
+    )
+    _run_query(
+        "UPDATE message_attachments SET album_name = NULL WHERE conversation_id = ? AND file_id = ? AND album_name = ?",
+        (conversation_id, aid_str, str(album_name or "").strip()),
+    )
+    return bool(cnt and cnt > 0)
+
+
+def get_polls_batch(poll_ids: list[int], viewer_id: int | None = None) -> dict[int, dict[str, Any]]:
+    """Batch-load polls, options, vote counts, percentages, voters, and viewer's selections."""
+    clean_ids = sorted({int(pid) for pid in poll_ids if pid})
+    if not clean_ids:
+        return {}
+    p_ph = _sql_placeholders(len(clean_ids))
+    p_rows = _run_query(f"SELECT * FROM polls WHERE id IN ({p_ph})", tuple(clean_ids), fetch="all")
+    if not p_rows:
+        return {}
+    opt_rows = _run_query(
+        f"SELECT id, poll_id, label, sort_order FROM poll_options WHERE poll_id IN ({p_ph}) ORDER BY sort_order ASC, id ASC",
+        tuple(clean_ids),
+        fetch="all",
+    )
+    vote_rows = _run_query(
+        f"""
+        SELECT pv.poll_id, pv.option_id, pv.user_id, u.username, u.display_name, u.avatar_color, u.avatar_data
+        FROM poll_votes pv
+        LEFT JOIN users u ON u.id = pv.user_id
+        WHERE pv.poll_id IN ({p_ph})
+        ORDER BY pv.created_at ASC
+        """,
+        tuple(clean_ids),
+        fetch="all",
+    )
+    opts_by_poll: dict[int, list[dict[str, Any]]] = {pid: [] for pid in clean_ids}
+    for o in opt_rows:
+        opts_by_poll.setdefault(int(o["poll_id"]), []).append(o)
+
+    votes_by_poll_opt: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    voters_by_poll: dict[int, set[int]] = {pid: set() for pid in clean_ids}
+    my_opts_by_poll: dict[int, list[int]] = {pid: [] for pid in clean_ids}
+    for v in vote_rows:
+        pid_v = int(v["poll_id"])
+        oid_v = int(v["option_id"])
+        uid_v = int(v["user_id"])
+        voters_by_poll.setdefault(pid_v, set()).add(uid_v)
+        if viewer_id is not None and uid_v == viewer_id:
+            my_opts_by_poll.setdefault(pid_v, []).append(oid_v)
+        uname = v.get("username") or "user"
+        votes_by_poll_opt.setdefault((pid_v, oid_v), []).append(
+            {
+                "user_id": uid_v,
+                "username": uname,
+                "display_name": v.get("display_name") or uname,
+                "avatar_color": int(v.get("avatar_color") or 0),
+                "avatar_data": v.get("avatar_data"),
+            }
+        )
+
+    out: dict[int, dict[str, Any]] = {}
+    for p in p_rows:
+        pid = int(p["id"])
+        total_voters = len(voters_by_poll.get(pid, set()))
+        total_votes = sum(len(votes_by_poll_opt.get((pid, int(o["id"])), [])) for o in opts_by_poll.get(pid, []))
+        options_out = []
+        for o in opts_by_poll.get(pid, []):
+            oid = int(o["id"])
+            vlist = votes_by_poll_opt.get((pid, oid), [])
+            cnt = len(vlist)
+            denom = total_voters if (not bool(p["allow_multiple"]) and total_voters > 0) else max(1, total_voters)
+            pct = round((cnt / denom) * 100) if total_voters > 0 else 0
+            options_out.append(
+                {
+                    "id": oid,
+                    "label": o["label"],
+                    "vote_count": cnt,
+                    "percentage": min(100, pct),
+                    "voters": vlist,
+                }
+            )
+        out[pid] = {
+            "id": pid,
+            "conversation_id": int(p["conversation_id"]),
+            "message_id": int(p["message_id"]) if p.get("message_id") is not None else None,
+            "creator_id": int(p["creator_id"]),
+            "question": p["question"],
+            "allow_multiple": bool(p["allow_multiple"]),
+            "total_voters": total_voters,
+            "total_votes": total_votes,
+            "my_option_ids": my_opts_by_poll.get(pid, []),
+            "options": options_out,
+            "created_at": int(p["created_at"]),
+        }
+    return out
+
+
+def get_poll_state(poll_id: int, viewer_id: int | None = None) -> dict[str, Any] | None:
+    return get_polls_batch([poll_id], viewer_id=viewer_id).get(int(poll_id))
+
+
+def create_poll(
+    conversation_id: int,
+    creator_id: int,
+    question: str,
+    options: list[str],
+    allow_multiple: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Create a poll and its corresponding kind='poll' message. Returns (poll_dict, saved_msg_row)."""
+    if not is_conversation_member(conversation_id, creator_id):
+        raise ValueError("Conversation not found.")
+    clean_q = re.sub(r"\s+", " ", str(question or "")).strip()
+    if not clean_q or len(clean_q) > 200:
+        raise ValueError("Poll question must be between 1 and 200 characters.")
+    clean_opts: list[str] = []
+    seen_opts: set[str] = set()
+    for raw_opt in options:
+        lbl = re.sub(r"\s+", " ", str(raw_opt or "")).strip()
+        if not lbl:
+            continue
+        if len(lbl) > 100:
+            raise ValueError("Each poll option must be at most 100 characters.")
+        low = lbl.lower()
+        if low in seen_opts:
+            continue
+        seen_opts.add(low)
+        clean_opts.append(lbl)
+    if len(clean_opts) < 2 or len(clean_opts) > 10:
+        raise ValueError("Provide between 2 and 10 unique poll options.")
+
+    now = int(time.time())
+    mult_int = 1 if allow_multiple else 0
+    if _use_postgres():
+        pr = _run_query(
+            """
+            INSERT INTO polls (conversation_id, message_id, creator_id, question, allow_multiple, created_at)
+            VALUES (?, NULL, ?, ?, ?, ?) RETURNING id
+            """,
+            (conversation_id, creator_id, clean_q, mult_int, now),
+            fetch="one",
+        )
+        poll_id = int(pr["id"])
+    else:
+        poll_id = int(
+            _run_query(
+                """
+                INSERT INTO polls (conversation_id, message_id, creator_id, question, allow_multiple, created_at)
+                VALUES (?, NULL, ?, ?, ?, ?)
+                """,
+                (conversation_id, creator_id, clean_q, mult_int, now),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+
+    for idx, lbl in enumerate(clean_opts):
+        _run_query(
+            "INSERT INTO poll_options (poll_id, label, sort_order) VALUES (?, ?, ?)",
+            (poll_id, lbl, idx),
+        )
+
+    cmid = f"poll-{poll_id}-{creator_id}"
+    saved_msg, _ = save_conv_message(
+        conversation_id,
+        creator_id,
+        cmid,
+        f"📊 Poll: {clean_q}",
+        kind="poll",
+        ts=now,
+        metadata={"poll_id": poll_id, "question": clean_q, "allow_multiple": bool(allow_multiple)},
+    )
+    _run_query("UPDATE polls SET message_id = ? WHERE id = ?", (int(saved_msg["id"]), poll_id))
+    poll_state = get_poll_state(poll_id, viewer_id=creator_id)
+    assert poll_state is not None
+    return poll_state, saved_msg
+
+
+def vote_poll(poll_id: int, user_id: int, option_ids: list[int]) -> dict[str, Any]:
+    """Cast or update votes for a poll respecting single vs. multi-choice rules."""
+    p_row = _run_query("SELECT id, conversation_id, allow_multiple FROM polls WHERE id = ?", (poll_id,), fetch="one")
+    if p_row is None:
+        raise ValueError("Poll not found.")
+    conv_id = int(p_row["conversation_id"])
+    if not is_conversation_member(conv_id, user_id):
+        raise ValueError("Conversation not found.")
+    valid_opt_rows = _run_query("SELECT id FROM poll_options WHERE poll_id = ?", (poll_id,), fetch="all")
+    valid_opt_ids = {int(o["id"]) for o in valid_opt_rows}
+
+    clean_sel: list[int] = []
+    seen_sel: set[int] = set()
+    for oid in option_ids:
+        ioid = int(oid)
+        if ioid not in valid_opt_ids:
+            raise ValueError("Invalid poll option.")
+        if ioid not in seen_sel:
+            seen_sel.add(ioid)
+            clean_sel.append(ioid)
+
+    allow_mult = bool(p_row["allow_multiple"])
+    if not allow_mult and len(clean_sel) > 1:
+        raise ValueError("This poll only allows selecting one option.")
+
+    now = int(time.time())
+    _run_query("DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ?", (poll_id, user_id))
+    for ioid in clean_sel:
+        _run_query(
+            """
+            INSERT INTO poll_votes (poll_id, option_id, user_id, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(poll_id, option_id, user_id) DO NOTHING
+            """,
+            (poll_id, ioid, user_id, now),
+        )
+    updated = get_poll_state(poll_id, viewer_id=user_id)
+    assert updated is not None
+    return updated
+
+
+def get_cached_link_preview(url: str, max_age_seconds: int = 3600) -> dict[str, Any] | None:
+    url_hash = hashlib.sha256(str(url or "").strip().encode("utf-8")).hexdigest()
+    row = _run_query("SELECT * FROM link_previews WHERE url_hash = ?", (url_hash,), fetch="one")
+    if row is None:
+        return None
+    if int(time.time()) - int(row["fetched_at"]) > max_age_seconds:
+        return None
+    return {
+        "url": row["url"],
+        "title": row["title"],
+        "description": row["description"],
+        "image_url": row["image_url"],
+        "domain": row["domain"],
+    }
+
+
+def save_link_preview(raw_url: str, preview: dict[str, Any]) -> None:
+    url_hash = hashlib.sha256(str(raw_url or "").strip().encode("utf-8")).hexdigest()
+    _run_query(
+        """
+        INSERT INTO link_previews (url_hash, url, title, description, image_url, domain, fetched_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(url_hash) DO UPDATE SET
+            url = EXCLUDED.url,
+            title = EXCLUDED.title,
+            description = EXCLUDED.description,
+            image_url = EXCLUDED.image_url,
+            domain = EXCLUDED.domain,
+            fetched_at = EXCLUDED.fetched_at
+        """,
+        (
+            url_hash,
+            str(preview.get("url") or raw_url)[:2048],
+            str(preview.get("title") or "")[:160],
+            str(preview.get("description") or "")[:300],
+            str(preview["image_url"])[:2048] if preview.get("image_url") else None,
+            str(preview.get("domain") or "")[:255],
+            int(time.time()),
+        ),
+    )

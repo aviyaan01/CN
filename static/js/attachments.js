@@ -6,6 +6,8 @@
  * All user strings are rendered with textContent (never innerHTML).
  */
 
+import { compressImageIfNeeded } from "/static/js/rich_media.js";
+
 const ALLOWED_EXTS = new Set([
   ".png", ".jpg", ".jpeg", ".webp", ".gif",
   ".mp4", ".webm", ".weba", ".ogg", ".oga", ".mp3", ".m4a", ".wav",
@@ -137,11 +139,20 @@ export function createAttachmentsController(ctx) {
   let recStream = null;
   let recChunks = [];
   let recStartAt = 0;
+  let recPausedMs = 0;
+  let recPausedAt = 0;
   let recTimerId = null;
   let recRafId = null;
   let recAudioCtx = null;
   let recDiscard = false;
+  let recLocked = false;
+  let recWaveformSamples = [];
   let recConvId = null;
+  let holdPointerId = null;
+  let holdStartX = 0;
+  let holdStartY = 0;
+  let holdCancelReady = false;
+  let holdDownAt = 0;
 
   let activeAudioEl = null;
   let activeAudioReset = null;
@@ -226,6 +237,21 @@ export function createAttachmentsController(ctx) {
     return "";
   }
 
+  function sampleWaveform40(samples, seedStr = "voice") {
+    if (!samples || samples.length < 2) return fallbackWaveform(seedStr);
+    const out = [];
+    const maxV = Math.max(0.05, ...samples);
+    for (let i = 0; i < 40; i++) {
+      const start = Math.floor((i * samples.length) / 40);
+      const end = Math.max(start + 1, Math.floor(((i + 1) * samples.length) / 40));
+      let sum = 0;
+      for (let j = start; j < Math.min(samples.length, end); j++) sum += samples[j];
+      const norm = (sum / Math.max(1, end - start)) / maxV;
+      out.push(Number(Math.max(0.14, Math.min(1, norm)).toFixed(3)));
+    }
+    return out;
+  }
+
   function stopVoiceTracksAndUi() {
     if (recTimerId) { clearInterval(recTimerId); recTimerId = null; }
     if (recRafId) { cancelAnimationFrame(recRafId); recRafId = null; }
@@ -234,13 +260,22 @@ export function createAttachmentsController(ctx) {
       recStream.getTracks().forEach((t) => t.stop());
       recStream = null;
     }
+    recLocked = false;
+    holdPointerId = null;
+    holdCancelReady = false;
     const bar = document.getElementById("voice-rec-bar");
     const form = document.getElementById("conv-form");
+    const hint = document.getElementById("voice-hint-pill");
+    const lockBtn = document.getElementById("voice-lock-btn");
+    const pauseBtn = document.getElementById("voice-pause-btn");
     if (bar) bar.hidden = true;
     if (form) form.hidden = false;
+    if (hint) { hint.hidden = true; hint.classList.remove("cancel-ready", "lock-ready"); }
+    if (lockBtn) lockBtn.textContent = "🔓";
+    if (pauseBtn) pauseBtn.textContent = "⏸";
   }
 
-  async function startVoiceRecording() {
+  async function startVoiceRecording({ locked = false } = {}) {
     const convId = ctx.getActiveConvId();
     if (convId === null) {
       ctx.toast("Open a conversation first.", "info");
@@ -250,7 +285,7 @@ export function createAttachmentsController(ctx) {
       ctx.toast("Microphone recording is unavailable (requires HTTPS or localhost).", "error");
       return;
     }
-    if (mediaRecorder && mediaRecorder.state === "recording") return;
+    if (mediaRecorder && (mediaRecorder.state === "recording" || mediaRecorder.state === "paused")) return;
 
     try {
       recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -261,7 +296,11 @@ export function createAttachmentsController(ctx) {
 
     const mime = pickVoiceMime();
     recChunks = [];
+    recWaveformSamples = [];
     recDiscard = false;
+    recLocked = locked;
+    recPausedMs = 0;
+    recPausedAt = 0;
     recConvId = convId;
     recStartAt = Date.now();
 
@@ -277,30 +316,46 @@ export function createAttachmentsController(ctx) {
       if (ev.data && ev.data.size > 0) recChunks.push(ev.data);
     };
     mediaRecorder.onstop = () => {
-      const elapsedSec = (Date.now() - recStartAt) / 1000;
+      const pauseExtra = recPausedAt ? (Date.now() - recPausedAt) : 0;
+      const elapsedMs = Math.max(0, Date.now() - recStartAt - recPausedMs - pauseExtra);
+      const elapsedSec = elapsedMs / 1000;
       const chosenMime = mediaRecorder?.mimeType || mime || "audio/webm";
       const targetConv = recConvId;
+      const discard = recDiscard;
+      const capturedSamples = recWaveformSamples.slice();
       stopVoiceTracksAndUi();
-      if (recDiscard) return;
-      if (elapsedSec < 1.0) {
+      if (discard) return;
+      if (elapsedSec < 0.7) {
         ctx.toast("Voice message too short (min 1 second).", "info");
         return;
       }
       const ext = chosenMime.includes("ogg") ? ".ogg" : chosenMime.includes("mp4") ? ".m4a" : ".webm";
       const blob = new Blob(recChunks, { type: chosenMime });
       const file = new File([blob], `voice_${Date.now()}${ext}`, { type: chosenMime });
-      enqueueUpload({ convId: targetConv, file, kind: "voice", duration: Number(elapsedSec.toFixed(1)) });
+      const wfBars = sampleWaveform40(capturedSamples, file.name);
+      enqueueUpload({
+        convId: targetConv,
+        file,
+        kind: "audio",
+        duration: Number(elapsedSec.toFixed(1)),
+        durationMs: Math.round(elapsedMs),
+        waveform: wfBars,
+      });
     };
 
     const bar = document.getElementById("voice-rec-bar");
     const form = document.getElementById("conv-form");
     const timerEl = document.getElementById("voice-rec-timer");
     const levelFill = document.getElementById("voice-level-fill");
+    const hint = document.getElementById("voice-hint-pill");
+    const lockBtn = document.getElementById("voice-lock-btn");
     if (form) form.hidden = true;
     if (bar) bar.hidden = false;
     if (timerEl) timerEl.textContent = "0:00";
+    if (hint) hint.hidden = recLocked;
+    if (lockBtn) lockBtn.textContent = recLocked ? "🔒" : "🔓";
 
-    // Live audio level meter
+    // Live audio level meter + waveform sampler
     try {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (AudioCtx) {
@@ -310,15 +365,22 @@ export function createAttachmentsController(ctx) {
         analyser.fftSize = 256;
         src.connect(analyser);
         const data = new Uint8Array(analyser.frequencyBinCount);
+        let sampleTick = 0;
         const drawLevel = () => {
           if (!recStream) return;
-          analyser.getByteTimeDomainData(data);
-          let peak = 0;
-          for (let i = 0; i < data.length; i++) {
-            const v = Math.abs(data[i] - 128) / 128;
-            if (v > peak) peak = v;
+          if (mediaRecorder && mediaRecorder.state === "recording") {
+            analyser.getByteTimeDomainData(data);
+            let peak = 0;
+            for (let i = 0; i < data.length; i++) {
+              const v = Math.abs(data[i] - 128) / 128;
+              if (v > peak) peak = v;
+            }
+            if (levelFill) levelFill.style.width = `${Math.min(100, Math.max(6, Math.round(peak * 180)))}%`;
+            sampleTick += 1;
+            if (sampleTick % 3 === 0 && recWaveformSamples.length < 1800) {
+              recWaveformSamples.push(Math.max(0.06, Math.min(1, peak * 2.2)));
+            }
           }
-          if (levelFill) levelFill.style.width = `${Math.min(100, Math.max(6, Math.round(peak * 180)))}%`;
           recRafId = requestAnimationFrame(drawLevel);
         };
         recRafId = requestAnimationFrame(drawLevel);
@@ -326,9 +388,10 @@ export function createAttachmentsController(ctx) {
     } catch {}
 
     recTimerId = setInterval(() => {
-      const sec = Math.floor((Date.now() - recStartAt) / 1000);
+      if (mediaRecorder && mediaRecorder.state === "paused") return;
+      const sec = Math.floor(Math.max(0, Date.now() - recStartAt - recPausedMs) / 1000);
       if (timerEl) timerEl.textContent = fmtDur(sec);
-      if (sec >= 300 && mediaRecorder && mediaRecorder.state === "recording") {
+      if (sec >= 300 && mediaRecorder && mediaRecorder.state !== "inactive") {
         ctx.toast("Voice message reached 5-minute limit and was sent.", "info");
         mediaRecorder.stop();
       }
@@ -364,11 +427,20 @@ export function createAttachmentsController(ctx) {
     const waveEl = document.createElement("div");
     waveEl.className = "voice-waveform";
     const barEls = [];
-    const initialBars = waveformCache.get(fileId) || fallbackWaveform(fileId || att.name || "v");
-    for (let i = 0; i < 40; i++) {
+    let savedBars = Array.isArray(att.waveform) && att.waveform.length ? att.waveform : null;
+    if (!savedBars && typeof att.waveform_json === "string") {
+      try {
+        const parsed = JSON.parse(att.waveform_json);
+        if (Array.isArray(parsed) && parsed.length) savedBars = parsed;
+      } catch {}
+    }
+    if (savedBars && fileId && !waveformCache.has(fileId)) waveformCache.set(fileId, savedBars);
+    const initialBars = waveformCache.get(fileId) || savedBars || fallbackWaveform(fileId || att.name || "v");
+    const barCount = initialBars.length;
+    for (let i = 0; i < barCount; i++) {
       const b = document.createElement("span");
       b.className = "voice-bar";
-      b.style.height = `${Math.round(initialBars[i] * 26)}px`;
+      b.style.height = `${Math.max(4, Math.round(Number(initialBars[i] || 0.2) * 26))}px`;
       barEls.push(b);
       waveEl.appendChild(b);
     }
@@ -376,7 +448,8 @@ export function createAttachmentsController(ctx) {
     const metaRow = document.createElement("div");
     metaRow.className = "voice-meta-row";
     const durEl = document.createElement("span");
-    durEl.textContent = fmtDur(att.duration || 0);
+    const durSec = att.duration_ms ? (att.duration_ms / 1000) : (att.duration || 0);
+    durEl.textContent = fmtDur(durSec);
     const speeds = [1, 1.5, 2];
     let speedIdx = 0;
     const speedBtn = document.createElement("button");
@@ -633,6 +706,26 @@ export function createAttachmentsController(ctx) {
         meta.appendChild(err);
       }
 
+      if (item.kind === "image" && item.previewUrl && item.file.type !== "image/gif") {
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "btn btn-ghost";
+        editBtn.textContent = "Edit";
+        editBtn.title = "Crop, draw or add text";
+        editBtn.onclick = () => {
+          const rm = ctx.getRichMedia?.();
+          if (!rm) return;
+          rm.openImageEditor(item.file, (editedFile) => {
+            if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+            item.file = editedFile;
+            item.error = validateFile(editedFile);
+            item.previewUrl = URL.createObjectURL(editedFile);
+            renderPreviewModal();
+          });
+        };
+        row.appendChild(editBtn);
+      }
+
       const rm = document.createElement("button");
       rm.type = "button";
       rm.className = "btn btn-ghost";
@@ -653,7 +746,19 @@ export function createAttachmentsController(ctx) {
     sendBtn.textContent = validCount > 1 ? `Send ${validCount} files` : "Send";
   }
 
-  function enqueueUpload({ convId, file, kind, caption = "", duration = null }) {
+  function enqueueUpload({
+    convId,
+    file,
+    kind,
+    caption = "",
+    duration = null,
+    durationMs = null,
+    waveform = null,
+    isHd = false,
+    batchId = null,
+    batchIndex = null,
+    batchTotal = null,
+  }) {
     const user = ctx.getCurrentUser();
     if (!user || convId === null) return;
     const cmid = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -671,6 +776,12 @@ export function createAttachmentsController(ctx) {
       kind: kind || detectFileKind(file),
       caption,
       duration,
+      durationMs: durationMs ?? (duration !== null ? Math.round(duration * 1000) : null),
+      waveform,
+      isHd: Boolean(isHd),
+      batchId,
+      batchIndex,
+      batchTotal,
       replyId,
       cancelled: false,
       state: isOnline ? "queued" : "offline", // queued | uploading | offline | failed | done
@@ -700,6 +811,12 @@ export function createAttachmentsController(ctx) {
         mime: file.type || "application/octet-stream",
         kind: job.kind,
         duration,
+        duration_ms: job.durationMs,
+        waveform,
+        is_hd: job.isHd,
+        batch_id: batchId,
+        batch_index: batchIndex,
+        batch_total: batchTotal,
       },
     };
 
@@ -812,6 +929,12 @@ export function createAttachmentsController(ctx) {
       mime: job.file.type || "application/octet-stream",
       kind: job.kind,
       duration: job.duration,
+      duration_ms: job.durationMs,
+      waveform_json: job.waveform ? JSON.stringify(job.waveform) : null,
+      is_hd: job.isHd,
+      batch_id: job.batchId,
+      batch_index: job.batchIndex,
+      batch_total: job.batchTotal,
       width,
       height,
       thumb,
@@ -1020,6 +1143,12 @@ export function createAttachmentsController(ctx) {
         getSignedFileUrl(att.file_id).then((u) => { if (u) img.src = u; });
       }
       wrap.appendChild(img);
+      if (att.is_hd) {
+        const hd = document.createElement("span");
+        hd.className = "att-hd-badge";
+        hd.textContent = "HD";
+        wrap.appendChild(hd);
+      }
       wrap.onclick = () => att.file_id && openLightbox(convId, att.file_id);
       row.appendChild(wrap);
       if (msg.text) {
@@ -1134,6 +1263,7 @@ export function createAttachmentsController(ctx) {
       { key: "media", label: "Media" },
       { key: "files", label: "Files" },
       { key: "links", label: "Links" },
+      { key: "albums", label: "Albums" },
     ];
     let activeTab = "media";
 
@@ -1142,6 +1272,15 @@ export function createAttachmentsController(ctx) {
       tabs.querySelectorAll("button").forEach((b) => {
         b.classList.toggle("active", b.dataset.mtab === kind);
       });
+      if (kind === "albums") {
+        const rm = ctx.getRichMedia?.();
+        if (rm) {
+          rm.renderAlbumsTab(content, convId, { getSignedFileUrl, openLightbox });
+        } else {
+          content.replaceChildren();
+        }
+        return;
+      }
       content.replaceChildren();
       const loading = document.createElement("div");
       loading.className = "muted";
@@ -1268,6 +1407,20 @@ export function createAttachmentsController(ctx) {
         attachMenu.hidden = true;
         camInp.click();
       };
+      const pollBtn = attachMenu.querySelector('[data-att="poll"]');
+      if (pollBtn) {
+        pollBtn.onclick = () => {
+          attachMenu.hidden = true;
+          ctx.getRichMedia?.()?.openCreatePollModal();
+        };
+      }
+      const locBtn = attachMenu.querySelector('[data-att="location"]');
+      if (locBtn) {
+        locBtn.onclick = () => {
+          attachMenu.hidden = true;
+          ctx.getRichMedia?.()?.openLocationModal();
+        };
+      }
       document.addEventListener("click", (e) => {
         if (!attachMenu.hidden && !attachMenu.contains(e.target) && e.target !== attachBtn) {
           attachMenu.hidden = true;
@@ -1283,24 +1436,38 @@ export function createAttachmentsController(ctx) {
       };
     }
 
-    // Preview modal buttons
+    // Preview modal buttons + HD Toggle
     const prevClose = document.getElementById("att-preview-close");
     const prevSend = document.getElementById("att-preview-send");
+    const hdToggle = document.getElementById("att-hd-toggle");
+    const hdLabel = document.getElementById("att-hd-label");
+    if (hdToggle && hdLabel) {
+      hdToggle.onchange = () => hdLabel.classList.toggle("active", hdToggle.checked);
+    }
     if (prevClose) prevClose.onclick = closePreviewModal;
     if (prevSend) {
-      prevSend.onclick = () => {
+      prevSend.onclick = async () => {
         const convId = ctx.getActiveConvId();
         const cap = (document.getElementById("att-preview-caption")?.value || "").trim();
-        const valid = previewFiles.filter((p) => !p.error);
-        valid.forEach((item, idx) => {
+        const isHd = Boolean(hdToggle?.checked);
+        const valid = previewFiles.filter((p) => !p.error).map((p) => ({ ...p }));
+        closePreviewModal();
+        const mediaCount = valid.filter((p) => p.kind === "image" || p.kind === "video").length;
+        const batchId = mediaCount >= 2 ? `b-${Date.now()}-${Math.random().toString(36).slice(2, 7)}` : null;
+        for (let idx = 0; idx < valid.length; idx++) {
+          const item = valid[idx];
+          const finalFile = item.kind === "image" ? await compressImageIfNeeded(item.file, isHd) : item.file;
           enqueueUpload({
             convId,
-            file: item.file,
+            file: finalFile,
             kind: item.kind,
             caption: idx === 0 ? cap : "",
+            isHd,
+            batchId: (item.kind === "image" || item.kind === "video") ? batchId : null,
+            batchIndex: batchId ? idx : null,
+            batchTotal: batchId ? mediaCount : null,
           });
-        });
-        closePreviewModal();
+        }
       };
     }
 
@@ -1355,24 +1522,106 @@ export function createAttachmentsController(ctx) {
     if (lbPrev) lbPrev.onclick = () => { lbIndex = (lbIndex - 1 + lbItems.length) % lbItems.length; renderLightboxSlide(); };
     if (lbNext) lbNext.onclick = () => { lbIndex = (lbIndex + 1) % lbItems.length; renderLightboxSlide(); };
 
-    // Voice recorder controls
+    // Voice recorder controls (hold-to-record, slide-left-to-cancel, slide-up/click-to-lock, pause/resume)
     const micBtn = document.getElementById("conv-mic-btn");
     const vCancel = document.getElementById("voice-cancel-btn");
     const vSend = document.getElementById("voice-send-btn");
-    if (micBtn) micBtn.onclick = startVoiceRecording;
+    const vPause = document.getElementById("voice-pause-btn");
+    const vLock = document.getElementById("voice-lock-btn");
+    const vHint = document.getElementById("voice-hint-pill");
+    if (micBtn) {
+      micBtn.addEventListener("pointerdown", (e) => {
+        if (mediaRecorder && mediaRecorder.state !== "inactive") return;
+        holdPointerId = e.pointerId;
+        holdStartX = e.clientX;
+        holdStartY = e.clientY;
+        holdCancelReady = false;
+        holdDownAt = Date.now();
+        micBtn.setPointerCapture?.(e.pointerId);
+        startVoiceRecording({ locked: false });
+      });
+      micBtn.addEventListener("pointermove", (e) => {
+        if (holdPointerId !== e.pointerId || recLocked || !mediaRecorder || mediaRecorder.state === "inactive") return;
+        const dx = e.clientX - holdStartX;
+        const dy = e.clientY - holdStartY;
+        holdCancelReady = dx < -60;
+        if (vHint) {
+          vHint.classList.toggle("cancel-ready", holdCancelReady);
+          vHint.classList.toggle("lock-ready", dy < -50 && !holdCancelReady);
+          vHint.textContent = holdCancelReady
+            ? "Release to discard recording"
+            : (dy < -50 ? "Release to lock hands-free" : "← Slide left to cancel · ↑ Slide up to lock");
+        }
+        if (dy < -50 && !holdCancelReady) {
+          recLocked = true;
+          if (vLock) vLock.textContent = "🔒";
+          if (vHint) vHint.hidden = true;
+        }
+      });
+      const finishHold = (e) => {
+        if (holdPointerId !== e.pointerId) return;
+        const heldMs = Date.now() - holdDownAt;
+        holdPointerId = null;
+        if (recLocked || !mediaRecorder || mediaRecorder.state === "inactive") return;
+        // Quick tap (< 250ms) locks hands-free so desktop click-to-record works smoothly
+        if (heldMs < 250 && !holdCancelReady) {
+          recLocked = true;
+          if (vLock) vLock.textContent = "🔒";
+          if (vHint) vHint.hidden = true;
+          return;
+        }
+        recDiscard = holdCancelReady;
+        if (mediaRecorder.state !== "inactive") mediaRecorder.stop();
+      };
+      micBtn.addEventListener("pointerup", finishHold);
+      micBtn.addEventListener("pointercancel", (e) => {
+        if (holdPointerId !== e.pointerId || recLocked) return;
+        holdPointerId = null;
+        recDiscard = true;
+        if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();
+        else stopVoiceTracksAndUi();
+      });
+    }
+    if (vLock) {
+      vLock.onclick = () => {
+        recLocked = true;
+        vLock.textContent = "🔒";
+        if (vHint) vHint.hidden = true;
+      };
+    }
+    if (vPause) {
+      vPause.onclick = () => {
+        if (!mediaRecorder) return;
+        if (mediaRecorder.state === "recording" && typeof mediaRecorder.pause === "function") {
+          mediaRecorder.pause();
+          recPausedAt = Date.now();
+          vPause.textContent = "▶";
+        } else if (mediaRecorder.state === "paused" && typeof mediaRecorder.resume === "function") {
+          if (recPausedAt) { recPausedMs += Date.now() - recPausedAt; recPausedAt = 0; }
+          mediaRecorder.resume();
+          vPause.textContent = "⏸";
+        }
+      };
+    }
     if (vCancel) {
       vCancel.onclick = () => {
         recDiscard = true;
-        if (mediaRecorder && mediaRecorder.state === "recording") mediaRecorder.stop();
+        if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();
         else stopVoiceTracksAndUi();
       };
     }
     if (vSend) {
       vSend.onclick = () => {
         recDiscard = false;
-        if (mediaRecorder && mediaRecorder.state === "recording") mediaRecorder.stop();
+        if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();
       };
     }
+    window.addEventListener("beforeunload", () => {
+      if (recStream) {
+        recDiscard = true;
+        stopVoiceTracksAndUi();
+      }
+    });
 
     document.addEventListener("keydown", (e) => {
       const lb = document.getElementById("lightbox-modal");
@@ -1396,6 +1645,7 @@ export function createAttachmentsController(ctx) {
     renderMediaDrawerSection,
     enqueueUpload,
     getSignedFileUrl,
+    openLightbox,
     closeLightbox,
   };
 }

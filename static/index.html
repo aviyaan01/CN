@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="/static/css/components.css" />
   <link rel="stylesheet" href="/static/css/shell.css" />
   <link rel="stylesheet" href="/static/css/attachments.css" />
+  <link rel="stylesheet" href="/static/css/rich-media.css" />
   <link rel="stylesheet" href="/static/css/e2ee.css" />
   <link rel="stylesheet" href="/static/css/groups-org.css" />
 </head>
@@ -318,14 +319,17 @@
               <button type="button" class="attach-menu-item" data-att="media">🖼️ Photo or video</button>
               <button type="button" class="attach-menu-item" data-att="doc">📄 Document / File</button>
               <button type="button" class="attach-menu-item" data-att="camera">📷 Camera</button>
-              <button type="button" class="attach-menu-item" data-att-future="poll">📊 Poll (coming soon)</button>
-              <button type="button" class="attach-menu-item" data-att-future="location">📍 Location (coming soon)</button>
+              <button type="button" class="attach-menu-item" data-att="poll">📊 Create Poll</button>
+              <button type="button" class="attach-menu-item" data-att="location">📍 Share Location</button>
             </div>
+            <div id="voice-hint-pill" class="voice-hint-pill" hidden>← Slide left to cancel · ↑ Slide up to lock</div>
             <div id="voice-rec-bar" class="voice-rec-bar" hidden>
               <button id="voice-cancel-btn" type="button" class="btn btn-ghost" aria-label="Cancel recording">🗑</button>
               <span class="voice-rec-dot" aria-hidden="true"></span>
               <span id="voice-rec-timer" class="voice-rec-timer">0:00</span>
               <div class="voice-level-track"><div id="voice-level-fill" class="voice-level-fill"></div></div>
+              <button id="voice-pause-btn" type="button" class="btn btn-ghost" aria-label="Pause or resume recording" title="Pause/Resume">⏸</button>
+              <button id="voice-lock-btn" type="button" class="btn btn-ghost" aria-label="Lock recording" title="Lock hands-free">🔓</button>
               <button id="voice-send-btn" type="button" class="btn btn-primary">Send</button>
             </div>
             <form id="conv-form" class="conv-composer">
@@ -775,16 +779,102 @@
 
   <!-- Attachment Preview & Send Modal -->
   <div id="att-preview-modal" class="modal-backdrop" hidden>
-    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="att-preview-title" style="max-width:460px;">
-      <div style="display:flex;justify-content:space-between;align-items:center;">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="att-preview-title" style="max-width:480px;">
+      <div class="modal-sticky-header">
         <h2 id="att-preview-title" class="section-title" style="margin:0;">Send attachment</h2>
-        <button id="att-preview-close" type="button" class="btn btn-ghost">Cancel</button>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <label id="att-hd-label" class="hd-toggle-pill" title="Send full resolution without compression">
+            <input id="att-hd-toggle" type="checkbox" />
+            <span>HD</span>
+          </label>
+          <button id="att-preview-close" type="button" class="btn btn-ghost">Cancel</button>
+        </div>
       </div>
       <div id="att-preview-list" class="att-preview-list"></div>
       <input id="att-preview-caption" type="text" maxlength="500" placeholder="Add a caption (optional)..." />
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
         <button id="att-preview-send" type="button" class="btn btn-primary">Send</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Pre-Send Image Editor Modal -->
+  <div id="img-editor-modal" class="modal-backdrop" hidden>
+    <div class="modal-card img-editor-card" role="dialog" aria-modal="true" aria-labelledby="img-ed-title">
+      <div class="modal-sticky-header">
+        <h2 id="img-ed-title" class="section-title" style="margin:0;">Edit Photo</h2>
+        <button id="img-ed-cancel" type="button" class="btn btn-ghost">Cancel</button>
+      </div>
+      <div class="img-editor-toolbar">
+        <button type="button" class="btn btn-mini img-editor-tool-btn active" data-edtool="draw">✏️ Draw</button>
+        <button type="button" class="btn btn-mini img-editor-tool-btn" data-edtool="crop">✂️ Crop</button>
+        <button type="button" class="btn btn-mini img-editor-tool-btn" data-edtool="text">🔤 Text</button>
+        <span style="display:inline-flex;gap:4px;margin-left:auto;align-items:center;">
+          <button type="button" class="editor-color-dot active" data-edcolor="#ff3b30" style="background:#ff3b30;" aria-label="Red"></button>
+          <button type="button" class="editor-color-dot" data-edcolor="#0084ff" style="background:#0084ff;" aria-label="Blue"></button>
+          <button type="button" class="editor-color-dot" data-edcolor="#34c759" style="background:#34c759;" aria-label="Green"></button>
+          <button type="button" class="editor-color-dot" data-edcolor="#ffcc00" style="background:#ffcc00;" aria-label="Yellow"></button>
+          <button type="button" class="editor-color-dot" data-edcolor="#ffffff" style="background:#ffffff;border:1px solid #999;" aria-label="White"></button>
+          <input id="img-ed-size" type="range" min="2" max="20" value="5" style="width:70px;" aria-label="Brush size" />
+        </span>
+      </div>
+      <div id="img-ed-crop-bar" class="img-editor-toolbar" hidden>
+        <button type="button" class="btn btn-ghost" data-crop-aspect="0">Free</button>
+        <button type="button" class="btn btn-ghost" data-crop-aspect="1">1:1</button>
+        <button type="button" class="btn btn-ghost" data-crop-aspect="1.333">4:3</button>
+        <button type="button" class="btn btn-ghost" data-crop-aspect="1.777">16:9</button>
+        <button id="img-ed-crop-apply" type="button" class="btn btn-primary">Apply Crop</button>
+      </div>
+      <div id="img-ed-text-bar" class="img-editor-toolbar" hidden>
+        <input id="img-ed-text-input" type="text" maxlength="60" placeholder="Enter text, then click image..." style="flex:1;" />
+      </div>
+      <div class="img-editor-stage">
+        <canvas id="img-editor-canvas" class="img-editor-canvas"></canvas>
+      </div>
+      <div style="display:flex;justify-content:space-between;gap:8px;">
+        <button id="img-ed-reset" type="button" class="btn">Reset</button>
+        <button id="img-ed-apply" type="button" class="btn btn-primary">Apply &amp; Save</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Create Poll Modal -->
+  <div id="poll-create-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="poll-create-title" style="max-width:440px;">
+      <div class="modal-sticky-header">
+        <h2 id="poll-create-title" class="section-title" style="margin:0;">Create Poll</h2>
+        <button id="poll-create-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <form id="poll-create-form" class="stack-sm">
+        <input id="poll-question-input" type="text" maxlength="200" placeholder="Ask a question..." required />
+        <div id="poll-options-list" class="stack-xs"></div>
+        <button id="poll-add-option-btn" type="button" class="btn">+ Add option</button>
+        <label class="checkbox-row">
+          <input id="poll-allow-multiple" type="checkbox" />
+          <span>Allow multiple answers</span>
+        </label>
+        <button type="submit" class="btn btn-primary touch-target">Create Poll</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Share Location Modal -->
+  <div id="location-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="loc-modal-title" style="max-width:420px;">
+      <div class="modal-sticky-header">
+        <h2 id="loc-modal-title" class="section-title" style="margin:0;">Share Location</h2>
+        <button id="location-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <form id="location-form" class="stack-sm">
+        <button id="loc-use-gps-btn" type="button" class="btn">📡 Use Current GPS</button>
+        <p id="loc-gps-status" class="muted" style="font-size:12px;margin:0;"></p>
+        <input id="loc-label-input" type="text" maxlength="120" placeholder="Place label (e.g. Dhaka Coffee House)" />
+        <div style="display:flex;gap:8px;">
+          <input id="loc-lat-input" type="number" step="any" min="-90" max="90" placeholder="Latitude" required style="flex:1;" />
+          <input id="loc-lng-input" type="number" step="any" min="-180" max="180" placeholder="Longitude" required style="flex:1;" />
+        </div>
+        <button type="submit" class="btn btn-primary touch-target">Send Location</button>
+      </form>
     </div>
   </div>
 
