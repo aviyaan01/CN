@@ -1,5 +1,6 @@
 /* Design tokens for NetChat (Phase 11) */
 :root {
+  color-scheme: dark;
   /* Dark theme (default) */
   --bg: #0A0E1A;
   --surface-1: #111827;
@@ -59,19 +60,23 @@
 }
 
 [data-theme="light"] {
+  color-scheme: light;
   --bg: #F6F7FB;
   --surface-1: #FFFFFF;
   --surface-2: #F1F5F9;
-  --surface-glass: rgba(255, 255, 255, 0.85);
+  --surface-glass: rgba(255, 255, 255, 0.88);
   --border: #E2E8F0;
   --border-strong: #CBD5E1;
   --text: #0F172A;
-  --muted: #64748B;
+  --muted: #475569;
 
-  --accent: #0284C7;
-  --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.06);
-  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.08);
-  --shadow-lg: 0 18px 48px rgba(15, 23, 42, 0.12);
+  --accent: #0369A1;
+  --success: #047857;
+  --warning: #B45309;
+  --danger: #DC2626;
+  --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.08);
+  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.12);
+  --shadow-lg: 0 18px 48px rgba(15, 23, 42, 0.18);
 }
 
 /* Presenter mode: larger readable UI and masked sensitive inputs */

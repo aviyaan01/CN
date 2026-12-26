@@ -16,13 +16,17 @@ export function wsUrl(path) {
   return `${protocol}//${window.location.host}${path}`;
 }
 
-export function applyTheme(theme) {
+export function applyTheme(theme, persist = true) {
   const isLight = theme === "light";
-  document.documentElement.setAttribute("data-theme", isLight ? "light" : "dark");
-  try {
-    localStorage.setItem(THEME_KEY, isLight ? "light" : "dark");
-  } catch {
-    // Ignore storage restrictions
+  const resolved = isLight ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", resolved);
+  document.documentElement.style.colorScheme = resolved;
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_KEY, resolved);
+    } catch {
+      // Ignore storage restrictions
+    }
   }
   const btn = document.getElementById("theme-toggle");
   if (btn) {
@@ -31,6 +35,7 @@ export function applyTheme(theme) {
   }
 }
 
+let _themeMediaListenerBound = false;
 export function initTheme() {
   let saved = null;
   try {
@@ -38,15 +43,27 @@ export function initTheme() {
   } catch {
     saved = null;
   }
-  if (!saved && window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
-    saved = "light";
+  const hasSaved = saved === "light" || saved === "dark";
+  const sysLight = Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches);
+  applyTheme(hasSaved ? saved : (sysLight ? "light" : "dark"), false);
+
+  if (!_themeMediaListenerBound && window.matchMedia) {
+    _themeMediaListenerBound = true;
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    const onSysChange = (ev) => {
+      try {
+        const currentSaved = localStorage.getItem(THEME_KEY);
+        if (currentSaved === "light" || currentSaved === "dark") return;
+      } catch {}
+      applyTheme(ev.matches ? "light" : "dark", false);
+    };
+    if (typeof mq.addEventListener === "function") mq.addEventListener("change", onSysChange);
   }
-  applyTheme(saved === "light" ? "light" : "dark");
 }
 
 export function toggleTheme() {
   const current = document.documentElement.getAttribute("data-theme");
-  applyTheme(current === "light" ? "dark" : "light");
+  applyTheme(current === "light" ? "dark" : "light", true);
 }
 
 export function applyPresenter(on) {
@@ -74,20 +91,183 @@ export function initPresenter() {
 }
 
 let toastContainer = null;
-export function toast(message, kind = "info", durationMs = 3200) {
+const TOAST_ICONS = {
+  success: "✓",
+  error: "!",
+  warning: "⚠",
+  info: "i",
+};
+
+function ensureToastContainer() {
   if (!toastContainer) {
     toastContainer = document.createElement("div");
     toastContainer.className = "toast-container";
     toastContainer.setAttribute("aria-live", "polite");
+    toastContainer.setAttribute("aria-atomic", "false");
     document.body.appendChild(toastContainer);
   }
+  return toastContainer;
+}
+
+/**
+ * Unified accessible toast manager supporting status variants, dismiss button,
+ * progress indicator, and action/Undo callbacks.
+ */
+export function showToast(message, options = {}) {
+  const opts = typeof options === "string" ? { type: options } : (options || {});
+  const type = TOAST_ICONS[opts.type] ? opts.type : "info";
+  const duration = Number.isFinite(opts.duration) ? Math.max(0, Number(opts.duration)) : 3200;
+  const actionLabel = opts.actionLabel ? String(opts.actionLabel) : "";
+  const onAction = typeof opts.onAction === "function" ? opts.onAction : null;
+  const onExpire = typeof opts.onExpire === "function" ? opts.onExpire : null;
+
+  const container = ensureToastContainer();
+  while (container.children.length >= 5) {
+    const oldest = container.firstElementChild;
+    if (oldest) oldest.remove();
+    else break;
+  }
+
   const el = document.createElement("div");
-  el.className = `toast toast-${kind}`;
-  el.textContent = message;
-  toastContainer.appendChild(el);
-  setTimeout(() => {
-    el.remove();
-  }, durationMs);
+  el.className = `toast toast-${type}`;
+  el.setAttribute("role", type === "error" || type === "warning" ? "alert" : "status");
+
+  const icon = document.createElement("span");
+  icon.className = "toast-icon";
+  icon.setAttribute("aria-hidden", "true");
+  icon.textContent = TOAST_ICONS[type];
+
+  const body = document.createElement("span");
+  body.className = "toast-body";
+  body.textContent = String(message || "");
+
+  el.append(icon, body);
+
+  let settled = false;
+  let timerId = null;
+
+  const finish = (reason) => {
+    if (settled) return;
+    settled = true;
+    if (timerId) { clearTimeout(timerId); timerId = null; }
+    el.classList.add("toast-leaving");
+    setTimeout(() => el.remove(), 160);
+    if (reason === "expire" && onExpire) {
+      try { onExpire(); } catch {}
+    }
+  };
+
+  if (actionLabel && onAction) {
+    const actBtn = document.createElement("button");
+    actBtn.type = "button";
+    actBtn.className = "toast-action";
+    actBtn.textContent = actionLabel;
+    actBtn.addEventListener("click", () => {
+      if (settled) return;
+      settled = true;
+      if (timerId) { clearTimeout(timerId); timerId = null; }
+      el.classList.add("toast-leaving");
+      setTimeout(() => el.remove(), 120);
+      try { onAction(); } catch {}
+    });
+    el.appendChild(actBtn);
+  }
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "toast-close";
+  closeBtn.setAttribute("aria-label", "Dismiss notification");
+  closeBtn.textContent = "×";
+  closeBtn.addEventListener("click", () => finish("expire"));
+  el.appendChild(closeBtn);
+
+  if (duration > 0) {
+    const bar = document.createElement("span");
+    bar.className = "toast-progress";
+    bar.style.animationDuration = `${duration}ms`;
+    el.appendChild(bar);
+    timerId = setTimeout(() => finish("expire"), duration);
+  }
+
+  container.appendChild(el);
+  return {
+    dismiss: () => finish("expire"),
+    cancel: () => finish("cancel"),
+  };
+}
+
+export function toast(message, kind = "info", durationMs = 3200) {
+  return showToast(message, { type: kind, duration: durationMs });
+}
+
+// --- Inline field-level form validation helpers ---
+function _errorAnchorFor(inputEl) {
+  const pwWrap = inputEl.closest(".pw-row");
+  return pwWrap || inputEl;
+}
+
+export function setFieldError(inputEl, message) {
+  if (!inputEl) return;
+  const msg = String(message || "").trim();
+  if (!msg) { clearFieldError(inputEl); return; }
+  inputEl.classList.add("is-invalid");
+  inputEl.setAttribute("aria-invalid", "true");
+  const anchor = _errorAnchorFor(inputEl);
+  let errEl = anchor.parentElement?.querySelector(`.field-error[data-for="${inputEl.id}"]`);
+  if (!errEl) {
+    errEl = document.createElement("span");
+    errEl.className = "field-error";
+    errEl.setAttribute("role", "alert");
+    if (inputEl.id) {
+      errEl.dataset.for = inputEl.id;
+      errEl.id = `${inputEl.id}-error`;
+      inputEl.setAttribute("aria-describedby", errEl.id);
+    }
+    anchor.insertAdjacentElement("afterend", errEl);
+  }
+  errEl.textContent = msg;
+  errEl.hidden = false;
+}
+
+export function clearFieldError(inputEl) {
+  if (!inputEl) return;
+  inputEl.classList.remove("is-invalid");
+  inputEl.removeAttribute("aria-invalid");
+  const anchor = _errorAnchorFor(inputEl);
+  const errEl = anchor.parentElement?.querySelector(`.field-error[data-for="${inputEl.id}"]`);
+  if (errEl) {
+    errEl.textContent = "";
+    errEl.hidden = true;
+  }
+}
+
+export function clearFormErrors(formEl) {
+  if (!formEl) return;
+  formEl.querySelectorAll(".is-invalid").forEach((el) => {
+    el.classList.remove("is-invalid");
+    el.removeAttribute("aria-invalid");
+  });
+  formEl.querySelectorAll(".field-error").forEach((el) => {
+    el.textContent = "";
+    el.hidden = true;
+  });
+  formEl.querySelectorAll(".error-text").forEach((el) => {
+    el.textContent = "";
+    el.hidden = true;
+  });
+}
+
+export function bindClearErrorsOnInput(formEl) {
+  if (!formEl || formEl.dataset.errClearBound === "1") return;
+  formEl.dataset.errClearBound = "1";
+  const handler = (e) => {
+    const t = e.target;
+    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) {
+      clearFieldError(t);
+    }
+  };
+  formEl.addEventListener("input", handler);
+  formEl.addEventListener("change", handler);
 }
 
 export function confirmModal({ title, body, confirmText = "Confirm", danger = false }) {

@@ -1,6 +1,7 @@
 /* Messenger Visual Design Tokens & Chat Theme Presets */
 
 :root {
+  color-scheme: dark;
   /* OLED Dark Mode (default) */
   --bg: #000000;
   --surface-1: #121212;
@@ -34,15 +35,19 @@
 }
 
 [data-theme="light"] {
+  color-scheme: light;
   --bg: #FFFFFF;
   --surface-1: #FFFFFF;
   --surface-2: #F0F2F5;
   --surface-3: #E4E6EB;
-  --surface-glass: rgba(255, 255, 255, 0.92);
-  --border: rgba(0, 0, 0, 0.08);
-  --border-strong: rgba(0, 0, 0, 0.14);
+  --surface-glass: rgba(255, 255, 255, 0.94);
+  --border: rgba(0, 0, 0, 0.1);
+  --border-strong: rgba(0, 0, 0, 0.16);
   --text: #050505;
-  --muted: #65676B;
+  --muted: #52555A;
+  --success: #047857;
+  --warning: #B45309;
+  --danger: #DC2626;
 
   --msg-in-bg: #E4E6EB;
   --msg-in-text: #050505;
