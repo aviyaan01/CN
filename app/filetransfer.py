@@ -208,6 +208,49 @@ def _cloud_config() -> tuple[str, str, str]:
     return url, key, bucket
 
 
+def apply_cloudinary_transforms(
+    url: str | None,
+    *,
+    kind: str = "image",
+    transforms: str = "f_auto,q_auto",
+) -> str:
+    """Inject Cloudinary CDN delivery transforms (f_auto,q_auto) idempotently.
+
+    Only transforms HTTPS/HTTP URLs served from res.cloudinary.com for image/video
+    assets using the /upload/ delivery segment. Non-Cloudinary and raw URLs are
+    returned unchanged.
+    """
+    raw = (url or "").strip()
+    if not raw or not transforms or kind not in {"image", "video", "avatar", "photo"}:
+        return raw
+    from urllib.parse import urlparse
+
+    parsed = urlparse(raw)
+    if parsed.scheme not in {"http", "https"}:
+        return raw
+    host = (parsed.hostname or "").lower()
+    if host != "res.cloudinary.com":
+        return raw
+    if "/raw/upload/" in parsed.path:
+        return raw
+    marker = "/upload/"
+    idx = parsed.path.find(marker)
+    if idx == -1:
+        return raw
+    after = parsed.path[idx + len(marker) :]
+    first_seg = after.split("/", 1)[0] if after else ""
+    if "f_auto" in first_seg and "q_auto" in first_seg:
+        return raw
+    prefix = parsed.path[: idx + len(marker)]
+    new_path = f"{prefix}{transforms.strip('/')}/{after.lstrip('/')}"
+    rebuilt = f"{parsed.scheme}://{parsed.netloc}{new_path}"
+    if parsed.query:
+        rebuilt = f"{rebuilt}?{parsed.query}"
+    if parsed.fragment:
+        rebuilt = f"{rebuilt}#{parsed.fragment}"
+    return rebuilt
+
+
 def use_cloud_storage() -> bool:
     """Return True when Supabase Storage credentials are configured."""
     url, key, bucket = _cloud_config()

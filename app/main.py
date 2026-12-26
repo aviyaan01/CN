@@ -13,6 +13,8 @@ import hashlib
 import hmac
 import io
 from pathlib import Path
+import hashlib
+import re
 import secrets
 import socket
 import threading
@@ -20,9 +22,15 @@ import time
 from typing import Any
 from urllib.parse import urlparse
 
+try:  # Optional Brotli compression when package is installed
+    import brotli as _brotli
+except ImportError:  # pragma: no cover - gzip remains always enabled
+    _brotli = None
+
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -46,6 +54,7 @@ from app.db import init_db
 from app.events import get_app_logs, get_events, log_app, subscribe, unsubscribe
 from app.filetransfer import (
     INLINE_SAFE_MIMES,
+    apply_cloudinary_transforms,
     cleanup_stale_parts,
     create_cloud_signed_url,
     create_signed_file_token,
@@ -472,7 +481,7 @@ def require_role(*allowed_roles: str):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialize SQLite, RSA keys, heartbeat, and optional TCP server on boot."""
+    """Initialize DB pool/schema, RSA keys, heartbeat, and optional TCP server on boot."""
     init_db()
     load_or_create_server_key()
     cleanup_stale_parts(3600)
@@ -480,17 +489,123 @@ async def lifespan(app: FastAPI):
     if ENABLE_TCP_SERVER:
         tcp_thread = threading.Thread(target=start_server, daemon=True, name="tcp-server")
         tcp_thread.start()
-    yield
+    try:
+        yield
+    finally:
+        db.close_connections()
 
 
 app = FastAPI(title="NetChat", lifespan=lifespan)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=FRONTEND_ORIGINS,
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
-)
+_STATIC_ROOT_RESOLVED = STATIC_DIR.resolve()
+_ASSET_HASH_CACHE: dict[str, tuple[int, int, str]] = {}
+_HTML_CACHE: dict[str, tuple[tuple[Any, ...], str, str]] = {}
+_ASSET_URL_RE = re.compile(r'((?:href|src)=")(/static/[^"?#]+)(?:\?[^"]*)?(")')
+_COMPRESSIBLE_PREFIXES = ("text/", "application/javascript", "application/json", "image/svg+xml")
+
+
+def _asset_version(static_url: str) -> str:
+    """Return short content SHA-256 hash cached by (mtime_ns, size) for a /static/* asset."""
+    rel = static_url.removeprefix("/static/").lstrip("/")
+    target = (STATIC_DIR / rel).resolve()
+    try:
+        if not target.is_relative_to(_STATIC_ROOT_RESOLVED) or not target.is_file():
+            return ""
+        st = target.stat()
+    except OSError:
+        return ""
+    cached = _ASSET_HASH_CACHE.get(rel)
+    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()[:8]
+    _ASSET_HASH_CACHE[rel] = (st.st_mtime_ns, st.st_size, digest)
+    return digest
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """RFC 9110 weak comparison for If-None-Match header values."""
+    if not if_none_match:
+        return False
+    norm_etag = etag.removeprefix("W/").strip()
+    for part in if_none_match.split(","):
+        tok = part.strip()
+        if tok == "*":
+            return True
+        if tok.removeprefix("W/").strip() == norm_etag:
+            return True
+    return False
+
+
+def _serve_versioned_html(filename: str, request: Request) -> Response:
+    """Serve HTML with ?v=<hash> cache-busted /static/* URLs, ETag, and 304 support."""
+    path = STATIC_DIR / filename
+    raw_bytes = path.read_bytes()
+    st = path.stat()
+    raw_html = raw_bytes.decode("utf-8")
+
+    versions: dict[str, str] = {}
+
+    def _repl(match: re.Match[str]) -> str:
+        prefix, url, suffix = match.group(1), match.group(2), match.group(3)
+        ver = _asset_version(url)
+        if ver:
+            versions[url] = ver
+            return f"{prefix}{url}?v={ver}{suffix}"
+        return match.group(0)
+
+    cache_sig = (st.st_mtime_ns, st.st_size)
+    cached = _HTML_CACHE.get(filename)
+    # Recompute quickly if HTML or any referenced asset hash changed
+    html_out = _ASSET_URL_RE.sub(_repl, raw_html)
+    ver_sig = (cache_sig, tuple(sorted(versions.items())))
+    if cached and cached[0] == ver_sig:
+        etag = cached[1]
+        html_out = cached[2]
+    else:
+        etag = f'W/"{hashlib.sha256(html_out.encode("utf-8")).hexdigest()[:16]}"'
+        _HTML_CACHE[filename] = (ver_sig, etag, html_out)
+
+    headers = {
+        "Cache-Control": "no-cache, must-revalidate",
+        "ETag": etag,
+        "Vary": "Accept-Encoding",
+    }
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    return HTMLResponse(content=html_out, headers=headers)
+
+
+@app.middleware("http")
+async def static_cache_and_etag(request: Request, call_next):
+    """Apply ETag/304 and immutable/revalidated Cache-Control headers for /static/*."""
+    path = request.url.path
+    if request.method in {"GET", "HEAD"} and path.startswith("/static/"):
+        rel = path.removeprefix("/static/").lstrip("/")
+        try:
+            target = (STATIC_DIR / rel).resolve()
+            is_valid = target.is_relative_to(_STATIC_ROOT_RESOLVED) and target.is_file()
+        except OSError:
+            is_valid = False
+        if is_valid:
+            st = target.stat()
+            etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+            is_versioned = bool(request.query_params.get("v"))
+            cache_ctrl = (
+                "public, max-age=31536000, immutable"
+                if is_versioned
+                else "public, max-age=3600, stale-while-revalidate=86400"
+            )
+            if _etag_matches(request.headers.get("if-none-match"), etag):
+                return Response(
+                    status_code=304,
+                    headers={"ETag": etag, "Cache-Control": cache_ctrl, "Vary": "Accept-Encoding"},
+                )
+            response = await call_next(request)
+            response.headers["ETag"] = etag
+            response.headers["Cache-Control"] = cache_ctrl
+            response.headers.setdefault("Vary", "Accept-Encoding")
+            return response
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -504,6 +619,8 @@ async def add_security_headers(request: Request, call_next):
         parsed_supa = urlparse(supa_url)
         if parsed_supa.scheme and parsed_supa.netloc:
             extra_origins.append(f"{parsed_supa.scheme}://{parsed_supa.netloc}")
+    if (_config.CLOUDINARY_CLOUD_NAME or "").strip():
+        extra_origins.append("https://res.cloudinary.com")
     connect_src = " ".join(["'self'", "ws:", "wss:", *extra_origins])
     media_src = " ".join(["'self'", "blob:", *extra_origins])
     img_src = " ".join(["'self'", "data:", "blob:", *extra_origins])
@@ -513,6 +630,42 @@ async def add_security_headers(request: Request, call_next):
         f"font-src 'self' https://fonts.gstatic.com; img-src {img_src}; media-src {media_src}; connect-src {connect_src};",
     )
     return response
+
+
+if _brotli is not None:  # Optional Brotli negotiation (prefers br over gzip when installed)
+    @app.middleware("http")
+    async def optional_brotli_compression(request: Request, call_next):
+        response = await call_next(request)
+        if (
+            request.url.path == "/health"
+            or "content-encoding" in response.headers
+            or "br" not in (request.headers.get("accept-encoding") or "").lower()
+            or response.status_code in {204, 304}
+        ):
+            return response
+        ctype = (response.headers.get("content-type") or "").lower()
+        if not any(ctype.startswith(p) for p in _COMPRESSIBLE_PREFIXES):
+            return response
+        body_chunks = [chunk async for chunk in response.body_iterator]
+        raw = b"".join(body_chunks)
+        if len(raw) < 500:
+            return Response(content=raw, status_code=response.status_code, headers=dict(response.headers))
+        comp = _brotli.compress(raw, quality=4)
+        hdrs = dict(response.headers)
+        hdrs.pop("content-length", None)
+        hdrs["Content-Encoding"] = "br"
+        hdrs["Vary"] = "Accept-Encoding"
+        return Response(content=comp, status_code=response.status_code, headers=hdrs)
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=FRONTEND_ORIGINS,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+# Outermost gzip compression fallback (handles JS/CSS/HTML/JSON >= 500B when br is absent)
+app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
 
 
 def _is_ws_origin_allowed(websocket: WebSocket) -> bool:
@@ -539,41 +692,41 @@ def health() -> dict[str, str]:
 
 
 @app.get("/")
-def chat_page() -> FileResponse:
-    """Serve the browser chat UI."""
-    return FileResponse(STATIC_DIR / "index.html")
+def chat_page(request: Request) -> Response:
+    """Serve the browser chat UI with versioned static asset URLs."""
+    return _serve_versioned_html("index.html", request)
 
 
 @app.get("/lifecycle")
-def lifecycle_page() -> FileResponse:
+def lifecycle_page(request: Request) -> Response:
     """Serve the Socket Lifecycle Panel HTML page."""
-    return FileResponse(STATIC_DIR / "lifecycle.html")
+    return _serve_versioned_html("lifecycle.html", request)
 
 
 @app.get("/dashboard")
-def dashboard_page() -> FileResponse:
+def dashboard_page(request: Request) -> Response:
     """Serve the Admin Network Dashboard HTML page."""
-    return FileResponse(STATIC_DIR / "dashboard.html")
+    return _serve_versioned_html("dashboard.html", request)
 
 
 @app.get("/architecture")
-def architecture_page() -> FileResponse:
+def architecture_page(request: Request) -> Response:
     """Serve the NetChat architecture diagram page."""
-    return FileResponse(STATIC_DIR / "architecture.html")
+    return _serve_versioned_html("architecture.html", request)
 
 
 @app.get("/network-lab")
-def network_lab_page() -> FileResponse:
+def network_lab_page(request: Request) -> Response:
     """Serve the admin-only Network Lab diagnostics page."""
     if not ENABLE_NETWORK_TOOLS:
         raise HTTPException(status_code=404, detail="Network tools disabled")
-    return FileResponse(STATIC_DIR / "network-lab.html")
+    return _serve_versioned_html("network-lab.html", request)
 
 
 @app.get("/admin")
-def admin_page() -> FileResponse:
+def admin_page(request: Request) -> Response:
     """Serve the NetChat Admin Panel HTML page."""
-    return FileResponse(STATIC_DIR / "admin.html")
+    return _serve_versioned_html("admin.html", request)
 
 
 def _client_ip(request: Request) -> str:
@@ -3013,12 +3166,15 @@ def download_protected_file(
         )
         if not signed_url:
             raise HTTPException(status_code=502, detail="Could not generate download URL")
+        if is_inline:
+            media_kind = "video" if mime.startswith("video/") else "image"
+            signed_url = apply_cloudinary_transforms(signed_url, kind=media_kind)
         return RedirectResponse(
             url=signed_url,
             status_code=307,
             headers={
                 "X-Content-Type-Options": "nosniff",
-                "Cache-Control": "private, max-age=60",
+                "Cache-Control": "private, max-age=300",
             },
         )
 

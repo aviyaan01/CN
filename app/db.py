@@ -93,6 +93,9 @@ def _get_pg_pool():
             min_size=1,
             max_size=5,
             timeout=10.0,
+            max_idle=300.0,
+            max_lifetime=1800.0,
+            reconnect_timeout=15.0,
             open=True,
             check=ConnectionPool.check_connection,
             kwargs=conn_kwargs,
@@ -202,11 +205,71 @@ def _turso_result_to_value(res: Any, fetch: str) -> Any:
     return None
 
 
+_sqlite_conn: sqlite3.Connection | None = None
+_sqlite_conn_path: str | None = None
+
+
 def _connect_sqlite() -> sqlite3.Connection:
-    """Open a SQLite connection with row dictionary access."""
-    conn = sqlite3.connect(DB_PATH)
+    """Open a SQLite connection tuned for WAL concurrency and row dict access."""
+    conn = sqlite3.connect(DB_PATH, timeout=5.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA cache_size=-16000")
+        conn.execute("PRAGMA temp_store=MEMORY")
+    except sqlite3.Error:
+        pass
     return conn
+
+
+def _get_sqlite_conn() -> sqlite3.Connection:
+    """Return a reusable singleton SQLite connection keyed by resolved DB_PATH.
+
+    Caller must hold `_db_lock`. Automatically swaps and closes the previous
+    connection when DB_PATH changes (e.g. during isolated pytest runs).
+    """
+    global _sqlite_conn, _sqlite_conn_path
+    resolved = str(Path(DB_PATH).resolve()) if DB_PATH and DB_PATH != ":memory:" else DB_PATH
+    if _sqlite_conn is not None and _sqlite_conn_path == resolved:
+        return _sqlite_conn
+    if _sqlite_conn is not None:
+        try:
+            _sqlite_conn.close()
+        except Exception:
+            pass
+        _sqlite_conn = None
+        _sqlite_conn_path = None
+    _sqlite_conn = _connect_sqlite()
+    _sqlite_conn_path = resolved
+    return _sqlite_conn
+
+
+def _reset_sqlite_conn() -> None:
+    """Close and clear the cached SQLite connection safely."""
+    global _sqlite_conn, _sqlite_conn_path
+    with _db_lock:
+        if _sqlite_conn is not None:
+            try:
+                _sqlite_conn.close()
+            except Exception:
+                pass
+            _sqlite_conn = None
+        _sqlite_conn_path = None
+
+
+@atexit.register
+def _close_sqlite_conn() -> None:
+    """Close the singleton SQLite connection cleanly before shutdown."""
+    _reset_sqlite_conn()
+
+
+def close_connections() -> None:
+    """Gracefully close all active DB pools/clients (called in FastAPI lifespan shutdown)."""
+    _reset_pg_pool()
+    _reset_turso_client()
+    _reset_sqlite_conn()
 
 
 def _run_query(
@@ -253,21 +316,34 @@ def _run_query(
                     raise
     else:
         with _db_lock:
-            with _connect_sqlite() as conn:
-                cur = conn.execute(sql, params)
-                if fetch == "one":
-                    row = cur.fetchone()
-                    res = dict(row) if row is not None else None
-                elif fetch == "all":
-                    res = [dict(r) for r in cur.fetchall()]
-                elif fetch == "rowcount":
-                    res = cur.rowcount
-                elif fetch == "lastrowid":
-                    res = cur.lastrowid
-                else:
-                    res = None
-                conn.commit()
-                return res
+            for attempt in range(2):
+                conn = _get_sqlite_conn()
+                try:
+                    cur = conn.execute(sql, params)
+                    if fetch == "one":
+                        row = cur.fetchone()
+                        res = dict(row) if row is not None else None
+                    elif fetch == "all":
+                        res = [dict(r) for r in cur.fetchall()]
+                    elif fetch == "rowcount":
+                        res = cur.rowcount
+                    elif fetch == "lastrowid":
+                        res = cur.lastrowid
+                    else:
+                        res = None
+                    conn.commit()
+                    return res
+                except sqlite3.ProgrammingError as exc:
+                    if attempt == 0 and "closed" in str(exc).lower():
+                        global _sqlite_conn, _sqlite_conn_path
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        _sqlite_conn = None
+                        _sqlite_conn_path = None
+                        continue
+                    raise
 
 
 def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
@@ -875,22 +951,42 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
             exec_fn("ALTER TABLE messages ALTER COLUMN text DROP NOT NULL")
 
     exec_fn("CREATE INDEX IF NOT EXISTS idx_messages_conv_id ON messages (conversation_id, id)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_messages_conv_ts ON messages (conversation_id, ts DESC)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON messages (sender_id, id DESC)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_messages_pinned ON messages (conversation_id, pinned_at)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_messages_expires ON messages (expires_at)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_messages_vanish ON messages (conversation_id, is_vanish)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_conv_members_user_conv ON conversation_members (user_id, archived, pinned)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_conv_members_user_req ON conversation_members (user_id, is_request)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_msg_receipts_user ON message_receipts (user_id, read_at)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_reactions_user ON reactions (user_id, created_at DESC)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_message_edits_msg ON message_edits (message_id, edited_at DESC)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_message_hidden_msg ON message_hidden (message_id, user_id)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_users_display_name ON users (display_name)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_contacts_contact_uid ON contacts (contact_user_id)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_relationships_user ON relationships (user_id, status)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_relationships_target ON relationships (target_user_id, status)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_blocks_blocked ON blocks (blocked_id)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_restricted_target ON restricted_users (target_user_id)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_user_reports_status ON user_reports (status, created_at DESC)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_user_reports_reporter ON user_reports (reporter_id, created_at DESC)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_user_keys_uid ON user_keys (user_id, revoked_at)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_files_conv ON files (conversation_id, created_at DESC)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_files_msg ON files (message_id)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_files_uploader_created ON files (uploader_id, created_at DESC)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_msg_att_conv ON message_attachments (conversation_id, created_at DESC)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_shared_albums_conv ON shared_albums (conversation_id, created_at DESC)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_shared_album_items_att ON shared_album_items (attachment_id)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_polls_conv ON polls (conversation_id, created_at DESC)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_poll_opts_poll ON poll_options (poll_id, sort_order)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_poll_votes_poll ON poll_votes (poll_id)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_poll_votes_user ON poll_votes (poll_id, user_id)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_calls_conv_started ON calls (conversation_id, started_at DESC)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_calls_initiator_started ON calls (initiator_id, started_at DESC)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_stories_expires ON stories (expires_at, author_id)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_story_views_viewer ON story_views (viewer_id, story_id)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_notes_expires ON user_notes (expires_at)")
-    exec_fn("CREATE INDEX IF NOT EXISTS idx_messages_expires ON messages (expires_at)")
-    exec_fn("CREATE INDEX IF NOT EXISTS idx_messages_vanish ON messages (conversation_id, is_vanish)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions (expires_at)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_user_devices_uid ON user_devices (user_id, is_revoked)")
 
 

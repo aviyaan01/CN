@@ -114,6 +114,11 @@ SUPABASE_STORAGE_BUCKET: str = (
     os.getenv("SUPABASE_STORAGE_BUCKET", "netchat-uploads").strip() or "netchat-uploads"
 )
 
+# Optional Cloudinary CDN configuration (for f_auto,q_auto media delivery transforms)
+CLOUDINARY_CLOUD_NAME: str = os.getenv("CLOUDINARY_CLOUD_NAME", "").strip()
+CLOUDINARY_API_KEY: str = os.getenv("CLOUDINARY_API_KEY", "").strip()
+CLOUDINARY_API_SECRET: str = os.getenv("CLOUDINARY_API_SECRET", "").strip()
+
 # Comma-separated frontend origins for CORS & WebSocket checks (empty = same origin only)
 FRONTEND_ORIGINS: list[str] = [
     o.strip().rstrip("/")
