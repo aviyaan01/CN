@@ -582,6 +582,103 @@ export function createPrivacySyncController(deps) {
         await refreshBackupStatus();
       }
     });
+
+    // Two-Factor Authentication (TOTP + hashed recovery codes)
+    const tfaSetupBtn = document.getElementById("tfa-setup-btn");
+    const tfaSetupPanel = document.getElementById("tfa-setup-panel");
+    const tfaSecretBox = document.getElementById("tfa-secret-display");
+    const tfaEnableForm = document.getElementById("tfa-enable-form");
+    const tfaDisableForm = document.getElementById("tfa-disable-form");
+    const tfaRecWrap = document.getElementById("tfa-recovery-wrap");
+    const tfaRecBox = document.getElementById("tfa-recovery-box");
+
+    bindClearErrorsOnInput(tfaEnableForm);
+    bindClearErrorsOnInput(tfaDisableForm);
+
+    tfaSetupBtn?.addEventListener("click", async () => {
+      const r = await apiFetch("/v1/security/2fa/setup", { method: "POST" });
+      if (r.ok) {
+        const d = await r.json();
+        if (tfaSecretBox) tfaSecretBox.textContent = d.secret || "";
+        if (tfaSetupPanel) tfaSetupPanel.hidden = false;
+        if (tfaRecWrap) tfaRecWrap.hidden = true;
+        document.getElementById("tfa-code-input")?.focus();
+      } else {
+        const e = await r.json().catch(() => ({}));
+        toast(e.detail || "Could not start 2FA setup", "error");
+      }
+    });
+
+    tfaEnableForm?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      clearFormErrors(tfaEnableForm);
+      const codeEl = document.getElementById("tfa-code-input");
+      const code = (codeEl?.value || "").trim().replace(/\s+/g, "");
+      if (!/^\d{6}$/.test(code)) {
+        setFieldError(codeEl, "Enter the 6-digit code from your authenticator app.");
+        return;
+      }
+      const r = await apiFetch("/v1/security/2fa/enable", {
+        method: "POST",
+        body: JSON.stringify({ code }),
+      });
+      if (r.ok) {
+        const d = await r.json();
+        if (codeEl) codeEl.value = "";
+        if (tfaSetupPanel) tfaSetupPanel.hidden = true;
+        if (tfaRecBox && Array.isArray(d.recovery_codes)) {
+          tfaRecBox.textContent = d.recovery_codes.join("\n");
+          if (tfaRecWrap) tfaRecWrap.hidden = false;
+        }
+        toast("2FA enabled — save your recovery codes!", "success");
+        await refresh2faStatus();
+      } else {
+        const err = await r.json().catch(() => ({}));
+        setFieldError(codeEl, err.detail || "Invalid authenticator code.");
+      }
+    });
+
+    tfaDisableForm?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      clearFormErrors(tfaDisableForm);
+      const codeEl = document.getElementById("tfa-disable-code");
+      const code = (codeEl?.value || "").trim();
+      if (!code) {
+        setFieldError(codeEl, "Enter a 6-digit or recovery code to disable 2FA.");
+        return;
+      }
+      const r = await apiFetch("/v1/security/2fa/disable", {
+        method: "POST",
+        body: JSON.stringify({ code }),
+      });
+      if (r.ok) {
+        if (codeEl) codeEl.value = "";
+        if (tfaRecWrap) tfaRecWrap.hidden = true;
+        toast("Two-factor authentication disabled", "info");
+        await refresh2faStatus();
+      } else {
+        const err = await r.json().catch(() => ({}));
+        setFieldError(codeEl, err.detail || "Invalid 2FA or recovery code.");
+      }
+    });
+  }
+
+  async function refresh2faStatus() {
+    const lbl = document.getElementById("tfa-status-label");
+    const setupBtn = document.getElementById("tfa-setup-btn");
+    const disableForm = document.getElementById("tfa-disable-form");
+    const setupPanel = document.getElementById("tfa-setup-panel");
+    if (!lbl) return;
+    try {
+      const r = await apiFetch("/v1/security/2fa");
+      if (!r.ok) return;
+      const d = await r.json();
+      const on = Boolean(d.enabled);
+      lbl.textContent = on ? `Enabled (${d.recovery_codes_remaining || 0} recovery codes left)` : "Disabled";
+      if (setupBtn) setupBtn.hidden = on;
+      if (disableForm) disableForm.hidden = !on;
+      if (on && setupPanel) setupPanel.hidden = true;
+    } catch {}
   }
 
   return {
@@ -591,6 +688,7 @@ export function createPrivacySyncController(deps) {
     refreshDevicesPanel,
     refreshBackupStatus,
     refreshAppLockStatus,
+    refresh2faStatus,
     lockApp,
     onLogout,
   };

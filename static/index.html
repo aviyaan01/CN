@@ -53,6 +53,11 @@
             <button id="login-pw-toggle" type="button" class="btn btn-ghost" aria-label="Show password">Show</button>
           </div>
         </div>
+        <div id="login-2fa-wrap" class="field-group" hidden>
+          <label class="field-label" for="login-2fa-code">Authenticator or Recovery Code</label>
+          <input id="login-2fa-code" type="text" inputmode="text" autocomplete="one-time-code" maxlength="16" placeholder="6-digit code or XXXX-XXXX" />
+          <span class="field-hint">Enter the code from Google Authenticator / Authy, or a recovery code.</span>
+        </div>
         <label class="checkbox-row">
           <input id="login-remember" type="checkbox" checked />
           <span>Remember me on this device</span>
@@ -507,6 +512,40 @@
               </div>
               <button type="submit" class="btn btn-primary touch-target">Save App Lock</button>
             </form>
+          </div>
+
+          <!-- Two-Factor Authentication Card (TOTP + Recovery Codes) -->
+          <div class="card settings-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <h3 class="section-title" style="margin:0;">Two-Factor Authentication (2FA)</h3>
+              <span id="tfa-status-label" class="muted" style="font-size:12px;">Disabled</span>
+            </div>
+            <p class="muted" style="font-size:12px;">Protect your account with Google Authenticator or Authy (TOTP) plus one-time hashed recovery codes.</p>
+            <div class="stack-sm" style="margin-top:10px;">
+              <button id="tfa-setup-btn" type="button" class="btn btn-primary touch-target">Enable 2FA</button>
+              <div id="tfa-setup-panel" class="stack-sm" hidden>
+                <div class="muted" style="font-size:12px;">Add this setup key to Google Authenticator or Authy:</div>
+                <div id="tfa-secret-display" class="recovery-key-box"></div>
+                <form id="tfa-enable-form" class="stack-sm">
+                  <div class="field-group">
+                    <label class="field-label" for="tfa-code-input">6-Digit Verification Code</label>
+                    <input id="tfa-code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code" />
+                  </div>
+                  <button type="submit" class="btn btn-primary touch-target">Verify &amp; Activate 2FA</button>
+                </form>
+              </div>
+              <div id="tfa-recovery-wrap" class="stack-xs" hidden>
+                <div style="font-size:12px;font-weight:600;color:var(--warning);">Save these one-time recovery codes now (shown once):</div>
+                <div id="tfa-recovery-box" class="recovery-key-box"></div>
+              </div>
+              <form id="tfa-disable-form" class="stack-sm" hidden>
+                <div class="field-group">
+                  <label class="field-label" for="tfa-disable-code">Confirm 6-digit or recovery code to disable</label>
+                  <input id="tfa-disable-code" type="text" maxlength="16" placeholder="123456 or XXXX-XXXX" autocomplete="one-time-code" />
+                </div>
+                <button type="submit" class="btn btn-danger touch-target">Disable 2FA</button>
+              </form>
+            </div>
           </div>
 
           <!-- Encryption Card (Phase B) -->

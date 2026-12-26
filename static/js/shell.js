@@ -492,7 +492,14 @@ function initAuthHandlers() {
   bindPwToggle("reg-pw-toggle", "reg-password");
 
   const loginFormEl = document.getElementById("login-form");
+  const login2faWrap = document.getElementById("login-2fa-wrap");
+  const login2faInput = document.getElementById("login-2fa-code");
+  let pending2faChallenge = null;
   bindClearErrorsOnInput(loginFormEl);
+  document.getElementById("login-username").addEventListener("input", () => {
+    pending2faChallenge = null;
+    if (login2faWrap) login2faWrap.hidden = true;
+  });
   loginFormEl.onsubmit = async (e) => {
     e.preventDefault();
     clearFormErrors(loginFormEl);
@@ -507,6 +514,41 @@ function initAuthHandlers() {
     if (!pVal) { setFieldError(pEl, "Enter your password."); bad = true; }
     if (bad) return;
     errEl.hidden = true;
+
+    if (pending2faChallenge) {
+      const code = (login2faInput?.value || "").trim();
+      if (!code) { setFieldError(login2faInput, "Enter your 6-digit authenticator or recovery code."); return; }
+      btn.disabled = true;
+      btn.textContent = "Verifying...";
+      try {
+        const resp = await fetch(apiUrl("/api/auth/login/2fa"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ challenge_token: pending2faChallenge, code }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          setFieldError(login2faInput, data.detail || "Invalid 2FA or recovery code.");
+          if (resp.status === 401 && /expired|invalid.*challenge/i.test(String(data.detail || ""))) {
+            pending2faChallenge = null;
+            if (login2faWrap) login2faWrap.hidden = true;
+          }
+          return;
+        }
+        pending2faChallenge = null;
+        if (login2faWrap) login2faWrap.hidden = true;
+        if (login2faInput) login2faInput.value = "";
+        storeToken(data.token, document.getElementById("login-remember").checked);
+        currentUser = data.user;
+        pEl.value = "";
+        enterAppShell(pVal);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = pending2faChallenge ? "Verify & Log in" : "Log in";
+      }
+      return;
+    }
+
     btn.disabled = true;
     btn.textContent = "Logging in...";
     try {
@@ -525,13 +567,21 @@ function initAuthHandlers() {
         else { errEl.textContent = detail; errEl.hidden = false; }
         return;
       }
+      if (data.requires_2fa && data.challenge_token) {
+        pending2faChallenge = data.challenge_token;
+        if (login2faWrap) login2faWrap.hidden = false;
+        if (login2faInput) { login2faInput.value = ""; login2faInput.focus(); }
+        showToast("Enter your 2FA authenticator or recovery code.", { type: "info", duration: 4000 });
+        btn.textContent = "Verify & Log in";
+        return;
+      }
       storeToken(data.token, document.getElementById("login-remember").checked);
       currentUser = data.user;
       pEl.value = "";
       enterAppShell(pVal);
     } finally {
       btn.disabled = false;
-      btn.textContent = "Log in";
+      btn.textContent = pending2faChallenge ? "Verify & Log in" : "Log in";
     }
   };
 
@@ -2994,6 +3044,7 @@ async function openSettingsView(focusTab = "settings") {
   ensurePrivacySync().then((ps) => {
     ps?.refreshBackupStatus();
     ps?.refreshAppLockStatus(false);
+    ps?.refresh2faStatus?.();
     ps?.refreshDevicesPanel();
   });
 }
