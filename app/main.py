@@ -248,6 +248,28 @@ class PollVoteRequest(BaseModel):
     option_ids: list[int]
 
 
+class StoryCreateRequest(BaseModel):
+    media_type: str = "text"
+    media_url: str | None = None
+    caption: str = ""
+    bg_style: str = "gradient_blue"
+    music_label: str = ""
+
+
+class StoryReplyRequest(BaseModel):
+    text: str
+
+
+class NoteUpsertRequest(BaseModel):
+    content: str
+
+
+class EphemeralPatchRequest(BaseModel):
+    vanish_mode: bool | None = None
+    disappearing_sec: int | None = None
+    clear_disappearing: bool = False
+
+
 class GroupMembersRequest(BaseModel):
     user_ids: list[int]
 
@@ -1932,6 +1954,266 @@ def v1_calls_list(
 ) -> list[dict[str, Any]]:
     """Return the authenticated user's recent call history."""
     return db.list_user_calls(ctx["user"]["id"], limit=limit)
+
+
+# --- Step 7: 24h Stories, 60-Char Notes, Vanish Mode & Disappearing Messages ---
+
+
+def _fmt_disp_label(sec: int | None) -> str:
+    if not sec:
+        return "off"
+    if sec == 300:
+        return "5m"
+    if sec == 3600:
+        return "1h"
+    if sec == 86400:
+        return "24h"
+    if sec == 604800:
+        return "7d"
+    return f"{sec}s"
+
+
+@app.post("/v1/stories")
+def v1_stories_create(
+    body: StoryCreateRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    uid = ctx["user"]["id"]
+    try:
+        story = db.create_story(
+            uid,
+            media_type=body.media_type,
+            media_url=body.media_url,
+            caption=body.caption,
+            bg_style=body.bg_style,
+            music_label=body.music_label,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    ev = {"type": "story:new", "author_id": uid, "story": story}
+    for peer_id in db._get_visible_peer_ids(uid):
+        hub.send_to_user_protocol(peer_id, ev, ev)
+    return story
+
+
+@app.get("/v1/stories")
+def v1_stories_list(
+    ctx: dict[str, Any] = Depends(require_user),
+) -> list[dict[str, Any]]:
+    return db.list_active_stories(ctx["user"]["id"])
+
+
+@app.post("/v1/stories/{story_id}/view")
+def v1_stories_view(
+    story_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    try:
+        return db.record_story_view(story_id, ctx["user"]["id"])
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/v1/stories/{story_id}/viewers")
+def v1_stories_viewers(
+    story_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> list[dict[str, Any]]:
+    try:
+        return db.get_story_viewers(story_id, ctx["user"]["id"])
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/v1/stories/{story_id}/reply")
+def v1_stories_reply(
+    story_id: int,
+    body: StoryReplyRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    uid = ctx["user"]["id"]
+    st = db.get_story_by_id(story_id)
+    if st is None:
+        raise HTTPException(status_code=404, detail="Story not found.")
+    author_id = int(st["author_id"])
+    if author_id == uid:
+        raise HTTPException(status_code=400, detail="Cannot reply to your own story.")
+    if db._is_blocked_between(uid, author_id):
+        raise HTTPException(status_code=403, detail="Cannot reply to this user.")
+    txt = str(body.text or "").strip()[:500]
+    if not txt:
+        raise HTTPException(status_code=400, detail="Reply text cannot be empty.")
+
+    dm = db.get_or_create_dm(uid, author_id)
+    conv_id = int(dm["id"])
+    meta = {
+        "story_reply": {
+            "story_id": story_id,
+            "preview_text": str(st.get("caption") or "")[:100],
+            "media_url": st.get("media_url"),
+            "media_type": st.get("media_type") or "text",
+        }
+    }
+    saved, _ = db.save_conv_message(
+        conv_id,
+        uid,
+        f"srep-{story_id}-{uid}-{int(time.time() * 1000)}",
+        txt,
+        kind="text",
+        metadata=meta,
+    )
+    v1_p = hub._format_msg_new(saved)
+    v2_p = hub._as_v2_msg_new(v1_p)
+    for m_uid in db.get_conversation_member_ids(conv_id):
+        delivered = hub.send_to_user_protocol(m_uid, v1_p, v2_p)
+        if m_uid != uid and delivered:
+            db.mark_message_delivered(int(saved["id"]), m_uid)
+    return {"ok": True, "conversation_id": conv_id, "message": v1_p}
+
+
+@app.delete("/v1/stories/{story_id}")
+def v1_stories_delete(
+    story_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, bool]:
+    try:
+        db.delete_story(story_id, ctx["user"]["id"])
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True}
+
+
+@app.post("/v1/notes")
+def v1_notes_upsert(
+    body: NoteUpsertRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    uid = ctx["user"]["id"]
+    try:
+        note = db.upsert_user_note(uid, body.content)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    ev = {"type": "note:updated", "user_id": uid, "note": {**note, "is_self": False}}
+    for peer_id in db._get_visible_peer_ids(uid):
+        if not db.is_restricted(uid, peer_id):
+            hub.send_to_user_protocol(peer_id, ev, ev)
+    return note
+
+
+@app.get("/v1/notes")
+def v1_notes_list(
+    ctx: dict[str, Any] = Depends(require_user),
+) -> list[dict[str, Any]]:
+    return db.list_active_notes(ctx["user"]["id"])
+
+
+@app.delete("/v1/notes")
+def v1_notes_delete(
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, bool]:
+    uid = ctx["user"]["id"]
+    db.delete_user_note(uid)
+    ev = {"type": "note:updated", "user_id": uid, "note": None}
+    for peer_id in db._get_visible_peer_ids(uid):
+        hub.send_to_user_protocol(peer_id, ev, ev)
+    return {"ok": True}
+
+
+@app.patch("/v1/conversations/{conv_id}/ephemeral")
+def v1_conversation_ephemeral_patch(
+    conv_id: int,
+    body: EphemeralPatchRequest,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    uid = ctx["user"]["id"]
+    before = db.get_conversation_for_user(conv_id, uid)
+    if before is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    raw_fields = body.model_fields_set
+    disp_arg: Any = ...
+    if body.clear_disappearing or "disappearing_sec" in raw_fields:
+        disp_arg = None if body.clear_disappearing else body.disappearing_sec
+    try:
+        res = db.update_conversation_ephemeral(
+            conv_id,
+            uid,
+            vanish_mode=body.vanish_mode,
+            disappearing_sec=disp_arg,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # If Vanish Mode was turned OFF, purge seen vanish messages immediately
+    cleared_ids: list[int] = []
+    if before.get("vanish_mode") and not res["vanish_mode"]:
+        cleared_ids = db.clear_seen_vanish_messages(conv_id, uid, clear_all_vanish=False)
+
+    actor_name = ctx["user"].get("display_name") or ctx["user"].get("username") or "Someone"
+    sys_parts = []
+    if "vanish_mode" in raw_fields and bool(before.get("vanish_mode")) != res["vanish_mode"]:
+        sys_parts.append(f"{actor_name} turned {'on' if res['vanish_mode'] else 'off'} Vanish Mode")
+    if ("disappearing_sec" in raw_fields or body.clear_disappearing) and before.get("disappearing_sec") != res["disappearing_sec"]:
+        if res["disappearing_sec"]:
+            sys_parts.append(f"{actor_name} set disappearing messages to {_fmt_disp_label(res['disappearing_sec'])}")
+        else:
+            sys_parts.append(f"{actor_name} turned off disappearing messages")
+
+    member_ids = db.get_conversation_member_ids(conv_id)
+    ev = {"type": "conversation:ephemeral_updated", **res}
+    for m_uid in member_ids:
+        hub.send_to_user_protocol(m_uid, ev, ev)
+    if cleared_ids:
+        cl_ev = {"type": "vanish:cleared", "conversation_id": conv_id, "message_ids": cleared_ids}
+        for m_uid in member_ids:
+            hub.send_to_user_protocol(m_uid, cl_ev, cl_ev)
+
+    for txt in sys_parts:
+        saved, is_dup = db.save_conv_message(
+            conv_id,
+            uid,
+            f"eph-{conv_id}-{uid}-{time.time_ns()}",
+            txt,
+            kind="system",
+        )
+        if not is_dup:
+            v1_p = hub._format_msg_new(saved)
+            v2_p = hub._as_v2_msg_new(v1_p)
+            for m_uid in member_ids:
+                hub.send_to_user_protocol(m_uid, v1_p, v2_p)
+    return {**res, "cleared_ids": cleared_ids}
+
+
+@app.post("/v1/conversations/{conv_id}/vanish/clear")
+def v1_conversation_vanish_clear(
+    conv_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    uid = ctx["user"]["id"]
+    try:
+        deleted_ids = db.clear_seen_vanish_messages(conv_id, uid, clear_all_vanish=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if deleted_ids:
+        ev = {"type": "vanish:cleared", "conversation_id": conv_id, "message_ids": deleted_ids}
+        for m_uid in db.get_conversation_member_ids(conv_id):
+            hub.send_to_user_protocol(m_uid, ev, ev)
+    return {"ok": True, "message_ids": deleted_ids}
+
+
+@app.post("/v1/conversations/{conv_id}/screenshot-alert")
+def v1_conversation_screenshot_alert(
+    conv_id: int,
+    ctx: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    uid = ctx["user"]["id"]
+    if not db.is_conversation_member(conv_id, uid):
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    msg = hub.emit_screenshot_alert(conv_id, uid)
+    return {"ok": True, "alerted": msg is not None, "message": msg}
 
 
 class KeyUploadRequest(BaseModel):

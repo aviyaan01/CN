@@ -15,6 +15,7 @@
   <link rel="stylesheet" href="/static/css/attachments.css" />
   <link rel="stylesheet" href="/static/css/rich-media.css" />
   <link rel="stylesheet" href="/static/css/calling.css" />
+  <link rel="stylesheet" href="/static/css/ephemeral-social.css" />
   <link rel="stylesheet" href="/static/css/e2ee.css" />
   <link rel="stylesheet" href="/static/css/groups-org.css" />
 </head>
@@ -278,6 +279,10 @@
             </button>
             <button id="conv-pinned-next" type="button" class="btn btn-ghost" style="font-size:11px;padding:4px 8px;" hidden>1/1</button>
             <button id="conv-pinned-unpin" type="button" class="btn btn-ghost" aria-label="Unpin message" title="Unpin">✕</button>
+          </div>
+          <div id="vanish-mode-banner" class="vanish-mode-banner" hidden>
+            <span id="vanish-banner-text">👻 Vanish Mode is on — seen messages disappear when you close the chat.</span>
+            <button id="vanish-screenshot-test-btn" type="button" class="btn btn-mini" style="white-space:nowrap;">Test Screenshot Alert</button>
           </div>
           <div id="conv-messages" class="conv-messages" aria-live="polite"></div>
           <div id="conv-typing-indicator" class="typing-indicator-wrap" hidden>
@@ -961,6 +966,112 @@
       <button id="call-ctrl-ns" type="button" class="call-ctrl-btn call-ctrl-opt active" title="Noise Suppression" aria-label="Toggle noise suppression">🎧</button>
       <button id="call-ctrl-speaker" type="button" class="call-ctrl-btn call-ctrl-opt" title="Audio Output" aria-label="Switch speaker">🔊</button>
       <button id="call-ctrl-end" type="button" class="call-ctrl-btn end-btn" title="End Call" aria-label="End call">📵</button>
+    </div>
+  </div>
+
+  <!-- Note Composer Modal (60-char, 24h) -->
+  <div id="note-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="note-modal-title" style="max-width:380px;">
+      <div class="modal-sticky-header">
+        <h2 id="note-modal-title" class="section-title" style="margin:0;">Share a Note</h2>
+        <button id="note-modal-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <form id="note-form" class="stack-sm">
+        <input id="note-content-input" type="text" maxlength="60" placeholder="Share a thought..." required />
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <span id="note-char-count" class="muted" style="font-size:12px;">0/60</span>
+          <span class="muted" style="font-size:11px;">Visible for 24h</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;gap:8px;">
+          <button id="note-delete-btn" type="button" class="btn btn-danger" hidden>Delete note</button>
+          <button type="submit" class="btn btn-primary" style="margin-left:auto;">Share</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Friend Note Quick Reply Modal -->
+  <div id="note-reply-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="note-reply-author" style="max-width:380px;">
+      <div class="modal-sticky-header">
+        <h2 id="note-reply-author" class="section-title" style="margin:0;">Note</h2>
+        <button id="note-reply-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <p id="note-reply-quote" style="font-size:16px;font-weight:700;margin:4px 0;"></p>
+      <form id="note-reply-form" style="display:flex;gap:8px;">
+        <input id="note-reply-input" type="text" maxlength="500" placeholder="Reply to note..." style="flex:1;" required />
+        <button type="submit" class="btn btn-primary">Send</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Story Creator Modal -->
+  <div id="story-create-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="story-create-title" style="max-width:440px;">
+      <div class="modal-sticky-header">
+        <h2 id="story-create-title" class="section-title" style="margin:0;">Create 24h Story</h2>
+        <button id="story-create-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <form id="story-create-form" class="stack-sm">
+        <select id="story-type-select">
+          <option value="text">Text Story</option>
+          <option value="image">Image Story (URL)</option>
+          <option value="video">Video Story (URL)</option>
+        </select>
+        <div id="story-media-url-row" hidden>
+          <input id="story-media-url-input" type="url" maxlength="1024" placeholder="https://... media URL" style="width:100%;" />
+        </div>
+        <textarea id="story-caption-input" rows="3" maxlength="300" placeholder="Write something for your story..."></textarea>
+        <input id="story-music-input" type="text" maxlength="80" placeholder="Optional music label (e.g. Lo-Fi Beats)" />
+        <div id="story-gradient-swatches" class="story-swatch-row"></div>
+        <button type="submit" class="btn btn-primary touch-target">Post Story</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Full-Screen Story Viewer -->
+  <div id="story-viewer-modal" class="story-viewer-backdrop" hidden>
+    <div id="story-viewer-frame" class="story-viewer-frame">
+      <div id="story-progress-bars" class="story-progress-bars"></div>
+      <div class="story-viewer-head">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+          <span id="sv-author-avatar" class="avatar-circle sm"></span>
+          <strong id="sv-author-name" style="font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></strong>
+        </div>
+        <button id="sv-close-btn" type="button" class="btn btn-ghost" style="color:#fff;" aria-label="Close story">✕</button>
+      </div>
+      <div id="story-tap-prev" class="story-tap-prev" aria-label="Previous story"></div>
+      <div id="story-tap-next" class="story-tap-next" aria-label="Next story"></div>
+      <div id="story-viewer-stage" class="story-viewer-stage"></div>
+      <div id="story-viewers-drawer" class="card" style="position:absolute;left:10px;right:10px;bottom:62px;max-height:200px;overflow-y:auto;z-index:8;" hidden></div>
+      <div id="story-viewer-foot" class="story-viewer-foot"></div>
+    </div>
+  </div>
+
+  <!-- Ephemeral Settings Modal (Vanish Mode & Disappearing Timer) -->
+  <div id="ephemeral-modal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="ephemeral-title" style="max-width:400px;">
+      <div class="modal-sticky-header">
+        <h2 id="ephemeral-title" class="section-title" style="margin:0;">Vanish &amp; Disappearing</h2>
+        <button id="ephemeral-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <form id="ephemeral-form" class="stack-sm">
+        <label class="checkbox-row">
+          <input id="eph-vanish-toggle" type="checkbox" />
+          <span><strong>Vanish Mode</strong> — seen messages vanish when chat closes</span>
+        </label>
+        <div class="field-group">
+          <label class="field-label" for="eph-disp-select">Disappearing messages timer</label>
+          <select id="eph-disp-select">
+            <option value="0">Off</option>
+            <option value="300">5 minutes</option>
+            <option value="3600">1 hour</option>
+            <option value="86400">24 hours</option>
+            <option value="604800">7 days</option>
+          </select>
+        </div>
+        <button type="submit" class="btn btn-primary touch-target">Save Settings</button>
+      </form>
     </div>
   </div>
 

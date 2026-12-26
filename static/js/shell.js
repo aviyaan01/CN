@@ -1,6 +1,7 @@
 import { createAttachmentsController, crc32Bytes } from "/static/js/attachments.js";
 import { createE2eeController } from "/static/js/e2ee.js";
 import { createCallingController } from "/static/js/calling.js";
+import { createEphemeralSocialController } from "/static/js/ephemeral_social.js";
 import { createGroupsOrgController } from "/static/js/groups_org.js";
 import { localdb } from "/static/js/localdb.js";
 import { createRichMediaController } from "/static/js/rich_media.js";
@@ -105,6 +106,7 @@ let e2ee = null;
 let groupsOrg = null;
 let richMedia = null;
 let calling = null;
+let ephemeral = null;
 let pendingBackupUnlock = null;
 let verifyScanCallback = null;
 let pendingInviteCode = sessionStorage.getItem("netchat_pending_invite") || "";
@@ -542,6 +544,11 @@ function renderStoriesNotesTray() {
   if (!tray) return;
   tray.hidden = activeRail !== "chats";
   if (tray.hidden) return;
+  const onlineDms = conversations.filter((c) => c.type === "dm" && c.other_user && c.other_user.online);
+  if (ephemeral) {
+    ephemeral.renderTray(tray, onlineDms, (cid) => openConversation(cid));
+    return;
+  }
   tray.replaceChildren();
 
   // Your Note card
@@ -806,6 +813,10 @@ function renderPeopleView() {
 function renderStoriesView() {
   const wrap = document.getElementById("stories-sub-view");
   if (!wrap) return;
+  if (ephemeral) {
+    ephemeral.renderStoriesTab(wrap);
+    return;
+  }
   wrap.replaceChildren();
 
   const grid = document.createElement("div");
@@ -1015,6 +1026,7 @@ function updateConvHeader() {
         : "Aa";
   }
   syncComposerActionButtons();
+  ephemeral?.applyVanishUi(c);
   if (infoDrawerOpen) renderInfoDrawer();
 }
 
@@ -1314,6 +1326,9 @@ function renderMessages(convId, preserveScroll = false) {
         calling.renderCallCard(row, m);
       } else {
         const body = document.createElement("div");
+        if (ephemeral && m.metadata && (m.metadata.story_reply || m.metadata.note_reply)) {
+          ephemeral.renderSocialReplyChip(row, m);
+        }
         if (groupsOrg) groupsOrg.renderTextWithMentions(body, m.text, m.mentions, currentUser);
         else body.textContent = m.text;
         row.appendChild(body);
@@ -1610,13 +1625,13 @@ function renderInfoDrawer() {
   vanishBtn.type = "button";
   vanishBtn.className = "btn btn-ghost";
   vanishBtn.style.cssText = "justify-content:space-between;padding:6px 8px;font-size:13px;";
-  vanishBtn.textContent = "👻 Vanish mode";
+  vanishBtn.textContent = "👻 Vanish & Disappearing";
   const vanishBadge = document.createElement("span");
   vanishBadge.className = "muted";
   vanishBadge.style.fontSize = "11px";
-  vanishBadge.textContent = "Off";
+  vanishBadge.textContent = c.vanish_mode ? "Vanish ON" : (c.disappearing_sec ? ephemeral?.fmtDispLabel(c.disappearing_sec) || "On" : "Off");
   vanishBtn.appendChild(vanishBadge);
-  vanishBtn.onclick = () => toast("Vanish mode & disappearing timer coming in Step 5.", "info");
+  vanishBtn.onclick = () => ephemeral?.openEphemeralModal(c);
   privSec.appendChild(vanishBtn);
 
   if (c.type === "dm" && c.other_user) {
@@ -1714,6 +1729,10 @@ async function openConversation(convId) {
   const input = document.getElementById("conv-input");
   if (activeConvId !== null && activeConvId !== convId) {
     emitTypingStop();
+    const prevConv = conversations.find((x) => x.id === activeConvId);
+    if (prevConv && prevConv.vanish_mode && ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "vanish:clear", conversation_id: activeConvId }));
+    }
     try { localStorage.setItem(DRAFT_PREFIX + activeConvId, input.value); } catch {}
   }
 
@@ -2593,6 +2612,30 @@ function connectChatWs() {
       await calling.handleWsEvent(msg);
       return;
     }
+    if (msg.type === "note:updated" || msg.type === "story:new") {
+      ephemeral?.refreshSocial();
+      return;
+    }
+    if (msg.type === "conversation:ephemeral_updated") {
+      const target = conversations.find((x) => x.id === msg.conversation_id);
+      if (target) {
+        target.vanish_mode = Boolean(msg.vanish_mode);
+        target.disappearing_sec = msg.disappearing_sec ?? null;
+        if (activeConvId === target.id) {
+          ephemeral?.applyVanishUi(target);
+          if (infoDrawerOpen) renderInfoDrawer();
+        }
+      }
+      return;
+    }
+    if (msg.type === "vanish:cleared" && Array.isArray(msg.message_ids)) {
+      const gone = new Set(msg.message_ids.map(Number));
+      const list = convMessages.get(msg.conversation_id) || [];
+      convMessages.set(msg.conversation_id, list.filter((m) => !gone.has(Number(m.id))));
+      if (activeConvId === msg.conversation_id) renderMessages(msg.conversation_id, true);
+      scheduleRefreshConversations(150);
+      return;
+    }
     if (msg.type === "contact_updated" || msg.type === "block_updated" || msg.type === "relationship:updated") {
       refreshContacts();
       groupsOrg?.refreshRelationships().then(() => {
@@ -2857,6 +2900,7 @@ async function enterAppShell(loginPassword = null) {
   });
   refreshConversations();
   refreshContacts();
+  ephemeral?.refreshSocial();
   groupsOrg?.refreshRelationships().then(() => {
     if (activeRail === "people") renderPeopleView();
   });
@@ -4139,6 +4183,23 @@ function initShellHandlers() {
   });
   calling.initUi();
 
+  // Ephemeral & Social module (Step 7: Stories, Notes, Vanish Mode, Disappearing)
+  ephemeral = createEphemeralSocialController({
+    apiFetch,
+    toast,
+    getWs: () => ws,
+    getCurrentUser: () => currentUser,
+    getActiveConvId: () => activeConvId,
+    getConversations: () => conversations,
+    applyAvatarEl,
+    refreshConversations,
+    onSocialUpdated: () => {
+      renderStoriesNotesTray();
+      if (activeRail === "stories") renderStoriesView();
+    },
+  });
+  ephemeral.initModals();
+
   // Attachments & Voice module
   attachments = createAttachmentsController({
     apiFetch,
@@ -4770,6 +4831,11 @@ function initPolishAndShortcuts() {
       document.getElementById("img-editor-modal").hidden = true;
       document.getElementById("poll-create-modal").hidden = true;
       document.getElementById("location-modal").hidden = true;
+      document.getElementById("note-modal").hidden = true;
+      document.getElementById("note-reply-modal").hidden = true;
+      document.getElementById("story-create-modal").hidden = true;
+      document.getElementById("ephemeral-modal").hidden = true;
+      ephemeral?.closeStoryViewer();
       attachments?.closeLightbox();
       if (!document.getElementById("scan-invite-modal").hidden) {
         stopScanCamera();

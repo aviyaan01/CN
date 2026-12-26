@@ -739,6 +739,41 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
         )
         """
     )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS stories (
+            id {pk_type},
+            author_id {int_type} NOT NULL,
+            media_type TEXT NOT NULL DEFAULT 'text',
+            media_url TEXT,
+            caption TEXT NOT NULL DEFAULT '',
+            bg_style TEXT NOT NULL DEFAULT 'gradient_blue',
+            music_label TEXT NOT NULL DEFAULT '',
+            created_at {int_type} NOT NULL,
+            expires_at {int_type} NOT NULL
+        )
+        """
+    )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS story_views (
+            story_id {int_type} NOT NULL,
+            viewer_id {int_type} NOT NULL,
+            viewed_at {int_type} NOT NULL,
+            PRIMARY KEY (story_id, viewer_id)
+        )
+        """
+    )
+    exec_fn(
+        f"""
+        CREATE TABLE IF NOT EXISTS user_notes (
+            user_id {int_type} PRIMARY KEY,
+            content TEXT NOT NULL,
+            created_at {int_type} NOT NULL,
+            expires_at {int_type} NOT NULL
+        )
+        """
+    )
 
     existing_cols: set[tuple[str, str]] | None = None
     if is_postgres:
@@ -759,6 +794,8 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
     _migrate_col("conversations", "theme_id", "TEXT NOT NULL DEFAULT 'default_blue'")
     _migrate_col("conversations", "quick_emoji", "TEXT NOT NULL DEFAULT '👍'")
     _migrate_col("conversations", "avatar_url", "TEXT")
+    _migrate_col("conversations", "vanish_mode", "INTEGER NOT NULL DEFAULT 0")
+    _migrate_col("conversations", "disappearing_sec", int_type)
     _migrate_col("conversation_members", "nickname", "TEXT")
     _migrate_col("conversation_members", "is_unread_marked", "INTEGER NOT NULL DEFAULT 0")
     _migrate_col("conversation_members", "is_request", "INTEGER NOT NULL DEFAULT 0")
@@ -788,6 +825,8 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
     _migrate_col("messages", "deleted_for_all_at", int_type)
     _migrate_col("messages", "mentions_json", "TEXT")
     _migrate_col("messages", "metadata_json", "TEXT")
+    _migrate_col("messages", "is_vanish", "INTEGER NOT NULL DEFAULT 0")
+    _migrate_col("messages", "expires_at", int_type)
     _migrate_col("files", "is_hd", "INTEGER NOT NULL DEFAULT 0")
     _migrate_col("files", "duration_ms", int_type)
     _migrate_col("files", "waveform_json", "TEXT")
@@ -816,6 +855,10 @@ def _init_schema(exec_fn: Any, *, is_postgres: bool) -> None:
     exec_fn("CREATE INDEX IF NOT EXISTS idx_poll_opts_poll ON poll_options (poll_id, sort_order)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_poll_votes_poll ON poll_votes (poll_id)")
     exec_fn("CREATE INDEX IF NOT EXISTS idx_calls_conv_started ON calls (conversation_id, started_at DESC)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_stories_expires ON stories (expires_at, author_id)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_notes_expires ON user_notes (expires_at)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_messages_expires ON messages (expires_at)")
+    exec_fn("CREATE INDEX IF NOT EXISTS idx_messages_vanish ON messages (conversation_id, is_vanish)")
 
 
 def init_db() -> None:
@@ -2664,6 +2707,8 @@ def get_conversation_for_user(conversation_id: int, user_id: int) -> dict[str, A
     row["is_request"] = bool(row.get("is_request"))
     row["theme_id"] = str(row.get("theme_id") or "default_blue")
     row["quick_emoji"] = str(row.get("quick_emoji") or "👍")
+    row["vanish_mode"] = bool(row.get("vanish_mode"))
+    row["disappearing_sec"] = int(row["disappearing_sec"]) if row.get("disappearing_sec") is not None else None
     return row
 
 
@@ -2822,6 +2867,8 @@ def save_conv_message(
     forwarded_from_id: int | None = None,
     mentions: list[dict[str, Any]] | None = None,
     metadata: dict[str, Any] | None = None,
+    is_vanish: bool = False,
+    expires_at: int | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Save message idempotently by (sender_id, client_msg_id). Returns (msg_dict, is_duplicate)."""
     existing = _run_query(
@@ -2854,14 +2901,16 @@ def save_conv_message(
     meta_json = json.dumps(metadata, ensure_ascii=False) if metadata is not None else None
     stored_text = None if e2ee else (text if text is not None else "")
     e2ee_flag = 1 if e2ee else 0
+    vanish_flag = 1 if is_vanish else 0
     if _use_postgres():
         r = _run_query(
             """
             INSERT INTO messages (
                 conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts,
-                attachment_json, e2ee, envelope, key_id, forwarded_from_id, mentions_json, metadata_json
+                attachment_json, e2ee, envelope, key_id, forwarded_from_id, mentions_json,
+                metadata_json, is_vanish, expires_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
             """,
             (
                 conversation_id,
@@ -2878,6 +2927,8 @@ def save_conv_message(
                 forwarded_from_id,
                 ment_json,
                 meta_json,
+                vanish_flag,
+                expires_at,
             ),
             fetch="one",
         )
@@ -2888,9 +2939,10 @@ def save_conv_message(
                 """
                 INSERT INTO messages (
                     conversation_id, sender_id, client_msg_id, kind, text, reply_to_id, ts,
-                    attachment_json, e2ee, envelope, key_id, forwarded_from_id, mentions_json, metadata_json
+                    attachment_json, e2ee, envelope, key_id, forwarded_from_id, mentions_json,
+                    metadata_json, is_vanish, expires_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     conversation_id,
@@ -2907,6 +2959,8 @@ def save_conv_message(
                     forwarded_from_id,
                     ment_json,
                     meta_json,
+                    vanish_flag,
+                    expires_at,
                 ),
                 fetch="lastrowid",
             )
@@ -3335,7 +3389,8 @@ def _hydrate_conversation_rows(
     )
     active_key_uids = {int(kr["user_id"]) for kr in key_rows}
 
-    # 4. Batch latest visible message per conversation
+    # 4. Batch latest visible non-expired message per conversation
+    now_ts = int(time.time())
     lm_rows = _run_query(
         f"""
         SELECT m.*, u.username AS sender_username, u.display_name AS sender_display_name
@@ -3347,12 +3402,13 @@ def _hydrate_conversation_rows(
             LEFT JOIN message_hidden mh ON mh.message_id = m2.id AND mh.user_id = ?
             WHERE m2.conversation_id IN ({cid_ph})
               AND m2.id > COALESCE(cm.deleted_before_id, 0)
+              AND (m2.expires_at IS NULL OR m2.expires_at > ?)
               AND mh.message_id IS NULL
             GROUP BY m2.conversation_id
         ) latest ON latest.max_id = m.id
         LEFT JOIN users u ON u.id = m.sender_id
         """,
-        (user_id, user_id, *cids),
+        (user_id, user_id, *cids, now_ts),
         fetch="all",
     )
     lm_by_cid = {int(lr["conversation_id"]): lr for lr in lm_rows}
@@ -3383,10 +3439,11 @@ def _hydrate_conversation_rows(
                            ELSE COALESCE(cm.deleted_before_id, 0) END)
           AND m.sender_id != ?
           AND m.deleted_at IS NULL
+          AND (m.expires_at IS NULL OR m.expires_at > ?)
           AND mh.message_id IS NULL
         GROUP BY m.conversation_id
         """,
-        (user_id, user_id, *cids, user_id),
+        (user_id, user_id, *cids, user_id, now_ts),
         fetch="all",
     )
     unread_by_cid = {int(ur["conversation_id"]): int(ur["cnt"]) for ur in unread_rows}
@@ -3585,6 +3642,8 @@ def _hydrate_conversation_rows(
                 "admins_edit_only": bool(r.get("admins_edit_only", 1)),
                 "theme_id": str(r.get("theme_id") or "default_blue"),
                 "quick_emoji": str(r.get("quick_emoji") or "👍"),
+                "vanish_mode": bool(r.get("vanish_mode")),
+                "disappearing_sec": int(r["disappearing_sec"]) if r.get("disappearing_sec") is not None else None,
                 "member_reads": member_reads,
                 "pinned_messages": pins_by_cid.get(cid, []),
             }
@@ -3686,7 +3745,8 @@ def get_conversation_messages(
         fetch="one",
     )
     del_before = int(cm_row["deleted_before_id"] or 0) if cm_row and cm_row.get("deleted_before_id") is not None else 0
-    params: list[Any] = [user_id, conversation_id, del_before]
+    now_ts = int(time.time())
+    params: list[Any] = [user_id, conversation_id, del_before, now_ts]
     before_sql = ""
     if before_id is not None:
         before_sql = "AND m.id < ?"
@@ -3699,7 +3759,7 @@ def get_conversation_messages(
         FROM messages m
         LEFT JOIN users u ON u.id = m.sender_id
         LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
-        WHERE m.conversation_id = ? AND m.id > ? AND mh.message_id IS NULL {before_sql}
+        WHERE m.conversation_id = ? AND m.id > ? AND (m.expires_at IS NULL OR m.expires_at > ?) AND mh.message_id IS NULL {before_sql}
         ORDER BY m.id DESC
         LIMIT ?
         """,
@@ -3852,6 +3912,8 @@ def get_conversation_messages(
                 "attachment": None if is_del else _parse_attachment(r.get("attachment_json")),
                 "metadata": meta_obj,
                 "poll": poll_obj,
+                "is_vanish": bool(r.get("is_vanish")),
+                "expires_at": int(r["expires_at"]) if r.get("expires_at") is not None else None,
                 "mentions": [] if is_del else _parse_json_list(r.get("mentions_json")),
                 "deleted": is_del,
                 "deleted_for_all_at": r.get("deleted_for_all_at") or r.get("deleted_at"),
@@ -4371,7 +4433,8 @@ def get_conversation_media(
 ) -> list[dict[str, Any]]:
     """Return media, files, or links shared in a conversation (newest first)."""
     limit = max(1, min(100, limit))
-    params: list[Any] = [user_id, conversation_id]
+    now_ts = int(time.time())
+    params: list[Any] = [user_id, conversation_id, now_ts]
     clean_kind = (kind or "").strip().lower()
     if clean_kind == "links":
         where_extra = "AND (m.text LIKE ? OR m.text LIKE ?)"
@@ -4395,7 +4458,7 @@ def get_conversation_media(
         FROM messages m
         LEFT JOIN users u ON u.id = m.sender_id
         LEFT JOIN message_hidden mh ON mh.message_id = m.id AND mh.user_id = ?
-        WHERE m.conversation_id = ? AND m.deleted_at IS NULL AND mh.message_id IS NULL
+        WHERE m.conversation_id = ? AND (m.expires_at IS NULL OR m.expires_at > ?) AND m.deleted_at IS NULL AND mh.message_id IS NULL
               {where_extra} {before_sql}
         ORDER BY m.id DESC
         LIMIT ?
@@ -6528,3 +6591,441 @@ def list_user_calls(user_id: int, limit: int = 40) -> list[dict[str, Any]]:
             }
         )
     return out
+
+
+# --- Step 7: 24h Stories, 60-Char Notes, Vanish Mode & Disappearing Messages ---
+
+ALLOWED_DISAPPEARING_SECS: frozenset[int] = frozenset({300, 3600, 86400, 604800})
+ALLOWED_STORY_GRADIENTS: frozenset[str] = frozenset(
+    {
+        "gradient_blue",
+        "gradient_messenger",
+        "gradient_sunset",
+        "gradient_emerald",
+        "gradient_berry",
+        "gradient_dark",
+    }
+)
+
+
+def _get_visible_peer_ids(user_id: int) -> set[int]:
+    """Return user_ids allowed to share Stories/Notes with user_id (friends + conv peers, excluding blocks)."""
+    peers: set[int] = set()
+    rel_rows = _run_query(
+        "SELECT target_user_id FROM relationships WHERE user_id = ? AND status = 'friend'",
+        (user_id,),
+        fetch="all",
+    )
+    for r in rel_rows:
+        peers.add(int(r["target_user_id"]))
+    cm_rows = _run_query(
+        """
+        SELECT DISTINCT cm2.user_id
+        FROM conversation_members cm1
+        JOIN conversation_members cm2 ON cm2.conversation_id = cm1.conversation_id
+        WHERE cm1.user_id = ? AND cm2.user_id != ?
+        """,
+        (user_id, user_id),
+        fetch="all",
+    )
+    for r in cm_rows:
+        peers.add(int(r["user_id"]))
+    blk_rows = _run_query(
+        "SELECT blocker_id, blocked_id FROM blocks WHERE blocker_id = ? OR blocked_id = ?",
+        (user_id, user_id),
+        fetch="all",
+    )
+    blocked_any = {
+        int(b["blocked_id"]) if int(b["blocker_id"]) == user_id else int(b["blocker_id"])
+        for b in blk_rows
+    }
+    return {p for p in peers if p not in blocked_any and p != user_id}
+
+
+def create_story(
+    author_id: int,
+    media_type: str = "text",
+    media_url: str | None = None,
+    caption: str = "",
+    bg_style: str = "gradient_blue",
+    music_label: str = "",
+    ttl_seconds: int = 86400,
+) -> dict[str, Any]:
+    """Create a 24-hour ephemeral story."""
+    mt = str(media_type or "text").strip().lower()
+    if mt not in {"text", "image", "video"}:
+        raise ValueError("media_type must be 'text', 'image', or 'video'.")
+    clean_cap = str(caption or "").strip()[:300]
+    clean_url = str(media_url or "").strip()[:1024] or None
+    if clean_url is not None and not (
+        clean_url.startswith("/") or clean_url.startswith("https://") or clean_url.startswith("http://")
+    ):
+        raise ValueError("Invalid media_url scheme.")
+    if mt == "text" and not clean_cap:
+        raise ValueError("Text story caption cannot be empty.")
+    if mt in {"image", "video"} and not clean_url:
+        raise ValueError("Media story requires media_url.")
+    bg = str(bg_style or "gradient_blue").strip()
+    if bg not in ALLOWED_STORY_GRADIENTS:
+        bg = "gradient_blue"
+    music = str(music_label or "").strip()[:80]
+    now = int(time.time())
+    expires = now + max(60, int(ttl_seconds))
+
+    if _use_postgres():
+        r = _run_query(
+            """
+            INSERT INTO stories (author_id, media_type, media_url, caption, bg_style, music_label, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+            """,
+            (author_id, mt, clean_url, clean_cap, bg, music, now, expires),
+            fetch="one",
+        )
+        sid = int(r["id"])
+    else:
+        sid = int(
+            _run_query(
+                """
+                INSERT INTO stories (author_id, media_type, media_url, caption, bg_style, music_label, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (author_id, mt, clean_url, clean_cap, bg, music, now, expires),
+                fetch="lastrowid",
+            )
+            or 0
+        )
+    u = get_user_by_id(author_id) or {}
+    return {
+        "id": sid,
+        "author_id": author_id,
+        "author_username": u.get("username", "user"),
+        "author_display_name": u.get("display_name") or u.get("username", "user"),
+        "media_type": mt,
+        "media_url": clean_url,
+        "caption": clean_cap,
+        "bg_style": bg,
+        "music_label": music,
+        "created_at": now,
+        "expires_at": expires,
+        "view_count": 0,
+        "viewed_by_me": True,
+    }
+
+
+def list_active_stories(viewer_id: int) -> list[dict[str, Any]]:
+    """Return active non-expired stories grouped by author (self + friends/peers, excluding blocks)."""
+    now = int(time.time())
+    visible_uids = sorted(_get_visible_peer_ids(viewer_id) | {viewer_id})
+    ph = _sql_placeholders(len(visible_uids))
+    rows = _run_query(
+        f"""
+        SELECT * FROM stories
+        WHERE author_id IN ({ph}) AND expires_at > ?
+        ORDER BY created_at ASC, id ASC
+        """,
+        (*visible_uids, now),
+        fetch="all",
+    )
+    if not rows:
+        return []
+    sids = [int(r["id"]) for r in rows]
+    s_ph = _sql_placeholders(len(sids))
+    v_rows = _run_query(
+        f"SELECT story_id, viewer_id FROM story_views WHERE story_id IN ({s_ph})",
+        tuple(sids),
+        fetch="all",
+    )
+    views_map: dict[int, set[int]] = {sid: set() for sid in sids}
+    for vr in v_rows:
+        views_map.setdefault(int(vr["story_id"]), set()).add(int(vr["viewer_id"]))
+
+    users_map = _batch_users_map(sorted({int(r["author_id"]) for r in rows}))
+    groups: dict[int, dict[str, Any]] = {}
+    for r in rows:
+        aid = int(r["author_id"])
+        sid = int(r["id"])
+        u = users_map.get(aid)
+        if u is None:
+            continue
+        vset = views_map.get(sid, set())
+        viewed_by_me = (aid == viewer_id) or (viewer_id in vset)
+        item = {
+            "id": sid,
+            "author_id": aid,
+            "media_type": r["media_type"],
+            "media_url": r["media_url"],
+            "caption": r["caption"],
+            "bg_style": r["bg_style"],
+            "music_label": r.get("music_label") or "",
+            "created_at": int(r["created_at"]),
+            "expires_at": int(r["expires_at"]),
+            "view_count": len(vset),
+            "viewed_by_me": viewed_by_me,
+        }
+        grp = groups.get(aid)
+        if grp is None:
+            grp = {
+                "author_id": aid,
+                "username": u["username"],
+                "display_name": u["display_name"] or u["username"],
+                "avatar_color": int(u["avatar_color"] or 0),
+                "avatar_data": u["avatar_data"],
+                "is_self": aid == viewer_id,
+                "has_unviewed": False,
+                "stories": [],
+            }
+            groups[aid] = grp
+        grp["stories"].append(item)
+        if not viewed_by_me:
+            grp["has_unviewed"] = True
+
+    out = list(groups.values())
+    out.sort(key=lambda g: (0 if g["is_self"] else (1 if g["has_unviewed"] else 2), -(g["stories"][-1]["created_at"])))
+    return out
+
+
+def get_story_by_id(story_id: int) -> dict[str, Any] | None:
+    row = _run_query("SELECT * FROM stories WHERE id = ?", (story_id,), fetch="one")
+    if row is None:
+        return None
+    if int(row["expires_at"]) <= int(time.time()):
+        return None
+    return dict(row)
+
+
+def record_story_view(story_id: int, viewer_id: int) -> dict[str, Any]:
+    """Idempotently record a story view."""
+    st = get_story_by_id(story_id)
+    if st is None:
+        raise ValueError("Story not found.")
+    author_id = int(st["author_id"])
+    if _is_blocked_between(viewer_id, author_id):
+        raise ValueError("Story not found.")
+    if viewer_id != author_id:
+        _run_query(
+            """
+            INSERT INTO story_views (story_id, viewer_id, viewed_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(story_id, viewer_id) DO NOTHING
+            """,
+            (story_id, viewer_id, int(time.time())),
+        )
+    cnt_row = _run_query("SELECT COUNT(*) AS cnt FROM story_views WHERE story_id = ?", (story_id,), fetch="one")
+    return {"ok": True, "story_id": story_id, "view_count": int(cnt_row["cnt"]) if cnt_row else 0}
+
+
+def get_story_viewers(story_id: int, requester_id: int) -> list[dict[str, Any]]:
+    """Author-only list of viewers and viewed_at timestamps."""
+    st = get_story_by_id(story_id)
+    if st is None:
+        raise ValueError("Story not found.")
+    if int(st["author_id"]) != requester_id:
+        raise PermissionError("Only the story author can see viewers.")
+    rows = _run_query(
+        """
+        SELECT sv.viewer_id, sv.viewed_at, u.username, u.display_name, u.avatar_color, u.avatar_data
+        FROM story_views sv
+        JOIN users u ON u.id = sv.viewer_id
+        WHERE sv.story_id = ?
+        ORDER BY sv.viewed_at DESC
+        """,
+        (story_id,),
+        fetch="all",
+    )
+    return [
+        {
+            "user_id": int(r["viewer_id"]),
+            "username": r["username"],
+            "display_name": r["display_name"] or r["username"],
+            "avatar_color": int(r["avatar_color"] or 0),
+            "avatar_data": r["avatar_data"],
+            "viewed_at": int(r["viewed_at"]),
+        }
+        for r in rows
+    ]
+
+
+def delete_story(story_id: int, requester_id: int) -> bool:
+    row = _run_query("SELECT author_id FROM stories WHERE id = ?", (story_id,), fetch="one")
+    if row is None:
+        raise ValueError("Story not found.")
+    if int(row["author_id"]) != requester_id:
+        raise PermissionError("Only the story author can delete this story.")
+    _run_query("DELETE FROM story_views WHERE story_id = ?", (story_id,))
+    _run_query("DELETE FROM stories WHERE id = ?", (story_id,))
+    return True
+
+
+def upsert_user_note(user_id: int, content: str, ttl_seconds: int = 86400) -> dict[str, Any]:
+    """Create or replace a user's 24h note (strictly 1..60 chars)."""
+    clean = re.sub(r"\s+", " ", str(content or "")).strip()
+    if len(clean) < 1 or len(clean) > 60:
+        raise ValueError("Note must be between 1 and 60 characters.")
+    now = int(time.time())
+    expires = now + max(60, int(ttl_seconds))
+    _run_query(
+        """
+        INSERT INTO user_notes (user_id, content, created_at, expires_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            content = EXCLUDED.content,
+            created_at = EXCLUDED.created_at,
+            expires_at = EXCLUDED.expires_at
+        """,
+        (user_id, clean, now, expires),
+    )
+    u = get_user_by_id(user_id) or {}
+    return {
+        "user_id": user_id,
+        "username": u.get("username", "user"),
+        "display_name": u.get("display_name") or u.get("username", "user"),
+        "avatar_color": int(u.get("avatar_color") or 0),
+        "avatar_data": u.get("avatar_data"),
+        "content": clean,
+        "created_at": now,
+        "expires_at": expires,
+        "is_self": True,
+    }
+
+
+def list_active_notes(viewer_id: int) -> list[dict[str, Any]]:
+    """Return active non-expired notes from self + visible peers (excluding blocked/restricted-by-peer)."""
+    now = int(time.time())
+    visible_uids = sorted(_get_visible_peer_ids(viewer_id) | {viewer_id})
+    ph = _sql_placeholders(len(visible_uids))
+    rows = _run_query(
+        f"""
+        SELECT n.user_id, n.content, n.created_at, n.expires_at,
+               u.username, u.display_name, u.avatar_color, u.avatar_data
+        FROM user_notes n
+        JOIN users u ON u.id = n.user_id
+        WHERE n.user_id IN ({ph}) AND n.expires_at > ?
+        ORDER BY n.created_at DESC
+        """,
+        (*visible_uids, now),
+        fetch="all",
+    )
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        uid = int(r["user_id"])
+        if uid != viewer_id and is_restricted(uid, viewer_id):
+            continue
+        out.append(
+            {
+                "user_id": uid,
+                "username": r["username"],
+                "display_name": r["display_name"] or r["username"],
+                "avatar_color": int(r["avatar_color"] or 0),
+                "avatar_data": r["avatar_data"],
+                "content": r["content"],
+                "created_at": int(r["created_at"]),
+                "expires_at": int(r["expires_at"]),
+                "is_self": uid == viewer_id,
+            }
+        )
+    out.sort(key=lambda x: (0 if x["is_self"] else 1, -x["created_at"]))
+    return out
+
+
+def delete_user_note(user_id: int) -> bool:
+    cnt = _run_query("DELETE FROM user_notes WHERE user_id = ?", (user_id,), fetch="rowcount")
+    return bool(cnt and cnt > 0)
+
+
+def update_conversation_ephemeral(
+    conversation_id: int,
+    user_id: int,
+    *,
+    vanish_mode: bool | None = None,
+    disappearing_sec: Any = ...,
+) -> dict[str, Any]:
+    """Update vanish_mode and/or disappearing_sec on a conversation."""
+    conv = get_conversation_for_user(conversation_id, user_id)
+    if conv is None:
+        raise ValueError("Conversation not found.")
+    new_vanish = bool(conv.get("vanish_mode")) if vanish_mode is None else bool(vanish_mode)
+    if disappearing_sec is ...:
+        new_disp = conv.get("disappearing_sec")
+    elif disappearing_sec is None or disappearing_sec == 0:
+        new_disp = None
+    else:
+        dv = int(disappearing_sec)
+        if dv not in ALLOWED_DISAPPEARING_SECS:
+            raise ValueError("disappearing_sec must be null, 300, 3600, 86400, or 604800.")
+        new_disp = dv
+    _run_query(
+        "UPDATE conversations SET vanish_mode = ?, disappearing_sec = ? WHERE id = ?",
+        (1 if new_vanish else 0, new_disp, conversation_id),
+    )
+    return {
+        "conversation_id": conversation_id,
+        "vanish_mode": new_vanish,
+        "disappearing_sec": new_disp,
+    }
+
+
+def clear_seen_vanish_messages(conversation_id: int, user_id: int, *, clear_all_vanish: bool = False) -> list[int]:
+    """Purge seen vanish messages (or all vanish messages if clear_all_vanish=True) keeping normal messages intact."""
+    if not is_conversation_member(conversation_id, user_id):
+        raise ValueError("Conversation not found.")
+    if clear_all_vanish:
+        rows = _run_query(
+            "SELECT id FROM messages WHERE conversation_id = ? AND is_vanish = 1",
+            (conversation_id,),
+            fetch="all",
+        )
+    else:
+        # Delete vanish messages that have been seen/read by at least one recipient OR by viewer
+        rows = _run_query(
+            """
+            SELECT DISTINCT m.id
+            FROM messages m
+            LEFT JOIN message_receipts mr ON mr.message_id = m.id AND mr.read_at IS NOT NULL
+            LEFT JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = ?
+            WHERE m.conversation_id = ?
+              AND m.is_vanish = 1
+              AND (mr.message_id IS NOT NULL OR (m.sender_id != ? AND m.id <= COALESCE(cm.last_read_message_id, 0)))
+            """,
+            (user_id, conversation_id, user_id),
+            fetch="all",
+        )
+    ids = [int(r["id"]) for r in rows]
+    if not ids:
+        return []
+    ph = _sql_placeholders(len(ids))
+    _run_query(f"DELETE FROM message_receipts WHERE message_id IN ({ph})", tuple(ids))
+    _run_query(f"DELETE FROM reactions WHERE message_id IN ({ph})", tuple(ids))
+    _run_query(f"DELETE FROM message_hidden WHERE message_id IN ({ph})", tuple(ids))
+    _run_query(f"DELETE FROM messages WHERE id IN ({ph})", tuple(ids))
+    return ids
+
+
+def purge_expired_ephemeral(now_ts: int | None = None) -> dict[str, int]:
+    """Purge expired disappearing messages, stories, story_views, and notes."""
+    now = int(now_ts if now_ts is not None else time.time())
+    exp_msgs = _run_query(
+        "SELECT id FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ?",
+        (now,),
+        fetch="all",
+    )
+    msg_ids = [int(r["id"]) for r in exp_msgs]
+    if msg_ids:
+        m_ph = _sql_placeholders(len(msg_ids))
+        _run_query(f"DELETE FROM message_receipts WHERE message_id IN ({m_ph})", tuple(msg_ids))
+        _run_query(f"DELETE FROM reactions WHERE message_id IN ({m_ph})", tuple(msg_ids))
+        _run_query(f"DELETE FROM message_hidden WHERE message_id IN ({m_ph})", tuple(msg_ids))
+        _run_query(f"DELETE FROM messages WHERE id IN ({m_ph})", tuple(msg_ids))
+
+    exp_stories = _run_query("SELECT id FROM stories WHERE expires_at <= ?", (now,), fetch="all")
+    s_ids = [int(r["id"]) for r in exp_stories]
+    if s_ids:
+        s_ph = _sql_placeholders(len(s_ids))
+        _run_query(f"DELETE FROM story_views WHERE story_id IN ({s_ph})", tuple(s_ids))
+        _run_query(f"DELETE FROM stories WHERE id IN ({s_ph})", tuple(s_ids))
+
+    n_del = _run_query("DELETE FROM user_notes WHERE expires_at <= ?", (now,), fetch="rowcount")
+    return {
+        "messages_purged": len(msg_ids),
+        "stories_purged": len(s_ids),
+        "notes_purged": int(n_del or 0),
+    }

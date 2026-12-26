@@ -511,6 +511,10 @@ class ChatHub:
             self._handle_message_pin(client, message_dict)
             return
 
+        if msg_type in {"vanish:clear", "ephemeral:screenshot"}:
+            self._handle_ephemeral_event(client, message_dict)
+            return
+
         if msg_type in {
             "call:invite",
             "call:accept",
@@ -1316,6 +1320,7 @@ class ChatHub:
             self._heartbeat_started = True
 
         def _loop() -> None:
+            last_purge_mono = 0.0
             while True:
                 time.sleep(HEARTBEAT_INTERVAL)
                 now_mono = time.monotonic()
@@ -1343,6 +1348,12 @@ class ChatHub:
                     stale.close()
 
                 self._reap_ringing_calls()
+                if now_mono - last_purge_mono >= 60.0:
+                    last_purge_mono = now_mono
+                    try:
+                        db.purge_expired_ephemeral(now_ts)
+                    except Exception:
+                        pass
 
         threading.Thread(target=_loop, daemon=True, name="heartbeat").start()
 
@@ -1470,6 +1481,8 @@ class ChatHub:
             "attachment": None if is_del else db._parse_attachment(row.get("attachment_json")),
             "metadata": meta_obj,
             "poll": poll_obj,
+            "is_vanish": bool(row.get("is_vanish")),
+            "expires_at": int(row["expires_at"]) if row.get("expires_at") is not None else None,
             "mentions": [] if is_del else db._parse_json_list(row.get("mentions_json")),
             "deleted": is_del,
             "deleted_for_all_at": row.get("deleted_for_all_at") or row.get("deleted_at"),
@@ -1700,6 +1713,10 @@ class ChatHub:
         client_msg_id = str(meta.get("client_msg_id") or f"file-{meta['file_id']}")
         reply_to = meta.get("reply_to") if isinstance(meta.get("reply_to"), int) else None
 
+        conv_meta_f = db.get_conversation_for_user(conv_id, uid)
+        f_vanish = bool(conv_meta_f.get("vanish_mode")) if conv_meta_f else False
+        f_disp = conv_meta_f.get("disappearing_sec") if conv_meta_f else None
+        f_exp = (int(time.time()) + int(f_disp)) if f_disp else None
         try:
             saved, is_dup = db.save_conv_message(
                 conv_id,
@@ -1709,6 +1726,8 @@ class ChatHub:
                 kind="file",
                 reply_to_id=reply_to,
                 attachment=attachment,
+                is_vanish=f_vanish,
+                expires_at=f_exp,
             )
         except ValueError as exc:
             self._send_safe(client, {"type": "error", "text": str(exc)})
@@ -1826,6 +1845,9 @@ class ChatHub:
             )
             fwd_from = msg.get("forwarded_from_id") if isinstance(msg.get("forwarded_from_id"), int) else None
             mentions = db.parse_conversation_mentions(conv_id, None, msg.get("mentions"))
+            e2ee_vanish = bool(conv_meta.get("vanish_mode")) if conv_meta else False
+            e2ee_disp = conv_meta.get("disappearing_sec") if conv_meta else None
+            e2ee_exp = (int(time.time()) + int(e2ee_disp)) if e2ee_disp else None
             try:
                 saved, is_dup = db.save_conv_message(
                     conv_id,
@@ -1839,6 +1861,8 @@ class ChatHub:
                     key_id=env["sender_key_id"],
                     forwarded_from_id=fwd_from,
                     mentions=mentions,
+                    is_vanish=e2ee_vanish,
+                    expires_at=e2ee_exp,
                 )
             except ValueError as exc:
                 self._send_safe(client, {"type": "error", "text": str(exc)})
@@ -2000,6 +2024,9 @@ class ChatHub:
             fwd_from = msg.get("forwarded_from_id") if isinstance(msg.get("forwarded_from_id"), int) else None
             mentions = db.parse_conversation_mentions(conv_id, text, msg.get("mentions"))
 
+            msg_vanish = bool(conv_info.get("vanish_mode")) if conv_info else (bool(conv_meta.get("vanish_mode")) if conv_meta else False)
+            msg_disp = conv_info.get("disappearing_sec") if conv_info else (conv_meta.get("disappearing_sec") if conv_meta else None)
+            msg_exp = (int(time.time()) + int(msg_disp)) if msg_disp else None
             try:
                 saved, is_dup = db.save_conv_message(
                     conv_id,
@@ -2011,6 +2038,8 @@ class ChatHub:
                     forwarded_from_id=fwd_from,
                     mentions=mentions,
                     metadata=rich_meta,
+                    is_vanish=msg_vanish,
+                    expires_at=msg_exp,
                 )
             except ValueError as exc:
                 self._send_safe(client, {"type": "error", "text": str(exc)})
@@ -2790,6 +2819,56 @@ class ChatHub:
             }
             for p_uid in targets:
                 self.send_to_user_protocol(p_uid, ev, ev)
+            return
+
+    def emit_screenshot_alert(self, conversation_id: int, user_id: int) -> dict[str, Any] | None:
+        """Persist and broadcast a screenshot detection system warning when ephemeral mode is active."""
+        conv = db.get_conversation_for_user(conversation_id, user_id)
+        if conv is None:
+            return None
+        if not (conv.get("vanish_mode") or conv.get("disappearing_sec")):
+            return None
+        u = db.get_user_by_id(user_id)
+        dname = (u.get("display_name") or u.get("username")) if u else "Someone"
+        txt = f"⚠️ {dname} took a screenshot!"
+        cmid = f"shot-{conversation_id}-{user_id}-{int(time.time() * 1000)}"
+        saved, is_dup = db.save_conv_message(
+            conversation_id,
+            user_id,
+            cmid,
+            txt,
+            kind="system",
+            metadata={"screenshot_alert": True, "actor_id": user_id},
+        )
+        if not is_dup:
+            v1_p = self._format_msg_new(saved)
+            v2_p = self._as_v2_msg_new(v1_p)
+            for m_uid in db.get_conversation_member_ids(conversation_id):
+                self.send_to_user_protocol(m_uid, v1_p, v2_p)
+            return v1_p
+        return None
+
+    def _handle_ephemeral_event(self, client: Client, msg: dict[str, Any]) -> None:
+        if client.user_id is None:
+            return
+        conv_id = msg.get("conversation_id")
+        if not isinstance(conv_id, int):
+            self._send_safe(client, {"type": "error", "text": "Invalid conversation_id."})
+            return
+        uid = client.user_id
+        if not db.is_conversation_member(conv_id, uid):
+            self._send_safe(client, {"type": "error", "text": "Conversation not found."})
+            return
+        mtype = msg.get("type")
+        if mtype == "vanish:clear":
+            deleted_ids = db.clear_seen_vanish_messages(conv_id, uid, clear_all_vanish=False)
+            if deleted_ids:
+                ev = {"type": "vanish:cleared", "conversation_id": conv_id, "message_ids": deleted_ids}
+                for m_uid in db.get_conversation_member_ids(conv_id):
+                    self.send_to_user_protocol(m_uid, ev, ev)
+            return
+        if mtype == "ephemeral:screenshot":
+            self.emit_screenshot_alert(conv_id, uid)
             return
 
     def disconnect_all(self, reason: str = "Disconnected by admin") -> int:

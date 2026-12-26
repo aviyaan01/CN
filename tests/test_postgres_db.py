@@ -101,6 +101,8 @@ def test_init_db_postgres_uses_single_connection_and_skips_redundant_alters(monk
                     ("conversations", "theme_id"),
                     ("conversations", "quick_emoji"),
                     ("conversations", "avatar_url"),
+                    ("conversations", "vanish_mode"),
+                    ("conversations", "disappearing_sec"),
                     ("conversation_members", "nickname"),
                     ("conversation_members", "is_unread_marked"),
                     ("conversation_members", "is_request"),
@@ -131,6 +133,8 @@ def test_init_db_postgres_uses_single_connection_and_skips_redundant_alters(monk
                     ("messages", "deleted_for_all_at"),
                     ("messages", "mentions_json"),
                     ("messages", "metadata_json"),
+                    ("messages", "is_vanish"),
+                    ("messages", "expires_at"),
                     ("user_settings", "show_active"),
                     ("reports", "is_e2ee"),
                     ("reports", "evidence"),
@@ -211,7 +215,9 @@ def test_postgres_links_media_query_parses_cleanly_in_psycopg(monkeypatch):
     assert len(seen) == 1
     sql, params = seen[0]
     assert "%http://%" not in sql
-    assert params == (3, 7, "%http://%", "%https://%", 42, 15)
+    assert params[0:2] == (3, 7)
+    assert isinstance(params[2], int)  # expires_at > now_ts filter
+    assert params[3:] == ("%http://%", "%https://%", 42, 15)
 
 
 def test_postgres_operational_error_retries_once(monkeypatch):
