@@ -1,13 +1,16 @@
 services:
   - type: web
     name: netchat
+    branch: main
     runtime: python
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
-    healthCheckPath: /health
+    healthCheckPath: /ready
     envVars:
       - key: PYTHON_VERSION
         value: "3.12.8"
+      - key: ENVIRONMENT
+        value: "production"
       - key: ENABLE_TCP_SERVER
         value: "false"
       - key: ENABLE_NETWORK_TOOLS
@@ -26,13 +29,98 @@ services:
         sync: false
       - key: SUPABASE_STORAGE_BUCKET
         value: "netchat-uploads"
+      - key: CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false
       - key: SERVER_RSA_PRIVATE_KEY
         sync: false
       - key: ADMIN_PASSWORD
         sync: false
       - key: MOD_PASSWORD
         sync: false
+      - key: WEBHOOK_SECRET
+        sync: false
+      - key: SENTRY_DSN
+        sync: false
+      - key: SENTRY_TRACES_SAMPLE_RATE
+        value: "0.1"
       - key: FRONTEND_ORIGINS
         sync: false
       - key: ICE_SERVERS_JSON
         sync: false
+      - key: FEATURE_CALLS
+        value: "true"
+      - key: FEATURE_AI
+        value: "false"
+      - key: FEATURE_GIFS
+        value: "true"
+      - key: FEATURE_STORIES
+        value: "true"
+      - key: FEATURE_E2EE_BACKUP
+        value: "true"
+
+  - type: web
+    name: netchat-staging
+    branch: staging
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /ready
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: ENVIRONMENT
+        value: "staging"
+      - key: ENABLE_TCP_SERVER
+        value: "false"
+      - key: ENABLE_NETWORK_TOOLS
+        value: "false"
+      - key: ENABLE_LAB
+        value: "false"
+      - key: DATABASE_URL
+        sync: false
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_KEY
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: "netchat-uploads-staging"
+      - key: CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false
+      - key: SERVER_RSA_PRIVATE_KEY
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: MOD_PASSWORD
+        sync: false
+      - key: WEBHOOK_SECRET
+        sync: false
+      - key: SENTRY_DSN
+        sync: false
+      - key: SENTRY_TRACES_SAMPLE_RATE
+        value: "0.2"
+      - key: FRONTEND_ORIGINS
+        sync: false
+      - key: ICE_SERVERS_JSON
+        sync: false
+      - key: FEATURE_CALLS
+        value: "true"
+      - key: FEATURE_AI
+        value: "true"
+      - key: FEATURE_GIFS
+        value: "true"
+      - key: FEATURE_STORIES
+        value: "true"
+      - key: FEATURE_E2EE_BACKUP
+        value: "true"
